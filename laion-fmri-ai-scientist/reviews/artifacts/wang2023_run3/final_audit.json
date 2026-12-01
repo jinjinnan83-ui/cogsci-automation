@@ -1,0 +1,5 @@
+{
+  "verdict": "PASS",
+  "grade": "partially",
+  "summary": "The locked ROI-level encoding contrast is statistically confirmed: CLIP visual features yield higher held-out predictive accuracy than the ResNet baseline in the high-level average, with positive within-subject differences across all subjects, mostly positive region-level differences, and an early-visual control showing the opposite direction. Variance partitioning descriptively supports positive unique CLIP variance, and cross-model embedding similarity is positive but weak. Architecture-control provenance, voxelwise maximum and ceiling classifications, text-only caption prediction, matched-backbone invariance, controlled training-data effects, voxel-map weight PCA, and human-interaction scene specificity remain not testable because the required provenance, voxelwise data, captions and text features, matched control models, or content annotations are not mounted."
+}

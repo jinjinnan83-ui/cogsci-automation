@@ -1,0 +1,1670 @@
+"""Single-paper LAION reproduction CLI. Agent-written code runs inside Docker."""
+from __future__ import annotations
+
+import argparse
+import ast
+import base64
+import copy
+import csv
+import datetime
+import difflib
+import hashlib
+import itertools
+import json
+import math
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from llm import LLMClient, LLMContextLimit, LLMError
+from primitives import (
+    FACE_ROIS, MAIN_ROIS, SUPPORTED_TESTS, atomic_json, atomic_text, brain_bundle_digest, canonical_sha256,
+    check_stat_reachability, read_json, sha256_file, vision_assets,
+)
+
+
+ROOT = Path(__file__).resolve().parent
+LAION_IMAGE_COUNT = 25_052
+LAION_DEFAULT_FEATURE_DIMS = {"resnet50": 2048, "clip": 1024, "dinov2": 1024}
+FORBIDDEN_NAMES = {
+    "LAION复现参考", "上下文备份.md", "LAION生成实验自动复现规范.md",
+    "results", "output", "review_sets", "paper_gemini", "_buggy_v1", "presentation_assets",
+    "nsd", "nsddata_betas", "nsd_preprocessed",
+    "nsd_preprocessed_face_rois", "nsd_preprocessed_session_z",
+}
+IDENTIFIER = re.compile(r"[a-z0-9_|]{1,80}")
+EXECUTION_CONTEXT_BYTES = 96_000
+FINAL_AUDIT_SCOPE = "冻结代码、正式复跑结果和锁定计划；原论文由规划审查核对。"
+VERDICTS = {"fully", "mostly", "partially", "mostly not", "not at all", "unclear"}
+PARAMS = {
+    "list_files": {"path": "string"},
+    "read_file": {"path": "string", "start": "integer", "end": "integer"},
+    "write_file": {"path": "string", "content": "string"},
+    "edit_file": {"path": "string", "old": "string", "new": "string"},
+    "run_check": {},
+    "run_experiment": {},
+}
+
+
+def json_object(message):
+    value = json.loads(message["content"])
+    if not isinstance(value, dict):
+        raise ValueError("Expected a JSON object")
+    return value
+
+
+def relative_file(root: Path, name: str) -> Path:
+    path = (root / name).resolve()
+    if not path.is_relative_to(root.resolve()) or path == root.resolve():
+        raise ValueError("File must be inside its designated directory")
+    return path
+
+
+def _is_forbidden_segment(name: str) -> bool:
+    low = name.lower()
+    return name in FORBIDDEN_NAMES or low.startswith("paper_source")
+
+
+def verify_allowed_path(path: Path, allow_roots: list[Path]) -> Path:
+    resolved = path.resolve(strict=True)
+    for part in resolved.parts:
+        if _is_forbidden_segment(part):
+            raise ValueError(f"Path touches benchmark-isolated or cross-dataset material: {part}")
+    if resolved == ROOT or resolved in ROOT.parents:
+        raise ValueError("Cannot mount project root or its ancestor directories")
+    if allow_roots and not any(resolved.is_relative_to(root) for root in allow_roots):
+        raise ValueError(f"Input path {resolved} is outside --allow-root directories")
+    return resolved
+
+
+def split_checklist(text: str) -> tuple[str, str]:
+    _, sep, rest = text.partition("<!-- PLAN_REVIEW -->")
+    if not sep:
+        return text, text
+    plan_part, sep2, final_part = rest.partition("<!-- FINAL_REVIEW -->")
+    return plan_part.strip(), (final_part.strip() if sep2 else plan_part.strip())
+
+
+def file_map(root: Path) -> dict[str, str]:
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"Unexpected symlink in {root}: {path.name}")
+        if path.is_file():
+            files[str(path.relative_to(root))] = sha256_file(path)
+        elif not path.is_dir():
+            raise ValueError(f"Expected a regular file or directory: {path.name}")
+    return files
+
+
+def asset_digest(path: Path) -> str:
+    if path.is_file():
+        return sha256_file(path)
+    for name in ("bundle_manifest.json", "weights_manifest.json", "package_manifest.json", "run_manifest.json"):
+        manifest = path / name
+        if manifest.is_file():
+            return f"manifest:{sha256_file(manifest)}"
+    st = path.stat()
+    return f"dir:{path}:{st.st_mtime_ns}"
+
+
+def asset_depth(path: Path) -> int:
+    """Directory levels the planner sees; early-stops at 81 files to avoid unbounded scans."""
+    try:
+        total = sum(1 for _ in itertools.islice((p for p in path.rglob("*") if p.is_file()), 81))
+    except OSError:
+        total = 81
+    return 3 if total <= 80 else 2
+
+
+def asset_listing(path: Path, *, max_children: int = 8, max_depth: int | None = None,
+                  max_chars: int = 700) -> str:
+    """Bounded directory tree generated from disk, shared by planner and reviewer prompts.
+
+    Depth adapts to size: small bundles are expanded deeply enough to reveal ROI/session
+    layout, large bundles stop early and let max_chars bound the result.
+    """
+    if max_depth is None:
+        max_depth = asset_depth(path)
+    out: list[str] = []
+    budget = [max_chars]
+
+    def _visible(node: Path) -> list[Path]:
+        return [
+            p for p in node.iterdir()
+            if not p.name.startswith(".") and not _is_forbidden_segment(p.name)
+        ]
+
+    def walk(node: Path, prefix: str, depth: int) -> None:
+        try:
+            entries = sorted(_visible(node), key=lambda p: (p.is_file(), p.name))
+        except OSError:
+            out.append(f"{prefix}<unreadable>")
+            budget[0] = 0
+            return
+        shown = entries[:max_children]
+        parts = []
+        for entry in shown:
+            if entry.is_dir():
+                try:
+                    names = sorted(x.name for x in _visible(entry))
+                except OSError:
+                    names = []
+                if depth + 1 >= max_depth and 0 < len(names) <= max_children:
+                    parts.append(f"{entry.name}/ ({len(names)}): {', '.join(names)}")
+                else:
+                    parts.append(f"{entry.name}/ ({len(names)})")
+            else:
+                parts.append(entry.name)
+        line = prefix + ", ".join(parts)
+        if len(entries) > len(shown):
+            line += f", …(+{len(entries) - len(shown)})"
+        budget[0] -= len(line) + 1
+        out.append(line)
+        if budget[0] <= 0 or depth + 1 >= max_depth:
+            return
+        for entry in shown:
+            if entry.is_dir():
+                walk(entry, prefix + "  ", depth + 1)
+                if budget[0] <= 0:
+                    return
+
+    walk(path, "", 0)
+    return "\n".join(out)
+
+
+def paper_text(path: Path) -> str:
+    if path.suffix.lower() != ".pdf":
+        return path.read_text(encoding="utf-8")
+    if not shutil.which("pdftotext"):
+        raise RuntimeError("pdftotext is required to extract PDF papers")
+    pdf = subprocess.run(
+        ["pdftotext", "-layout", str(path), "-"],
+        capture_output=True, check=True, text=True,
+    ).stdout
+    pages = [f"PAGE {i}\n{text}" for i, text in enumerate(pdf.split("\f"), 1) if text.strip()]
+    if not pages:
+        raise ValueError("PDF contains no extractable text. Supply an OCR text version.")
+    return "\n".join(pages)
+
+
+PAPER_EXCERPT_CHARS = 45000
+_STRONG_HINT = re.compile(
+    r"(materials and methods|\bmethods\b|statistical analys|data availability|participants?|"
+    r"stimuli|apparatus|procedure|experimental design|imaging params|preprocess)", re.I)
+_SECTION_HINT = re.compile(
+    r"(abstract|introduction|\bresults?\b|discussion|analys[ei]s|analyses|decoding|"
+    r"encoding model|\brois?\b)", re.I)
+_CAPTION_HINT = re.compile(r"((?:Figure|Fig\.|Table)\s*\d+[a-z]?[.:\s])", re.I)
+
+
+def paper_excerpt(text: str, *, budget_chars: int = PAPER_EXCERPT_CHARS) -> tuple[str, dict]:
+    """Keep title/abstract, method-and-result pages and captions; drop the rest. Deterministic."""
+    starts = [(m.start(), int(m.group(1))) for m in re.finditer(r"(?m)^PAGE (\d+)$", text)]
+    pages = []
+    for index, (position, number) in enumerate(starts):
+        end = starts[index + 1][0] if index + 1 < len(starts) else len(text)
+        pages.append((number, text[position:end]))
+    if not pages:
+        pages = [(1, text)]
+    # 两轮填充：先保方法/数据可得性等硬性页，再按页序补结果讨论，最后才用剩余预算填其余页。
+    # 按索引而非页号处理，容忍抽取产生重复页号。
+    records = [{"number": number, "body": body, "index": index}
+               for index, (number, body) in enumerate(pages)]
+    for record in records:
+        record["tier"] = (0 if record["number"] == 1 or _STRONG_HINT.search(record["body"])
+                          else 1 if _SECTION_HINT.search(record["body"]) else 2)
+    chosen, used = set(), 0
+    for level in (0, 1, 2):
+        for record in sorted((r for r in records if r["tier"] == level), key=lambda r: r["index"]):
+            if record["number"] != 1 and used + len(record["body"]) > budget_chars:
+                continue
+            chosen.add(record["index"])
+            used += len(record["body"])
+    picked = sorted((r for r in records if r["index"] in chosen), key=lambda r: r["index"])
+    emitted = [r["number"] for r in picked]
+    out = [r["body"] for r in picked]
+    dropped = {r["number"]: r["body"] for r in records if r["index"] not in chosen}
+    excerpt = "\n".join(out)
+    captions = []
+    for body in dropped.values():
+        for match in _CAPTION_HINT.finditer(body):
+            snippet = body[match.start():match.start() + 320].replace("\n", " ").strip()
+            if snippet not in captions:
+                captions.append(snippet)
+    if captions:
+        tail = ("\n\nFIGURE/TABLE CAPTIONS FROM OMITTED PAGES:\n"
+                + "\n".join(f"- {item}" for item in captions[:12]))
+        if len(excerpt) + len(tail) <= int(budget_chars * 1.15):
+            excerpt += tail
+    meta = {
+        "pages_total": len(pages),
+        "pages_kept": emitted,
+        "pages_dropped": sorted(dropped),
+        "captions_kept": len(captions),
+        "chars_in": len(text),
+        "chars_out": len(excerpt),
+    }
+    return excerpt, meta
+
+
+def image_part(path: Path) -> dict:
+    media_type = mimetypes.guess_type(path.name)[0]
+    if media_type not in {"image/png", "image/jpeg", "image/webp"}:
+        raise ValueError(f"Unsupported figure format: {path.name}")
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{encoded}"}}
+
+
+def tool_schemas() -> list[dict]:
+    descriptions = {
+        "list_files": "List one directory level (pass '' for root overview, 'inputs/<asset>' or a subpath).",
+        "read_file": "Read a focused UTF-8 range (inclusive 1-based, up to 400 lines or 8000 chars); narrow the range if truncated.",
+        "write_file": "Create or overwrite a UTF-8 file in the candidate directory.",
+        "edit_file": "Replace one exact unique substring `old` with `new` in a candidate file.",
+        "run_check": "Run `bash reproduce.sh check` in sandbox; verifies the smoke table and locked checks.",
+        "run_experiment": "Run `bash reproduce.sh full` after this exact code passes run_check.",
+    }
+    return [
+        {"type": "function", "function": {
+            "name": name,
+            "description": descriptions[name],
+            "parameters": {"type": "object", "properties": {
+                key: {"type": kind} for key, kind in params.items()
+            }, "required": list(params), "additionalProperties": False},
+        }} for name, params in PARAMS.items()
+    ]
+
+
+def execution_messages(prefix: list, turns: list, max_bytes: int) -> list:
+    """Build a bounded request from a fixed prefix and complete recent tool turns."""
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    if size(prefix) > max_bytes:
+        raise ValueError("Locked plan and execution instructions exceed the execution context budget")
+    remaining = max_bytes - size(prefix)
+    tail, retained = [], 0
+    for turn in reversed(turns):
+        block = [turn["reply"], *turn["results"]]
+        if not turn["reply"].get("tool_calls"):
+            block.append({"role": "user", "content": "Call tools until run_experiment succeeds."})
+        cost = size(block) + 1
+        if cost > remaining:
+            break
+        tail.append(block)
+        retained += 1
+        remaining -= cost
+    older = turns[:len(turns) - retained]
+    notes = []
+    if older:
+        for turn in older[-6:]:
+            calls = turn["reply"].get("tool_calls") or []
+            for call, result in list(zip(calls, turn["results"]))[-3:]:
+                try:
+                    path = json.loads(call["function"]["arguments"]).get("path", "")
+                    output = json.loads(result["content"])
+                    outcome = str(output.get("error") or (
+                        f"exit {output['exit_code']}" if "exit_code" in output else "completed"
+                    ))
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    path, outcome = "", "recorded"
+                notes.append(f"{call['function']['name']} {str(path)[:100]}: {outcome[:200]}")
+        summary = {"role": "user", "content": (
+            f"Folded {len(older)} earlier execution turns. "
+            "Files on disk are current; use targeted reads if needed.\n" + "\n".join(notes)
+        )}
+        while notes and size(summary) + 1 > remaining:
+            notes.pop(0)
+            summary["content"] = summary["content"].split("\n", 1)[0] + "\n" + "\n".join(notes)
+        if size(summary) + 1 <= remaining:
+            prefix = [*prefix, summary]
+    return [*prefix, *(m for block in reversed(tail) for m in block)]
+
+
+def _plan_type_error(name: str, expected: type, value) -> ValueError:
+    """Explain a schema mismatch so the planner can patch the field without re-deriving the plan."""
+    got = "missing" if value is None and name not in () else type(value).__name__
+    detail = ""
+    if isinstance(value, dict) and expected is list:
+        keys = ", ".join(sorted(str(k) for k in value)[:6])
+        detail = (f" — got a dict with keys [{keys}]; convert it to a list while preserving "
+                  "the field's contents and intended element structure")
+    elif isinstance(value, str) and expected is list:
+        detail = " — got a single string; wrap it in a list"
+    elif value is None:
+        detail = " — the field is missing; add it"
+    return ValueError(f"plan.{name} must be a {expected.__name__}; got {got}{detail}")
+
+
+PLAN_REPAIR_PATH = re.compile(r"(?:plan\.)?([a-z_]+)(?:\[(\d+)\])?(?:\.([a-z_]+))?")
+PLAN_REPAIR_ROOTS = {
+    "claims", "rois", "conditions", "preprocessing_chain", "paper_code_conflicts",
+    "undisclosed_assumptions", "response_source", "protocol", "statistics", "seeds",
+    "checks", "require_figures", "data_access", "untestable_claims",
+}
+
+
+def repair_paths(location: str, plan: dict) -> list[list]:
+    """Locate the smallest plan object that can be edited without losing related fields."""
+    paths = []
+    claims = plan.get("claims") if isinstance(plan, dict) else None
+    claim_index = ({item.get("id"): i for i, item in enumerate(claims)
+                    if isinstance(item, dict) and isinstance(item.get("id"), str)}
+                   if isinstance(claims, list) else {})
+    for cid_match in re.finditer(r"(?:plan\.)?claims(?:\[['\"]?([A-Za-z0-9_|]+)['\"]?\]|\.([A-Za-z0-9_|]+))", location):
+        cid = cid_match.group(1) or cid_match.group(2)
+        if cid in claim_index and ["claims", claim_index[cid]] not in paths:
+            paths.append(["claims", claim_index[cid]])
+    for match in PLAN_REPAIR_PATH.finditer(location):
+        root, index, field = match.groups()
+        if root not in PLAN_REPAIR_ROOTS and not (isinstance(plan, dict) and root in plan):
+            continue
+        if root == "claims" and index is None and any(p[0] == "claims" and len(p) == 2 for p in paths):
+            continue
+        path = [root]
+        if index is not None:
+            path.append(int(index))
+        elif (field and root not in {"statistics", "claims", "seeds"}
+              and isinstance(plan, dict) and isinstance(plan.get(root), dict) and field in plan[root]):
+            path.append(field)
+        if path not in paths:
+            paths.append(path)
+    if not paths:
+        claim = re.search(r"\bClaim ([A-Za-z0-9_|]+)\b", location)
+        if claim and claim.group(1) in claim_index:
+            paths = [["claims", claim_index[claim.group(1)]]]
+        elif location.strip() in claim_index:
+            paths = [["claims", claim_index[location.strip()]]]
+    if not paths and "brain" in location.lower() and isinstance(plan, dict) and "response_source" in plan:
+        paths = [["response_source"]]
+    if not paths:
+        raise ValueError(f"Cannot locate plan field for repair: {location[:200]}")
+    return paths
+
+
+def repair_context(plan: dict, paths: list[list]) -> list[dict]:
+    fields = []
+    for path in paths:
+        if path == ["claims"]:
+            claims = plan.get("claims")
+            value = ({"existing_claim_ids": [item.get("id") if isinstance(item, dict) else None
+                                             for item in claims], "count": len(claims)}
+                     if isinstance(claims, list) else claims)
+            fields.append({"path": path, "value": value})
+            continue
+        value = plan
+        for key in path:
+            if isinstance(value, dict):
+                value = value.get(key)
+            elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+                value = value[key]
+            else:
+                value = None
+                break
+        fields.append({"path": path, "value": value})
+    return fields
+
+
+def apply_plan_edits(plan: dict, edits: list, allowed: list[list]) -> dict:
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("Planner must return a nonempty edits list")
+    updated = copy.deepcopy(plan)
+    for edit in edits:
+        if not isinstance(edit, dict) or not isinstance(edit.get("path"), list):
+            raise ValueError("Every edit needs a path array")
+        path = edit["path"]
+        if not any(path[:len(parent)] == parent for parent in allowed):
+            raise ValueError(f"Edit outside reviewed fields: {path!r}")
+        if "append" in edit:
+            if path != ["claims"] or "value" in edit or not isinstance(edit["append"], list) or not edit["append"]:
+                raise ValueError("Only claims accepts a nonempty append list")
+            updated["claims"].extend(edit["append"])
+            continue
+        if "value" not in edit:
+            raise ValueError("Every replacement edit needs a value")
+        target = updated
+        for depth, key in enumerate(path[:-1]):
+            if isinstance(target, dict) and isinstance(key, str):
+                if key not in target and depth == 0 and key in {"seeds", "data_access"}:
+                    target[key] = {}
+                if key in target:
+                    target = target[key]
+                    continue
+            elif isinstance(target, list) and type(key) is int and 0 <= key < len(target):
+                target = target[key]
+                continue
+            raise ValueError(f"Edit path does not exist: {path!r}")
+        key = path[-1]
+        if isinstance(target, dict) and isinstance(key, str):
+            target[key] = edit["value"]
+        elif isinstance(target, list) and type(key) is int and 0 <= key < len(target):
+            target[key] = edit["value"]
+        else:
+            raise ValueError(f"Edit path does not exist: {path!r}")
+    original_claims = plan.get("claims")
+    if not isinstance(original_claims, list):
+        original_claims = []
+    revised_claims = updated.get("claims", [])
+    if not isinstance(revised_claims, list) or len(revised_claims) < len(original_claims):
+        raise ValueError("Plan repair dropped an existing claim")
+    editable_claims = {path[1] for path in allowed
+                       if len(path) > 1 and path[0] == "claims" and type(path[1]) is int}
+    for index, original in enumerate(original_claims):
+        revised = revised_claims[index]
+        if index not in editable_claims and revised != original:
+            label = original.get("id", index) if isinstance(original, dict) else index
+            raise ValueError(f"Plan repair changed unreviewed claim {label}")
+    return updated
+
+
+def validate_plan(plan: dict, *, legacy_identifiers=False) -> None:
+    if isinstance(plan.get("roi"), str) and "rois" not in plan:
+        plan["rois"] = [plan["roi"]]
+    expected = {
+        "claims": list, "rois": list, "conditions": list, "preprocessing_chain": list,
+        "paper_code_conflicts": list, "undisclosed_assumptions": list,
+    }
+    for name, kind in expected.items():
+        if not isinstance(plan.get(name), kind):
+            raise _plan_type_error(name, kind, plan.get(name))
+    response_source = plan.get("response_source", "measured")
+    if response_source not in ("measured", "model", "both", "none"):
+        raise ValueError("plan.response_source must be measured, model, both, or none")
+    protocol = plan.get("protocol")
+    if response_source == "none" and protocol is not None:
+        raise ValueError("Leave plan.protocol unset or change plan.response_source when no brain responses are analyzed")
+    if response_source != "none" and protocol not in ("main", "face", "legacy_session"):
+        raise ValueError(f"plan.protocol must be 'main', 'face', or 'legacy_session', got {protocol!r}")
+    rois = plan["rois"]
+    if (response_source != "none" and not rois) or any(
+            not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", r) for r in rois):
+        bad = [r for r in rois if not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", r)]
+        raise ValueError(
+            f"plan.rois must be a nonempty list of ROI names matching [A-Za-z0-9_-]"
+            f" (got {rois!r}; offending entries {bad[:4]!r}); use the dataset ROI names "
+            f"such as {list(MAIN_ROIS)}")
+    if len(set(rois)) != len(rois):
+        raise ValueError("plan.rois must not contain duplicates")
+    if protocol == "main" and not set(rois) <= set(MAIN_ROIS):
+        raise ValueError(f"plan.protocol='main' only allows ROIs {list(MAIN_ROIS)}, got {rois}")
+    if protocol == "face" and not set(rois) <= set(FACE_ROIS):
+        raise ValueError(f"plan.protocol='face' only allows ROIs {list(FACE_ROIS)}, got {rois}")
+    if response_source in ("model", "both") and protocol != "main":
+        raise ValueError("LAION Individual prediction (plan.response_source) supports only plan.protocol='main'")
+    if not plan["claims"]:
+        raise ValueError("plan.claims must declare at least one claim")
+    stats = plan.get("statistics", [])
+    if not isinstance(stats, list):
+        raise _plan_type_error("statistics", list, stats)
+    for index, spec in enumerate(stats):
+        if not isinstance(spec, dict):
+            raise ValueError(f"statistics[{index}] must be an object; got {type(spec).__name__}")
+        if spec.get("test") not in SUPPORTED_TESTS:
+            raise ValueError(
+                f"statistics[{index}].test={spec.get('test')!r} is not supported; "
+                f"set it to one of: {', '.join(SUPPORTED_TESTS)} (or 'estimate' to run a "
+                "declared custom method) and keep every other field as planned")
+    ids = set()
+    for claim in plan["claims"]:
+        if not isinstance(claim, dict):
+            raise ValueError(f"claims[{len(ids)}] must be an object; got {type(claim).__name__}")
+        for key in ("id", "source", "prediction"):
+            if not isinstance(claim.get(key), str) or not claim[key].strip():
+                raise ValueError(
+                    f"claims[{len(ids)}].{key} must be a nonempty string; got {claim.get(key)!r} "
+                    "— fill it in and keep the rest of the claim unchanged")
+        if claim["id"] in ids:
+            raise ValueError(
+                f"claims[{len(ids)}].id={claim['id']!r} is duplicated; give this claim a new id")
+        controls = claim.get("control_metrics", [])
+        if not isinstance(controls, list) or any(not isinstance(name, str) for name in controls):
+            raise ValueError(f"claims[{len(ids)}].control_metrics must be a list of strings")
+        metrics = [claim.get("primary_metric"), *controls]
+        if "not_testable" in metrics:
+            raise ValueError(
+                f"Claim {claim['id']}: do not set primary_metric or control_metrics to 'not_testable' "
+                "in the plan; declare the target [a-z0-9_|] metric identifier and explain why it "
+                "cannot be tested in prediction."
+            )
+        if any(not isinstance(name, str) or not name.strip() or name != name.strip()
+               for name in metrics) or len(set(metrics)) != len(metrics):
+            raise ValueError(f"claims[{len(ids)}].primary_metric and control_metrics must be distinct nonempty names")
+        if not legacy_identifiers and any(not IDENTIFIER.fullmatch(name) for name in metrics):
+            raise ValueError(
+                f"Claim {claim['id']}: primary_metric and control_metrics must use "
+                "[a-z0-9_|] identifiers of 1–80 characters. Put descriptions in prediction."
+            )
+        ids.add(claim["id"])
+    if plan.get("untestable_claims"):
+        raise ValueError(
+            "plan.untestable_claims is outside the results contract; move each entry into "
+            "plan.claims with source, prediction, primary_metric and a reason it cannot be "
+            "tested, then clear plan.untestable_claims. Preserve all existing claims."
+        )
+    seeds = plan.get("seeds", {})
+    if not isinstance(seeds, dict) or any(type(seed) is not int or seed < 0 for seed in seeds.values()):
+        raise ValueError("Optional seeds must map steps to nonnegative integers")
+    checks = plan.get("checks", [])
+    if not isinstance(checks, list) or any(not isinstance(check, str) or not check.strip() for check in checks):
+        raise ValueError(
+            "plan.checks must be a list of nonempty check names; got "
+            f"{type(checks).__name__} {checks!r}"
+            " — e.g. [\"metadata_image_ids_unique_nonempty\", \"train_test_image_id_disjoint\"]")
+    if not legacy_identifiers and (len(checks) != len(set(checks)) or any(not IDENTIFIER.fullmatch(check) for check in checks)):
+        raise ValueError("plan.checks must use distinct [a-z0-9_|] identifiers of 1–80 characters")
+    if type(plan.get("require_figures", False)) is not bool:
+        raise ValueError("require_figures must be a boolean")
+    access = plan.get("data_access")
+    if not isinstance(access, dict):
+        raise _plan_type_error("data_access", dict, access)
+    for asset_name, paths in access.items():
+        if not isinstance(asset_name, str) or not asset_name.strip():
+            raise ValueError("data_access keys must be nonempty asset names")
+        if not isinstance(paths, list) or any(not isinstance(x, str) for x in paths):
+            raise ValueError(f"data_access[{asset_name}] must be a list of relative subpaths")
+        for entry in paths:
+            if entry.startswith("/") or ".." in entry.split("/"):
+                raise ValueError(f"data_access[{asset_name}] must use relative paths without '..': {entry!r}")
+
+
+def load_results(path: Path, plan: dict, *, full=True) -> list[dict]:
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"Missing or invalid results file: {path.name}")
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if not reader.fieldnames or not {"claim_id", "metric", "value"} <= set(reader.fieldnames):
+            raise ValueError(f"{path.name} requires columns claim_id, metric and value")
+        rows = list(reader)
+    by_claim = {claim["id"]: set() for claim in plan["claims"]}
+    if not rows:
+        raise ValueError(f"{path.name} is empty")
+    for row in rows:
+        claim_id, metric, value = (row[key] for key in ("claim_id", "metric", "value"))
+        if claim_id not in by_claim or not metric or not metric.strip() or not value or not value.strip():
+            raise ValueError(f"{path.name} contains untraceable rows")
+        if metric in by_claim[claim_id]:
+            raise ValueError(f"Duplicate result metric {claim_id}/{metric}")
+        by_claim[claim_id].add(metric)
+        if metric != "not_testable":
+            try:
+                finite = math.isfinite(float(value))
+            except ValueError:
+                finite = False
+            if not finite:
+                raise ValueError(f"Expected a finite numeric result for {claim_id}/{metric}")
+    if full:
+        for claim in plan["claims"]:
+            actual = by_claim[claim["id"]]
+            required = {claim["primary_metric"], *claim.get("control_metrics", [])}
+            if actual != {"not_testable"} and ("not_testable" in actual or not required <= actual):
+                raise ValueError(f"Incomplete evidence for {claim['id']}: missing {sorted(required - actual)}")
+    return rows
+
+
+def check_no_raw_data_io(code_dir: Path) -> None:
+    for py in sorted(code_dir.rglob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=py.name)
+        np_aliases, pickle_aliases = set(), set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top == "h5py":
+                        raise ValueError(f"{py.name} imports h5py directly; use primitives.load_features")
+                    if top == "numpy":
+                        np_aliases.add(alias.asname or "numpy")
+                    if top == "pickle":
+                        pickle_aliases.add(alias.asname or "pickle")
+            elif isinstance(node, ast.ImportFrom):
+                top = (node.module or "").split(".")[0]
+                if top == "h5py":
+                    raise ValueError(f"{py.name} imports from h5py directly; use primitives.load_features")
+                if top in {"numpy", "pickle"} and any(
+                    a.name in {"load", "loads", "memmap", "fromfile"} for a in node.names
+                ):
+                    raise ValueError(f"{py.name} imports raw {top} loader; use primitives data layer")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                if node.value.id in np_aliases and node.attr in {"load", "memmap", "fromfile"}:
+                    raise ValueError(f"{py.name} calls {node.value.id}.{node.attr} directly; use primitives.load_* / load_shard")
+                if node.value.id in pickle_aliases and node.attr in {"load", "loads"}:
+                    raise ValueError(f"{py.name} calls {node.value.id}.{node.attr} directly; use primitives data layer")
+    for sh in sorted(code_dir.rglob("*.sh")):
+        active = "\n".join(
+            line.split("#", 1)[0] for line in sh.read_text(encoding="utf-8").splitlines()
+        )
+        if re.search(
+            r"\b(np|numpy|pickle)\.(load|loads|memmap|fromfile)\b|\bfrom\s+(numpy|pickle)\s+import\b|\bh5py\b",
+            active,
+        ):
+            raise ValueError(f"{sh.name} invokes raw numpy/pickle/h5py loader directly")
+
+
+def verify_guards(guards_path: Path, plan: dict, *, full: bool, code_dir: Path | None = None) -> dict:
+    if code_dir is not None:
+        check_no_raw_data_io(code_dir)
+    source = plan.get("response_source", "measured")
+    guards = read_json(guards_path) if guards_path.is_file() else {}
+    uses_measured = source in {"measured", "both"}
+    protocols = guards.get("protocols_used") or []
+    if protocols != ([plan["protocol"]] if uses_measured else []):
+        raise ValueError(f"Loaded response protocols {protocols} disagree with locked protocol or response_source")
+    events = guards.get("events", {})
+    predicted_rois = {event.get("roi") for event in events.get("predict_roi", [])}
+    if predicted_rois - set(plan["rois"]) or (predicted_rois and source in {"measured", "none"}):
+        raise ValueError("Brain predictions disagree with locked ROIs or response_source")
+    if source in {"model", "both"} and (not predicted_rois or full and predicted_rois != set(plan["rois"])):
+        raise ValueError("Run must call predict_roi for the locked ROI(s)")
+    passed_checks = {event.get("check") for event in events.get("analysis_check", [])}
+    missing_checks = set(plan.get("checks", [])) - passed_checks
+    if missing_checks:
+        raise ValueError(f"Missing planned analysis checks: {sorted(missing_checks)}")
+    if full:
+        for spec in plan.get("statistics", []):
+            test = spec["test"]
+            if test in {"estimate", "custom"}:
+                continue
+            expected = {"n": spec["n"], "alternative": spec.get("alternative", "two-sided")}
+            if test == "within_subject_roi_permutation":
+                expected["n_roi"] = spec["n_roi"]
+            if test == "paired_tost":
+                expected["margin"] = float(spec["margin"])
+            if test in {"paired_t", "paired_tost"}:
+                expected["alpha"] = float(spec.get("alpha", .05))
+            if not any(all(event.get(k) == v for k, v in expected.items()) for event in events.get(test, [])):
+                raise ValueError(f"Full run did not execute {test} with {expected}")
+            family_size = spec.get("family_size", 1)
+            if spec.get("correction") == "holm" and family_size > 1 and not any(event.get("family_size") == family_size
+                                           for event in events.get("holm_adjust", [])):
+                raise ValueError(f"Full run did not execute Holm adjustment for family_size={family_size}")
+    return guards
+
+
+def append_lesson(root: Path, status: str, note: str, *, retries: int = 0) -> None:
+    record = {
+        "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "status": status, "retries": retries, "note": note[:500],
+    }
+    path = root / "lessons.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def resolve_runtime(backend: str, runtime_arg: str) -> tuple[str, Path | None, str]:
+    candidate = Path(runtime_arg).expanduser()
+    chosen = ("bwrap" if candidate.exists() else "docker") if backend == "auto" else backend
+    if chosen == "bwrap":
+        if not shutil.which("bwrap"):
+            raise RuntimeError("Bubblewrap (bwrap) is required for --backend bwrap.")
+        resolved = candidate.resolve(strict=True)
+        if resolved.is_file():
+            env_root = resolved.parent.parent if resolved.parent.name == "bin" else resolved.parent
+            py_bin = resolved
+        else:
+            env_root = resolved
+            py_bin = (env_root / "bin/python").resolve(strict=True)
+        return "bwrap", env_root, f"bwrap:{env_root}:{sha256_file(py_bin)}"
+    if not shutil.which("docker"):
+        raise RuntimeError("Docker is required for --backend docker.")
+    image_id = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", runtime_arg],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    return "docker", None, image_id
+
+
+class Reproduction:
+    def __init__(self, args):
+        if args.paper.suffix.lower() == ".pdf" and not shutil.which("pdftotext"):
+            raise RuntimeError("pdftotext is required to parse PDF inputs.")
+        self.args = args
+        self.backend, self.env_root, runtime_id = resolve_runtime(
+            getattr(args, "backend", "auto"), args.runtime
+        )
+        self.root = args.output.resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.allow_roots = [p.resolve(strict=True) for p in args.allow_root]
+        if any(any(part in FORBIDDEN_NAMES for part in r.parts) for r in self.allow_roots):
+            raise ValueError("--allow-root cannot point to reference answer directories")
+        self.paper_path = verify_allowed_path(args.paper, self.allow_roots)
+        self.figure_paths = [verify_allowed_path(p, self.allow_roots) for p in args.figure]
+        self.code = self.root / "candidate"
+        self.code.mkdir(exist_ok=True)
+        self.work = self.root / "execution"
+        self.work.mkdir(exist_ok=True)
+        self.logs = self.root / "logs"
+        self.logs.mkdir(exist_ok=True)
+        self.spec = (ROOT / "prompts/laion_spec.md").read_text(encoding="utf-8")
+        raw_checklist = (ROOT / "prompts/expert_checklist.md").read_text(encoding="utf-8")
+        self.plan_checklist, self.final_checklist = split_checklist(raw_checklist)
+        self.started = time.monotonic()
+        self.retry_count = 0
+        self.last_out_dir: Path | None = None
+        self.assets = {}
+        entries = list(args.asset)
+        explicit_laion = any(entry.partition("=")[0] in {"laion", "laion_main"} for entry in entries)
+        default_bundle = Path.home() / "projects/revision/laion_bundle"
+        use_default_bundle = not explicit_laion and default_bundle.is_dir()
+        if use_default_bundle:
+            self.allow_roots.append(default_bundle.resolve(strict=True))
+            entries.append(f"laion={default_bundle}")
+        default_brain = default_bundle.with_name("laion_individual_bundle")
+        if not any(entry.partition("=")[0] == "brain" for entry in entries) and default_brain.is_dir():
+            self.allow_roots.append(default_brain.resolve(strict=True))
+            entries.append(f"brain={default_brain}")
+        rev = Path(os.environ.get("REVISION_ROOT", "/Users/isa/Desktop/revision")).resolve()
+        for entry in entries:
+            name, sep, source = entry.partition("=")
+            if not sep or not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in self.assets:
+                raise ValueError("Use unique --asset NAME=PATH entries")
+            path = verify_allowed_path(Path(source), self.allow_roots)
+            if path == self.root or path in self.root.parents or path == rev or path in rev.parents:
+                raise ValueError("Mount specific data, code or weights, not run/REVISION_ROOT")
+            if path.is_dir():
+                contaminated = sorted(c.name for c in path.iterdir() if _is_forbidden_segment(c.name))
+                if contaminated:
+                    raise ValueError(f"Asset directory {path} contains forbidden/contaminated entries: {contaminated}")
+            self.assets[name] = path
+        laion_assets = self.assets.keys() & {"laion", "laion_main"}
+        if len(laion_assets) > 1:
+            raise ValueError("Choose one LAION data bundle")
+        self.laion_asset = next(iter(laion_assets), None)
+        self.laion_vision = vision_assets(self.assets[self.laion_asset]) if self.laion_asset else None
+        if use_default_bundle:
+            missing = []
+            if self.laion_vision["stimuli"] != [LAION_IMAGE_COUNT, 3, 227, 227]:
+                missing.append("stimuli_227 (pixels and order)")
+            missing += [
+                kind for kind, dim in LAION_DEFAULT_FEATURE_DIMS.items()
+                if self.laion_vision["features"].get(kind) != [LAION_IMAGE_COUNT, dim]
+            ]
+            if missing:
+                raise ValueError(f"Default LAION bundle {default_bundle} is incomplete or misaligned: {', '.join(missing)}")
+        self.inputs = {
+            "laion_vision": self.laion_vision,
+            str(self.paper_path): sha256_file(self.paper_path),
+            **{str(path): sha256_file(path) for path in self.figure_paths},
+            **{f"asset:{name}": brain_bundle_digest(path, verify_contents=False) if name == "brain" else asset_digest(path)
+               for name, path in self.assets.items()},
+            "primitives.py": sha256_file(ROOT / "primitives.py"),
+            "runner": sha256_file(Path(__file__).resolve()),
+            "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),
+            "expert_checklist": hashlib.sha256(raw_checklist.encode()).hexdigest(),
+            "backend": self.backend,
+            "runtime": runtime_id,
+            "kimi_base_url": os.environ["KIMI_BASE_URL"].strip().rstrip("/"),
+            "kimi_model": os.environ["KIMI_MODEL"].strip(),
+            "deepseek_base_url": os.environ["DEEPSEEK_BASE_URL"].strip().rstrip("/"),
+            "deepseek_model": os.environ["DEEPSEEK_MODEL"].strip(),
+        }
+        state_path = self.root / "inputs.json"
+        if state_path.exists() and read_json(state_path) != self.inputs:
+            raise ValueError("Run inputs changed. Use a new output directory.")
+        atomic_json(state_path, self.inputs)
+        self.kimi = LLMClient(
+            os.environ["KIMI_BASE_URL"], os.environ["KIMI_API_KEY"], os.environ["KIMI_MODEL"],
+            log_dir=self.logs / "kimi",
+        )
+        self.reviewer = LLMClient(
+            os.environ["DEEPSEEK_BASE_URL"], os.environ["DEEPSEEK_API_KEY"],
+            os.environ["DEEPSEEK_MODEL"], log_dir=self.logs / "deepseek",
+        )
+        self.repairer = LLMClient(
+            os.environ["DEEPSEEK_BASE_URL"], os.environ["DEEPSEEK_API_KEY"],
+            "deepseek-v4-flash",
+            log_dir=self.logs / "repair",
+            options={"reasoning_effort": "none"},
+        )
+        if self.kimi.hostname == self.reviewer.hostname or self.kimi.model.lower() == self.reviewer.model.lower():
+            raise ValueError("Generation and review require distinct provider hosts and model families")
+        self.known_code = None
+
+    def model(self, client: LLMClient, messages: list[dict], *, json_output=False, tools=None):
+        used = self.kimi.total_tokens + self.reviewer.total_tokens + self.repairer.total_tokens
+        remaining = self.args.tokens - used
+        if remaining < 512 or time.monotonic() - self.started >= self.args.seconds:
+            raise RuntimeError("Run budget exhausted")
+        return client.complete(
+            messages, tools=tools, json_output=json_output, max_tokens=min(65536, remaining),
+            input_hashes=self.inputs,
+        )
+
+    def _validate_data_access(self, plan: dict) -> None:
+        source = plan.get("response_source", "measured")
+        uses_brain = source in {"model", "both"}
+        brain_available = "brain" in self.assets
+        access = plan["data_access"]
+        if set(access) != set(self.assets):
+            raise ValueError(
+                "plan.data_access must name every mounted asset exactly once; "
+                f"mounted={sorted(self.assets)}, declared={sorted(access)}"
+            )
+        non_brain = set(self.assets) - {"brain"}
+        if source in {"measured", "both"} and non_brain and not any(access.get(k) for k in non_brain):
+            raise ValueError("plan.data_access declares no active readable data")
+        if uses_brain and not brain_available:
+            raise ValueError("Model predictions require an available brain bundle")
+        if uses_brain and not access.get("brain"):
+            raise ValueError("response_source needs brain but data_access['brain'] is empty")
+        for asset_name, subpaths in access.items():
+            root = self.assets[asset_name]
+            for sub in subpaths:
+                rel = sub.strip("/")
+                if not rel:
+                    continue
+                if not root.is_dir():
+                    raise ValueError(f"Asset {asset_name!r} is a single file; use [''] instead of {sub!r}")
+                target = relative_file(root, rel)
+                if any(_is_forbidden_segment(p) for p in Path(rel).parts):
+                    raise ValueError(f"data_access[{asset_name!r}] subpath {sub!r} is forbidden")
+                if not target.exists():
+                    cands: list[str] = []
+                    for d1 in sorted(root.iterdir()):
+                        if d1.name.startswith(".") or _is_forbidden_segment(d1.name):
+                            continue
+                        cands.append(d1.name)
+                        if d1.is_dir():
+                            for d2 in sorted(d1.iterdir()):
+                                if not d2.name.startswith(".") and not _is_forbidden_segment(d2.name):
+                                    cands.append(f"{d1.name}/{d2.name}")
+                    near = difflib.get_close_matches(rel, cands, n=4, cutoff=0.4) or cands[:8]
+                    raise ValueError(
+                        f"data_access[{asset_name!r}] subpath {sub!r} does not exist; "
+                        f"closest valid paths: {near}"
+                    )
+
+    def schema_repair(self, error: str, plan: dict | None, response_text: str = "") -> dict:
+        paths = repair_paths(error, plan) if plan is not None else []
+        fields = repair_context(plan, paths) if plan is not None else []
+        request = {
+            "error": error[:1200], "affected_fields": fields,
+            "response_excerpt": response_text[:1200] if plan is None else "",
+        }
+        if len(json.dumps(request, ensure_ascii=False)) > 16_000:
+            raise ValueError("Schema repair context exceeds 16,000 characters; narrow the failing field")
+        instruction = json_object(self.model(self.repairer, [
+            {"role": "system", "content": self.spec + (
+                "\nYou format deterministic plan-validation errors for a planner. "
+                "Use only the supplied error and affected fields. Return one JSON object "
+                "{\"instruction\": \"short, concrete correction\"}. "
+                "Preserve scientific decisions. Never turn a confirmatory test into an estimate "
+                "just to pass a statistical reachability check."
+            )},
+            {"role": "user", "content": json.dumps(request, ensure_ascii=False)},
+        ], json_output=True)).get("instruction")
+        if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 1500:
+            raise ValueError("Schema repair model must return a short instruction")
+        return {"kind": "schema", "error": error[:1200], "instruction": instruction.strip(), "paths": paths}
+
+    def plan_and_audit(self, revision_reason: str = "") -> tuple[dict, dict]:
+        path = self.root / "plan.locked.json"
+        state_path = self.root / "planning.state.json"
+        if path.exists() and not revision_reason and not state_path.exists():
+            plan = read_json(path)
+            if not (self.root / "audit.json").is_file():
+                raise ValueError("Locked plan lacks its audit record")
+            audit = read_json(self.root / "audit.json")
+            if audit.get("plan_sha256") != sha256_file(path) or audit.get("verdict") != "PASS":
+                raise ValueError("Audit and locked plan disagree")
+            validate_plan(plan, legacy_identifiers=True)
+            self._validate_data_access(plan)
+            preflight = check_stat_reachability(plan)
+            if preflight["blocking_issues"]:
+                raise ValueError(str(preflight["blocking_issues"]))
+            if plan.get("response_source", "measured") in {"model", "both"}:
+                brain_bundle_digest(self.assets["brain"])
+            return plan, preflight
+        paper, excerpt_meta = paper_excerpt(paper_text(self.paper_path))
+        atomic_json(self.root / "paper_excerpt.json", excerpt_meta)
+        def _asset_block(name, path):
+            head = f"/inputs/{name} -> ({'dir' if path.is_dir() else path.name})"
+            if not path.is_dir():
+                return head
+            tree = asset_listing(path)
+            return head + "\n" + "\n".join("    " + line for line in tree.splitlines()) if tree else head
+        available = "\n".join(_asset_block(name, path) for name, path in self.assets.items())
+        if self.laion_vision:
+            available += "\nVerified LAION image inputs: " + json.dumps(self.laion_vision, ensure_ascii=False)
+        brain_available = "brain" in self.assets
+        if brain_available:
+            available += ("\nOptional brain backend: LAION Individual five-model mean. ROI: " + ", ".join(MAIN_ROIS))
+        else:
+            available += "\nNo brain backend available. Choose measured or none."
+        system = self.spec + (
+            "\nReturn JSON with claims [{id,source,prediction,primary_metric,control_metrics?:[str]}], "
+            "primary_metric, each control_metrics entry and each check must be short literal "
+            "identifiers (1–80 characters from a-z, 0-9, underscore or pipe). Put descriptions in prediction. "
+            "rois [str], conditions, preprocessing_chain, paper_code_conflicts, undisclosed_assumptions. "
+            "Set response_source (measured|model|both|none) and protocol (main|face|legacy_session) for brain "
+            "responses. Use none and omit protocol when analyzing no brain responses. "
+            f"Optional statistics use test in {SUPPORTED_TESTS}; for custom, describe method, analysis unit and "
+            "decision rule in method; for built-ins declare n, alternative, alpha and applicable parameters. "
+            "A built-in test is read as confirmatory (decision=significance) unless you set "
+            "decision=estimate for a purely descriptive number; only confirmatory tests must clear alpha. "
+            "Only use seeds (object), checks (list of names) and require_figures (bool) as the paper needs. "
+            "Also return data_access: an object mapping EVERY mounted asset name to the list of relative "
+            "subpaths your implementation needs ([] if the asset is not needed at all, \"\" for the whole "
+            "asset). The executor can only read the subpaths you declare here, so declare exactly what the "
+            "analysis touches and nothing broader."
+        )
+        content = [{"type": "text", "text": f"Available assets:\n{available}\nPaper:\n{paper}"}]
+        content += [image_part(p) for p in self.figure_paths]
+        if state_path.exists():
+            state = read_json(state_path)
+            plan, feedback, attempt = state["plan"], state["feedback"], state["attempt"]
+        elif path.exists() and revision_reason:
+            plan = read_json(path)
+            feedback = {"kind": "review", "issues": [{"problem": revision_reason,
+                         "fix": revision_reason}], "paths": repair_paths(revision_reason, plan)}
+            attempt = 0
+        else:
+            plan, feedback, attempt = None, None, 0
+
+        def checkpoint() -> None:
+            atomic_json(state_path, {"plan": plan, "feedback": feedback, "attempt": attempt})
+
+        if revision_reason and not state_path.exists():
+            checkpoint()
+        while True:
+            attempt += 1
+            if plan is None:
+                response = self.model(self.kimi, [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": content + [{"type": "text", "text": (
+                        feedback["instruction"] if feedback else revision_reason or "Plan the experiment."
+                    )}]},
+                ], json_output=True)
+                try:
+                    plan = json_object(response)
+                    feedback = None
+                    checkpoint()
+                except (ValueError, KeyError, TypeError) as exc:
+                    self.retry_count += 1
+                    atomic_json(self.root / f"plan.invalid-{attempt}.json", {"error": str(exc)})
+                    feedback = self.schema_repair(str(exc), None, str(response.get("content", "")))
+                    checkpoint()
+                    continue
+            elif feedback is not None:
+                fields = repair_context(plan, feedback["paths"])
+                base_issues = (feedback["issues"] if feedback["kind"] == "review" else [
+                    {"problem": feedback["error"], "fix": feedback["instruction"]}])
+                issues_payload = ([*base_issues, feedback["edit_error"]]
+                                  if feedback.get("edit_error") else base_issues)
+                repair_request = {"issues": issues_payload, "allowed_fields": fields}
+                if len(json.dumps(repair_request, ensure_ascii=False)) > 20_000:
+                    raise ValueError("Plan repair request exceeds 20,000 characters; narrow review locations")
+                response = self.model(self.kimi, [
+                    {"role": "system", "content": (
+                        "Return JSON {\"edits\":[{\"path\":[...],\"value\":...}]}. "
+                        "To add missing claims, use {\"path\":[\"claims\"],\"append\":[...]}. "
+                        "Change only paths within allowed_fields. Keep unreviewed claims unchanged "
+                        "and retain the order and IDs of every existing claim. "
+                        "Every claim needs {id,source,prediction,primary_metric,control_metrics?:[str]}; "
+                        "primary_metric, each control_metrics entry and each check must be 1–80 char "
+                        "[a-z0-9_|] identifiers (never 'not_testable'; put descriptions, formulas and "
+                        "untestable reasons in prediction). "
+                        f"Optional statistics use test in {SUPPORTED_TESTS}. "
+                        "The program will merge these edits, run full local validation, and submit the "
+                        "whole plan to the independent scientific reviewer."
+                    )},
+                    {"role": "user", "content": json.dumps(repair_request, ensure_ascii=False)},
+                ], json_output=True)
+                try:
+                    plan = apply_plan_edits(plan, json_object(response).get("edits"), feedback["paths"])
+                    feedback = None
+                    checkpoint()
+                except (ValueError, KeyError, TypeError) as exc:
+                    self.retry_count += 1
+                    atomic_json(self.root / f"plan.invalid-{attempt}.json", {"error": str(exc)})
+                    feedback["edit_error"] = {"problem": str(exc),
+                                              "fix": "Return valid edits within allowed_fields"}
+                    checkpoint()
+                    continue
+            try:
+                validate_plan(plan)
+                uses_brain = plan.get("response_source", "measured") in {"model", "both"}
+                self._validate_data_access(plan)
+                preflight = check_stat_reachability(plan)
+                if preflight["blocking_issues"]:
+                    raise ValueError(str(preflight["blocking_issues"]))
+            except (ValueError, KeyError, TypeError) as exc:
+                self.retry_count += 1
+                atomic_json(self.root / f"plan.invalid-{attempt}.json", {"error": str(exc)})
+                feedback = self.schema_repair(str(exc), plan)
+                checkpoint()
+                continue
+            atomic_json(self.root / f"plan.attempt-{attempt}.json", plan)
+            audit = json_object(self.model(self.reviewer, [
+                {"role": "system", "content": self.plan_checklist},
+                {"role": "user", "content": json.dumps({
+                    "laion_spec": self.spec, "paper": paper, "paper_excerpt_meta": excerpt_meta,
+                    "laion_vision": self.laion_vision,
+                    "brain_available": brain_available, "plan": plan, "preflight": preflight,
+                    "assets": {name: asset_listing(path) for name, path in self.assets.items()},
+                }, ensure_ascii=False)},
+            ], json_output=True))
+            atomic_json(self.root / f"audit.attempt-{attempt}.json", audit)
+            if audit.get("verdict") == "PASS" and audit.get("blocking_issues") == []:
+                if uses_brain:
+                    brain_bundle_digest(self.assets["brain"])
+                staged = self.root / "plan.pending.json"
+                atomic_json(staged, plan)
+                atomic_json(self.root / "audit.json", {**audit, "plan_sha256": sha256_file(staged)})
+                staged.replace(path)
+                state_path.unlink(missing_ok=True)
+                return plan, preflight
+            issues = audit.get("blocking_issues")
+            if audit.get("verdict") != "REVISE" or not isinstance(issues, list) or not issues:
+                raise ValueError("Plan reviewer must return PASS with no issues or REVISE with located blocking issues")
+            paths = []
+            compact_issues = []
+            for issue in issues:
+                if not isinstance(issue, dict) or not isinstance(issue.get("fix"), str) or not issue["fix"].strip():
+                    raise ValueError("Plan reviewer must give a concrete fix for each blocking issue")
+                locations = issue.get("paths") or [issue.get("where", "")]
+                if not isinstance(locations, list) or not all(isinstance(x, str) for x in locations):
+                    raise ValueError("Plan reviewer must locate each blocking issue by plan field")
+                for location in locations:
+                    for item in repair_paths(location, plan):
+                        if item not in paths:
+                            paths.append(item)
+                compact_issues.append({
+                    "paths": locations,
+                    **{key: issue[key] for key in ("issue", "why", "fix", "evidence_ref", "evidence")
+                       if isinstance(issue.get(key), str) and issue[key].strip()},
+                })
+            self.retry_count += 1
+            feedback = {"kind": "review", "issues": compact_issues, "paths": paths}
+            checkpoint()
+
+    def run_container(self, code: Path, output: Path, shards: Path, mode: str, *, read_only=False) -> dict:
+        remaining = int(self.args.seconds - (time.monotonic() - self.started))
+        if remaining < 5:
+            raise RuntimeError("Run time budget exhausted")
+        name = f"laion-{uuid.uuid4().hex[:12]}"
+        plan_path = self.root / "plan.locked.json"
+        locked = read_json(plan_path)
+        uses_brain = locked.get("response_source", "measured") in {"model", "both"}
+        if uses_brain and "brain" not in self.assets:
+            raise ValueError("Locked plan requires an available brain bundle")
+        access = locked.get("data_access") or {}
+        mounted = {name: path for name, path in self.assets.items()
+                   if access.get(name) and (name != "brain" or uses_brain)}
+        mounts = [
+            (code, "/code", read_only), (output, "/out", False), (shards, "/shards", False),
+            (plan_path, "/plan.json", True),
+            (ROOT / "primitives.py", "/support/primitives.py", True),
+            *((path, f"/inputs/{key}", True) for key, path in mounted.items()),
+        ]
+        clean_env = None
+        if self.backend == "bwrap":
+            assert self.env_root is not None
+            command = [
+                "bwrap", "--ro-bind", "/usr", "/usr",
+                "--ro-bind", "/etc", "/etc", "--ro-bind", "/sys", "/sys",
+            ]
+            for link_name in ("/bin", "/lib", "/lib64", "/sbin"):
+                p = Path(link_name)
+                if p.is_symlink():
+                    command += ["--symlink", os.readlink(p), link_name]
+                elif p.is_dir():
+                    command += ["--ro-bind", link_name, link_name]
+            command += ["--dev-bind", "/dev", "/dev"] if self.args.gpu else ["--dev", "/dev"]
+            command += [
+                "--proc", "/proc", "--tmpfs", "/tmp",
+                "--ro-bind", str(self.env_root), str(self.env_root),
+                "--unshare-net", "--die-with-parent",
+            ]
+            for source, target, ro in mounts:
+                command += ["--ro-bind" if ro else "--bind", str(source), target]
+            command += ["--chdir", "/code", "bash", "reproduce.sh", mode]
+            clean_env = {
+                "PATH": f"{self.env_root / 'bin'}:/usr/local/bin:/usr/bin:/bin",
+                "HOME": "/tmp", "MPLCONFIGDIR": "/tmp/mpl",
+                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "/support",
+                "LAION_GUARDS_PATH": "/out/guards.json",
+                "LAION_SHARDS_DIR": "/shards",
+            }
+            if self.laion_asset in mounted:
+                clean_env["LAION_DATA_ROOT"] = f"/inputs/{self.laion_asset}"
+        else:
+            command = [
+                "docker", "run", "--rm", "--name", name, "--network", "none",
+                "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/code",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "HOME=/tmp",
+                "--env", "MPLCONFIGDIR=/tmp/mpl",
+                "--env", "LAION_GUARDS_PATH=/out/guards.json",
+                "--env", "LAION_SHARDS_DIR=/shards",
+            ]
+            if self.args.gpu:
+                command += ["--gpus", "all"]
+            for source, target, ro in mounts:
+                if "," in str(source):
+                    raise ValueError("Docker bind sources cannot contain commas")
+                command += ["--mount", f"type=bind,source={source},target={target}" + (",readonly" if ro else "")]
+            if self.laion_asset in mounted:
+                command += ["--env", f"LAION_DATA_ROOT=/inputs/{self.laion_asset}"]
+            command += ["--env", "PYTHONPATH=/support", self.inputs["runtime"], "bash", "reproduce.sh", mode]
+        log = self.logs / f"{name}.log"
+        with log.open("wb") as handle:
+            try:
+                result = subprocess.run(command, stdout=handle, stderr=handle, timeout=remaining, env=clean_env)
+            except subprocess.TimeoutExpired:
+                if self.backend == "docker":
+                    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=15)
+                raise RuntimeError(f"Execution timed out: {log.name}") from None
+        with log.open("rb") as handle:
+            handle.seek(max(0, log.stat().st_size - 4000))
+            tail = handle.read().decode(errors="replace")
+        return {"exit_code": result.returncode, "log": log.name, "tail": tail}
+
+    @staticmethod
+    def declared_assets(plan: dict) -> set:
+        uses_brain = plan.get("response_source", "measured") in {"model", "both"}
+        return {
+            name for name, paths in (plan.get("data_access") or {}).items()
+            if paths and (name != "brain" or uses_brain)
+        }
+
+    @staticmethod
+    def filter_declared(plan: dict, asset_name: str, rel: str, entries: list) -> list:
+        """Hide sibling names the planner did not declare, while keeping ancestors walkable."""
+        access = (plan.get("data_access") or {}).get(asset_name) or []
+        if "" in access:
+            return entries
+        base = rel.strip("/")
+        allowed, deep_open = set(), False
+        for entry in access:
+            entry = entry.strip("/")
+            if not entry:
+                continue
+            if not base:
+                allowed.add(entry.split("/")[0])
+            elif entry == base:
+                deep_open = True
+            elif entry.startswith(base + "/"):
+                allowed.add(entry[len(base) + 1:].split("/")[0])
+        return entries if deep_open else [e for e in entries if e in allowed]
+
+    def check_data_access(self, plan: dict, asset_name: str, rel: str) -> None:
+        """The planner decides what the executor may read; anything else is refused."""
+        if asset_name == "brain" and plan.get("response_source", "measured") not in {"model", "both"}:
+            raise ValueError("Asset 'brain' is only mounted when response_source is 'model' or 'both'")
+        access = (plan.get("data_access") or {}).get(asset_name) or []
+        if not access:
+            raise ValueError(
+                f"Asset {asset_name!r} is not declared in plan.data_access; it is not readable this run")
+        if "" in access:
+            return
+        target = rel.strip("/")
+        if not target:
+            return
+        for entry in access:
+            entry = entry.strip("/")
+            if not entry:
+                return
+            if target == entry or target.startswith(entry + "/"):
+                return
+            if entry.startswith(target + "/"):
+                return
+        raise ValueError(
+            f"inputs/{asset_name}/{target} is outside plan.data_access {access}; "
+            "only the subpaths chosen by the planning stage are visible")
+
+    def dispatch(self, name: str, args: dict, plan: dict) -> dict:
+        if name not in PARAMS or set(args) != set(PARAMS[name]):
+            raise ValueError("Unknown tool or incorrect arguments")
+        if name == "list_files":
+            sub = args["path"].strip().strip("/")
+            if not sub:
+                return {"candidate": sorted(file_map(self.code)),
+                        "readable_inputs": sorted(self.declared_assets(plan))}
+            if sub == "inputs":
+                return {"entries": sorted(self.declared_assets(plan))}
+            if sub.startswith("inputs/"):
+                parts = sub.split("/", 2)
+                asset = self.assets[parts[1]]
+                rel = parts[2] if len(parts) > 2 else ""
+                self.check_data_access(plan, parts[1], rel)
+                level = len([x for x in rel.split("/") if x])
+                decl = (plan.get("data_access") or {}).get(parts[1]) or []
+                max_decl = max((len([x for x in d.split("/") if x]) for d in decl), default=0)
+                allowed = max(asset_depth(asset), max_decl)
+                if level > allowed:
+                    raise ValueError(
+                        f"Listing {sub!r} is {level} levels deep; this asset exposes {allowed} "
+                        "level(s). Read values through primitives loaders instead of browsing deeper."
+                    )
+                target = relative_file(asset, rel) if rel else asset
+            else:
+                target = relative_file(self.code, sub)
+            if not target.is_dir():
+                if any(_is_forbidden_segment(p) for p in target.parts):
+                    raise ValueError("Access to forbidden or cross-dataset files is blocked")
+                return {"file": target.name, "bytes": target.stat().st_size}
+            entries = sorted(e for e in os.listdir(target) if not _is_forbidden_segment(e))[:120]
+            if sub.startswith("inputs/"):
+                entries = self.filter_declared(plan, parts[1], rel, entries)
+            return {"entries": entries}
+        if name == "read_file":
+            path = args["path"]
+            start, end = args["start"], args["end"]
+            if type(start) is not int or type(end) is not int or not 1 <= start <= end <= start + 399:
+                raise ValueError("Supply an inclusive 1-based range of at most 400 lines")
+            if path.startswith("inputs/"):
+                parts = path.split("/", 2)
+                asset = self.assets[parts[1]]
+                rel = parts[2] if len(parts) > 2 else ""
+                self.check_data_access(plan, parts[1], rel)
+                target = relative_file(asset, rel) if rel else asset
+            else:
+                target = relative_file(self.code, path)
+            if any(_is_forbidden_segment(p) for p in target.parts):
+                raise ValueError("Access to forbidden or cross-dataset files is blocked")
+            if target.stat().st_size > 2_000_000:
+                raise ValueError("File too large for text tool")
+            with target.open(encoding="utf-8") as handle:
+                lines = list(itertools.islice(handle, start - 1, end))
+            block = "".join(lines).rstrip("\n")
+            return {"path": path, "start": start, "end": start + len(lines) - 1,
+                    "text": block[:8000], "truncated": len(block) > 8000}
+        if name == "write_file":
+            target = relative_file(self.code, args["path"])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_text(target, args["content"])
+            return {"written": args["path"]}
+        if name == "edit_file":
+            target = relative_file(self.code, args["path"])
+            if not target.is_file():
+                raise ValueError(f"File does not exist: {args['path']}")
+            text = target.read_text(encoding="utf-8")
+            count = text.count(args["old"])
+            if not args["old"] or count != 1:
+                raise ValueError(f"old snippet must appear exactly once (found {count})")
+            atomic_text(target, text.replace(args["old"], args["new"], 1))
+            return {"edited": args["path"]}
+        code = file_map(self.code)
+        if "reproduce.sh" not in code:
+            raise ValueError("Write reproduce.sh before running")
+        if name == "run_experiment" and self.known_code != code:
+            raise ValueError("Run run_check on this exact code version first")
+        mode = "check" if name == "run_check" else "full"
+        code_digest = canonical_sha256(code)[:16]
+        shards = self.work / "shards" / code_digest
+        shards.mkdir(parents=True, exist_ok=True)
+        directory = self.work / f"{mode}-{code_digest}-{uuid.uuid4().hex[:6]}"
+        directory.mkdir()
+        result = self.run_container(self.code, directory, shards, mode, read_only=True)
+        self.last_out_dir = directory
+        if result["exit_code"] == 0:
+            file_map(directory)
+            verify_guards(directory / "guards.json", plan, full=(mode == "full"), code_dir=self.code)
+            if mode == "check":
+                load_results(directory / "smoke.csv", plan, full=False)
+                self.known_code = code
+            else:
+                load_results(directory / "results.csv", plan)
+                if plan.get("require_figures") and not list((directory / "figures").glob("*.png")):
+                    raise ValueError("Full run must write at least one PNG under /out/figures/")
+                atomic_json(self.root / "execution.done.json", {
+                    "code": code, "code_sha256": code_digest, "path": str(directory),
+                })
+        else:
+            self.retry_count += 1
+        return result
+
+    def environment_note(self, plan: dict) -> dict:
+        """What the executor may see: the plan's declared data access, blocked paths, review history."""
+        access = plan.get("data_access") or {}
+        uses_brain = plan.get("response_source", "measured") in {"model", "both"}
+        assets = {}
+        for name, path in self.assets.items():
+            declared = access.get(name) or []
+            active = bool(declared) and (name != "brain" or uses_brain)
+            info = {
+                "readable": active,
+                "declared_subpaths": declared if active else [],
+                "whole_asset": active and ("" in declared),
+                "visible_levels": asset_depth(path) if path.is_dir() else 0,
+            }
+            if name == "brain" and not uses_brain:
+                info["mount_note"] = "brain mounts only when response_source is model or both"
+            assets[name] = info
+        blocked = sorted(FORBIDDEN_NAMES)
+        objections, invalid = [], []
+        for path in sorted(self.root.glob("audit.attempt-*.json")):
+            try:
+                issues = read_json(path).get("blocking_issues") or []
+            except (OSError, ValueError):
+                continue
+            for issue in issues[:4]:
+                text = str(issue)
+                if text not in objections:
+                    objections.append(text)
+        for path in sorted(self.root.glob("plan.invalid-*.json")):
+            try:
+                invalid.append(str(read_json(path).get("error", ""))[:200])
+            except (OSError, ValueError):
+                continue
+        return {
+            "assets": assets,
+            "access_rule": "list_files/read_file on inputs/<asset> only accept the declared_subpaths",
+            "not_mounted_and_refused": blocked,
+            "raw_loaders_blocked_in_code": ["numpy.load", "numpy.fromfile", "pickle.load", "h5py"],
+            "use_instead": ["primitives.load_*", "primitives.save_shard/load_shard", "primitives.predict_roi"],
+            "reviewer_objections_seen_in_planning": objections[:6],
+            "plan_validation_errors_seen": invalid[:4],
+        }
+
+    def execute(self, plan: dict, repair_note: str = "") -> None:
+        done = self.root / "execution.done.json"
+        if not repair_note and done.exists() and read_json(done).get("code") == file_map(self.code):
+            return
+        done.unlink(missing_ok=True)
+        transcript = self.work / "transcript.json"
+        identity = canonical_sha256({"plan": plan, "inputs": self.inputs})
+        state = {"identity": identity, "known_code": None, "turns": [], "repair_note": ""}
+        if transcript.exists():
+            state = read_json(transcript)
+            if state.get("identity") != identity:
+                raise ValueError("Execution transcript differs from the locked plan or run inputs")
+        if repair_note:
+            state["repair_note"] = repair_note
+        self.known_code = state["known_code"]
+        turns = state["turns"]
+        prompt_note = ("\nClean verification failed; fix this issue:\n" + state["repair_note"]
+                       if state["repair_note"] else "")
+        atomic_json(transcript, state)
+        env_note = self.environment_note(plan)
+        prefix = [
+            {"role": "system", "content": self.spec + (
+                "\nImplement the locked plan using local tools. Python inside Docker imports `primitives` "
+                "from /support (`PYTHONPATH=/support`), reads `/plan.json` and `/inputs/*`, may cache "
+                "per-code-version shards in `/shards`, and writes outputs to `/out`. "
+                "Write `reproduce.sh` accepting `check` or `full`: "
+                "Both modes must execute the named checks and log each through primitives.record_analysis_check. "
+                "`check` writes `/out/smoke.csv`. "
+                "`full` runs any locked built-in tests or the exact custom method and writes `/out/results.csv` "
+                "(columns: claim_id,metric,value — one row per metric; CIs can use separate endpoints). "
+                "Use the exact locked identifiers as metric and check names. "
+                "Each claim needs the locked primary_metric and all control_metrics, with finite values, "
+                "or a single metric=not_testable row with a concrete reason in value. "
+                "Use predict_roi if response_source is model or both. "
+                "When require_figures is true, save PNGs in /out/figures from the official result data."
+            )},
+            {"role": "user", "content": json.dumps({
+                "plan": plan, "laion_vision": self.laion_vision, "environment": env_note,
+            }, ensure_ascii=False) + prompt_note},
+        ]
+        context_bytes = getattr(self.args, "context_bytes", EXECUTION_CONTEXT_BYTES)
+        tools = tool_schemas()
+        while True:
+            turn = turns[-1] if turns else None
+            pending = turn and len(turn["results"]) < len(turn["reply"].get("tool_calls") or [])
+            if not pending:
+                if len(turns) >= self.args.turns:
+                    raise RuntimeError(f"Execution turn budget exhausted after {len(turns)} turns; saved execution/transcript.json")
+                messages = execution_messages(prefix, turns, context_bytes)
+                for attempt in range(3):
+                    try:
+                        reply = self.model(self.kimi, messages, tools=tools)
+                        break
+                    except LLMContextLimit:
+                        next_limit = max(len(json.dumps(prefix, ensure_ascii=False).encode("utf-8")) + 256,
+                                         context_bytes // 2)
+                        compact = execution_messages(prefix, turns, next_limit)
+                        if attempt == 2 or compact == messages:
+                            raise
+                        context_bytes, messages = next_limit, compact
+                turn = {"reply": reply, "results": [], "inflight": None,
+                        "prompt_tokens": self.kimi.last_usage.get("prompt_tokens")}
+                turns.append(turn)
+                atomic_json(transcript, state)
+            calls = turn["reply"].get("tool_calls") or []
+            finished = False
+            for call in calls[len(turn["results"]):]:
+                if turn["inflight"] == call["id"]:
+                    result = {"error": "Previous tool call was interrupted. Inspect current files before retrying."}
+                elif finished:
+                    result = {"skipped": "Experiment already passed"}
+                else:
+                    turn["inflight"] = call["id"]
+                    atomic_json(transcript, state)
+                    try:
+                        name = call["function"]["name"]
+                        result = self.dispatch(name, json.loads(call["function"]["arguments"]), plan)
+                        finished = (name == "run_experiment" and result.get("exit_code") == 0 and done.is_file())
+                    except (ValueError, KeyError, IndexError, OSError, TypeError) as exc:
+                        self.retry_count += 1
+                        result = {"error": str(exc)}
+                turn["results"].append({
+                    "role": "tool", "tool_call_id": call["id"],
+                    "content": json.dumps(result, ensure_ascii=False),
+                })
+                turn["inflight"] = None
+                state["known_code"] = self.known_code
+                atomic_json(transcript, state)
+            if finished:
+                return
+
+    def current_verification(self, code: dict) -> dict | None:
+        try:
+            record = read_json(self.root / "verification.done.json")
+            out = relative_file(self.root, record["directory"])
+            frozen = relative_file(self.root, record["frozen"])
+            if (out.is_dir() and frozen.is_dir() and record["code"] == code == file_map(frozen)
+                    and record["plan_sha256"] == sha256_file(self.root / "plan.locked.json")
+                    and record["artifacts"] == file_map(out)):
+                return record
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def completed(self) -> bool:
+        marker = self.root / "completion.done.json"
+        if marker.is_file() and self.current_verification(file_map(self.code)):
+            try:
+                return read_json(marker) == self.completion_hashes()
+            except (OSError, ValueError):
+                pass
+        return False
+
+    def completion_hashes(self) -> dict:
+        return {
+            name: sha256_file(self.root / name)
+            for name in ("verification.done.json", "report.md", "claim_to_source_map.json",
+                         "figure_audit.json", "final_audit.json")
+        }
+
+    def clean_verify(self, plan: dict, preflight: dict) -> None:
+        code = file_map(self.code)
+        code_digest = canonical_sha256(code)[:16]
+        record = self.root / "verification.done.json"
+        verification = self.current_verification(code)
+        if verification is None:
+            frozen = self.root / f"frozen-{code_digest}-{uuid.uuid4().hex[:6]}"
+            shutil.copytree(self.code, frozen)
+            if file_map(frozen) != code:
+                raise ValueError("Candidate changed during freeze")
+            out = self.root / f"clean_verify-{code_digest}-{uuid.uuid4().hex[:6]}"
+            clean_shards = self.work / f"clean_shards-{uuid.uuid4().hex[:8]}"
+            out.mkdir()
+            clean_shards.mkdir(parents=True)
+            result = self.run_container(frozen, out, clean_shards, "full", read_only=True)
+            if result["exit_code"]:
+                raise RuntimeError(f"Independent replay failed ({result['log']}): {result['tail'][-600:]}")
+            artifacts = file_map(out)
+            verify_guards(out / "guards.json", plan, full=True, code_dir=frozen)
+            load_results(out / "results.csv", plan)
+            if plan.get("require_figures") and not list((out / "figures").glob("*.png")):
+                raise ValueError("Independent replay did not produce figures under figures/")
+            verification = {
+                "code": code, "code_sha256": code_digest, "frozen": frozen.name,
+                "directory": out.name, "artifacts": artifacts,
+                "plan_sha256": sha256_file(self.root / "plan.locked.json"),
+            }
+            atomic_json(record, verification)
+        out = relative_file(self.root, verification["directory"])
+        figures = sorted((out / "figures").glob("*.png"))
+        rows = load_results(out / "results.csv", plan)
+        evidence = json.dumps({
+            "plan": plan, "design_resolution": preflight["tests"], "rows": rows,
+        }, ensure_ascii=False)
+        visual = {"verdict": "SKIP", "reason": "No figures produced"}
+        if figures:
+            visual = json_object(self.model(self.kimi, [
+                {"role": "system", "content": (
+                    "Layout/label sanity check only: verify panel titles, legends, and plotted numbers "
+                    "do not contradict supplied `rows`. Return JSON {\"verdict\": \"PASS\"|\"REVISE\", \"issues\": [...]}."
+                )},
+                {"role": "user", "content": [{"type": "text", "text": evidence}] + [image_part(p) for p in figures]},
+            ], json_output=True))
+        atomic_json(self.root / "figure_audit.json", visual)
+        if figures and visual.get("verdict") != "PASS":
+            record.unlink(missing_ok=True)
+            raise RuntimeError(f"Figure audit REVISE: {visual.get('issues')}")
+        frozen = relative_file(self.root, verification["frozen"])
+        code_for_review = {}
+        total_chars = 0
+        for name in code:
+            path = frozen / name
+            if path.suffix not in {".py", ".sh", ".r", ".R", ".jl", ".m"}:
+                continue
+            if total_chars + path.stat().st_size > 80_000:
+                raise ValueError("Frozen analysis source exceeds the 80 KB review limit")
+            code_for_review[name] = path.read_text(encoding="utf-8")
+            total_chars += path.stat().st_size
+        review_evidence = json.dumps({
+            "plan": plan, "design_resolution": preflight["tests"], "rows": rows,
+            "guards": verify_guards(out / "guards.json", plan, full=True), "frozen_source": code_for_review,
+        }, ensure_ascii=False)
+        not_testable = sum(row["metric"] == "not_testable" for row in rows)
+        for _ in range(3):
+            conclusion = json_object(self.model(self.reviewer, [
+                {"role": "system", "content": self.final_checklist},
+                {"role": "user", "content": review_evidence},
+            ], json_output=True))
+            atomic_json(self.root / "final_audit.json", {**conclusion, "audit_scope": FINAL_AUDIT_SCOPE})
+            if conclusion.get("verdict") == "REVISE":
+                raise ValueError(f"Final evidence review REVISE: {conclusion.get('issues')}")
+            grade, summary = conclusion.get("grade"), conclusion.get("summary")
+            if (conclusion.get("verdict") == "PASS" and grade in VERDICTS
+                    and (not not_testable or grade != "fully")
+                    and (not_testable < len(plan["claims"]) or grade == "unclear")
+                    and isinstance(summary, str) and summary.strip()
+                    and not re.search(r"(?<!\w)[+-]?\d+(?:\.\d+|%)", summary)):
+                break
+            self.retry_count += 1
+        else:
+            raise ValueError("Reviewer did not produce a compliant qualitative verdict within 3 attempts")
+        mapping = [
+            {"claim_id": row["claim_id"], "metric": row["metric"],
+             "file": f"{out.name}/results.csv", "data_row": i + 1, "column": "value"}
+            for i, row in enumerate(rows)
+        ]
+        atomic_json(self.root / "claim_to_source_map.json", mapping)
+        lines = [
+            "# LAION 复现实验报告", "", f"**结论评级**：`{grade}`", "", summary.strip(), "",
+            f"响应来源：`{plan.get('response_source', 'measured')}`。", "",
+            f"终审范围：{FINAL_AUDIT_SCOPE}", "",
+            *(["## 统计分辨率预检", ""] if preflight["tests"] else []),
+            *[f"- `{t['test']}` (n={t['n']}, family={t['family_size']}): min_attainable_p={t['minimum_decision_p']:.4f}"
+              + (f", MDE_80%={t['mde_standardized_80pct_power']:.3f}" if "mde_standardized_80pct_power" in t else "")
+              + (f", TOST_power0={t['tost_power_at_zero_difference']:.3f}" if "tost_power_at_zero_difference" in t else "")
+              for t in preflight["tests"]],
+            "", "## 干净沙箱独立复跑结果", "",
+            *[f"- `{row['claim_id']}` / `{row['metric']}` = {row['value']}" for row in rows],
+            "", f"正式数据文件：`{out.name}/results.csv`。",
+            *([f"图表目录：`{out.name}/figures/`。"] if figures else []),
+        ]
+        atomic_text(self.root / "report.md", "\n".join(lines) + "\n")
+        atomic_json(self.root / "completion.done.json", self.completion_hashes())
+        append_lesson(self.root, f"completed:{grade}", f"rois={plan['rois']}", retries=self.retry_count)
+
+    def render_failure_report(self, reason: str) -> None:
+        completed = [name for name in ("plan.locked.json", "execution.done.json", "verification.done.json")
+                     if (self.root / name).is_file()]
+        lines = [
+            "# LAION 复现实验报告（未完成 / 技术中断）", "",
+            "**结论评级**：`unclear` (`technical_failure`)", "",
+            f"- **中断原因**：{reason}",
+            f"- **已完成检查点**：{', '.join(completed) if completed else '无'}",
+            *(["- 已保存执行对话与工具记录。用相同参数和输出目录可继续。"]
+              if (self.work / "transcript.json").is_file() else []),
+            "- **局限性说明**：运行在预算或验证约束内未能走完独立终审，依据规范不作肯定性科学推断。",
+        ]
+        atomic_text(self.root / "report.md", "\n".join(lines) + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paper", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--runtime", required=True, help="Python env path (for bwrap) or Docker image tag")
+    parser.add_argument("--backend", choices=("auto", "bwrap", "docker"), default="auto",
+                        help="Isolation sandbox backend (default: auto)")
+    parser.add_argument("--allow-root", type=Path, action="append", required=True,
+                        help="Positive allowlist directory for --paper, --figure, and --asset")
+    parser.add_argument("--asset", action="append", default=[], help="Explicit read-only NAME=PATH")
+    parser.add_argument("--figure", type=Path, action="append", default=[])
+    parser.add_argument("--seconds", type=int, required=True)
+    parser.add_argument("--tokens", type=int, required=True)
+    parser.add_argument("--turns", type=int, default=24)
+    parser.add_argument("--context-bytes", type=int, default=EXECUTION_CONTEXT_BYTES,
+                        help="Bound the UTF-8 size of the executor's message window")
+    parser.add_argument("--gpu", action="store_true")
+    args = parser.parse_args()
+    if min(args.seconds, args.tokens, args.turns, getattr(args, "context_bytes", EXECUTION_CONTEXT_BYTES)) <= 0:
+        parser.error("Budgets and turn count must be positive")
+    required = ("KIMI_BASE_URL", "KIMI_API_KEY", "KIMI_MODEL",
+                "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL")
+    missing = [name for name in required if not os.environ.get(name, "").strip()]
+    if missing:
+        parser.error("Missing environment variables: " + ", ".join(missing))
+    run = None
+    try:
+        run = Reproduction(args)
+        plan, preflight = run.plan_and_audit()
+        if run.completed():
+            (run.root / "failure.json").unlink(missing_ok=True)
+            return 0
+        (run.root / "completion.done.json").unlink(missing_ok=True)
+        (run.root / "report.md").unlink(missing_ok=True)
+        repair_note = ""
+        for verify_attempt in range(2):
+            run.execute(plan, repair_note=repair_note)
+            try:
+                run.clean_verify(plan, preflight)
+                (run.root / "failure.json").unlink(missing_ok=True)
+                break
+            except LLMError:
+                raise
+            except (RuntimeError, ValueError) as verify_exc:
+                if verify_attempt == 1:
+                    raise
+                repair_note = str(verify_exc)
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        out_dir = args.output.resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        atomic_json(out_dir / "failure.json", {
+            "status": "technical_failure", "reason": str(exc),
+            "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        })
+        if run is not None:
+            run.render_failure_report(str(exc))
+        append_lesson(out_dir, "technical_failure", str(exc), retries=run.retry_count if run else 0)
+        print(f"Run stopped: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

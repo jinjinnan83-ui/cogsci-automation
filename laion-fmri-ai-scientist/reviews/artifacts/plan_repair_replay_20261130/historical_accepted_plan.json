@@ -1,0 +1,248 @@
+{
+  "claims": [
+    {
+      "id": "c1_clip_visual_outperforms_imagenet_resnet",
+      "source": "Abstract, p.1415; Results, 'Multimodal embeddings best predict high-level visual cortex', pp.1416-1417; Fig. 3 caption; Methods, 'Model details and feature extraction' and 'Voxelwise encoding models', pp.1423-1424.",
+      "prediction": "On LAION-fMRI measured ROI-mean responses, encoding models fitted to the provided CLIP visual features will achieve higher held-out image-level R2 than models fitted to the provided resnet50 features in high-level visual cortex. The confirmatory contrast is the within-subject CLIP-minus-resnet50 difference, averaging FFA1, EBA and PPA within each subject before testing across five subjects. V1v is an early-visual control, not part of the primary high-level average.",
+      "primary_metric": "Held-out R2 for every subject-by-ROI cell, with the primary effect defined as the five-subject set of within-subject mean high-level ROI R2 differences, CLIP minus resnet50.",
+      "control_metrics": [
+        "Held-out Pearson correlation for every subject-by-ROI cell.",
+        "Separate FFA1, EBA and PPA effects and the number of positive high-level subject-by-ROI differences.",
+        "The corresponding V1v R2 and correlation differences as an early-visual control.",
+        "ROI-level noise-ceiling context, using correlation divided by the ROI noise ceiling only as a descriptive quantity.",
+        "Identical image splits, repetitions and hyperparameter-selection protocol for both feature conditions."
+      ],
+      "status": "executable_as_roi_level_adaptation"
+    },
+    {
+      "id": "c2_same_backbone_architecture_control",
+      "source": "Results, p.1417: ResNetCLIP and ResNetImageNet have the same architecture but different training objectives; Methods, p.1423, lists 1024-dimensional OpenAI CLIP ResNet50 features and 2048-dimensional ImageNet ResNet50 features.",
+      "prediction": "If the bundle manifest verifies that clip is the OpenAI CLIP ResNet50 image-encoder representation and resnet50 is the supervised ImageNet ResNet50 penultimate representation, the c1 comparison controls backbone architecture, although it does not control training data, supervision or feature dimensionality. If provenance cannot be verified, only a comparison of the two supplied feature arrays is supported and the architecture-control claim remains unconfirmed.",
+      "primary_metric": "The c1 paired R2 difference, interpreted as backbone-controlled only after affirmative feature-provenance verification.",
+      "control_metrics": [
+        "Assert feature dimensions of 1024 for clip and 2048 for resnet50.",
+        "Record the exact backbone, layer and pretraining provenance from bundle metadata; dimensions alone are insufficient evidence.",
+        "Do not use dinov2 as a substitute architecture or supervision control."
+      ],
+      "status": "conditional_on_feature_provenance"
+    },
+    {
+      "id": "c3_unique_variance_partitioning",
+      "source": "Methods, 'Variance partitioning', p.1424; Fig. 3 and Fig. 5 captions.",
+      "prediction": "A joint encoding model using concatenated CLIP and resnet50 features will leave positive unique variance for CLIP, estimated as R2_joint minus R2_resnet50, in high-level ROIs. Unique resnet50 variance, R2_joint minus R2_CLIP, will also be reported rather than assuming it is zero.",
+      "primary_metric": "Within-subject mean unique CLIP R2 across FFA1, EBA and PPA, together with all 20 subject-by-ROI unique-variance estimates.",
+      "control_metrics": [
+        "Unique resnet50 R2, calculated as R2_joint minus R2_CLIP.",
+        "Held-out R2 of the joint model and both single-feature models on exactly the same test images.",
+        "V1v unique-variance estimates as a control.",
+        "Negative unique-variance estimates will be retained and reported."
+      ],
+      "status": "executable_descriptively_at_roi_level"
+    },
+    {
+      "id": "c4_voxelwise_79_percent_and_noise_ceiling",
+      "source": "Abstract, p.1415, reports up to R2=79%; Fig. 1c and its caption, p.1417, compare voxelwise R2 with the voxel noise ceiling and 85% noise ceiling.",
+      "prediction": "The original whole-brain voxelwise maximum and noise-ceiling distribution cannot be reproduced from ROI-mean responses. The LAION analysis will report maximum and median ROI-level held-out R2 and correlation-scale noise-ceiling context, but will not treat an ROI maximum above 0.79, or an ROI correlation near its ceiling, as a reproduction of the voxelwise claim.",
+      "primary_metric": "Not estimable as stated from the mounted data; only descriptive ROI-level R2, Pearson correlation and the supplied 0-1 correlation-scale ROI noise ceilings are available.",
+      "control_metrics": [
+        "No voxelwise FDR maps or 85-percent-voxel-noise-ceiling classifications will be constructed.",
+        "ROI means may have different reliability from individual voxels, so disagreement with 79 percent is not by itself a falsification of the NSD result."
+      ],
+      "status": "not_executable_as_stated"
+    },
+    {
+      "id": "c5_text_only_caption_prediction",
+      "source": "Results, pp.1417 and following Fig. 2 discussion; Fig. 2 caption; Methods, p.1423, describing COCO captions and CLIP/BERT text encoders.",
+      "prediction": "Image captions alone should predict high-level visual responses in the original study. This cannot be tested with the mounted LAION bundle because neither COCO/LAION stimulus captions nor BERT or CLIP text-encoder features are provided.",
+      "primary_metric": "Not estimable: held-out text-only encoding R2 and Pearson correlation require caption embeddings.",
+      "control_metrics": [
+        "The 1024-dimensional clip image features will not be mislabeled as text features.",
+        "No caption reconstruction or substitution with visual features will be used."
+      ],
+      "status": "not_executable_missing_captions_and_text_features"
+    },
+    {
+      "id": "c6_clip_backbone_invariance",
+      "source": "Results, p.1417, and Supplementary Fig. 6 as cited there: small differences between OpenAI CLIP ViT-32 and ResNet50 backbones.",
+      "prediction": "The original claim that CLIP brain-prediction performance differs little between ViT-32 and ResNet50 backbones cannot be tested because a matched ViT-32 CLIP feature space is not mounted.",
+      "primary_metric": "Not estimable: paired held-out performance difference between matched CLIP ViT-32 and CLIP ResNet50 encoders.",
+      "control_metrics": [
+        "dinov2 is not a matched CLIP backbone control and will not be substituted for ViT-32 CLIP.",
+        "c2 only addresses the ResNetCLIP-versus-ResNetImageNet backbone comparison, not ViT-versus-ResNet invariance."
+      ],
+      "status": "not_executable_missing_vit_clip_features"
+    },
+    {
+      "id": "c7_controlled_feedback_dataset_size_and_diversity",
+      "source": "Results overview, p.1416; Discussion, p.1423; Fig. 5 caption; Methods, p.1423, listing YFCC simCLR, SLIP and CLIP and LAION-400M/LAION-2B OpenCLIP models.",
+      "prediction": "The controlled conclusions concerning language feedback, self-supervision, dataset size and dataset diversity require the matched YFCC and OpenCLIP feature sets. The two available visual feature spaces confound supervision, training set and dataset diversity, and dinov2 does not restore those controls; therefore the causal factor-specific claims are not identifiable here.",
+      "primary_metric": "Not estimable: matched-model encoding and unique-variance contrasts for feedback, dataset size and data diversity.",
+      "control_metrics": [
+        "c1 will be described as a feature-space comparison, not as an isolated causal estimate of language feedback.",
+        "No dataset-size or diversity ranking will be inferred from CLIP versus resnet50 alone."
+      ],
+      "status": "not_executable_missing_control_models"
+    },
+    {
+      "id": "c8_cross_model_embedding_similarity",
+      "source": "Results, p.1416, and Fig. 1b with caption, p.1417.",
+      "prediction": "Pairwise image similarities in the CLIP and resnet50 feature spaces will be positively associated. A feature-only, descriptive LAION analogue is executable. The paper's interpretation that corner images are semantically related in CLIP but merely visually related in ResNetImageNet is not quantitatively testable without semantic annotations or captions.",
+      "primary_metric": "Pearson correlation between CLIP-pair and resnet50-pair similarity scores for a fixed random sample of 10000 image IDs and 200000 unique unordered image pairs; similarity within each feature space is Pearson correlation between the two images' feature vectors, following Fig. 1b.",
+      "control_metrics": [
+        "Spearman correlation of the same paired similarity scores as a descriptive robustness measure.",
+        "Pair sampling will be common to both feature spaces.",
+        "No naive pair-level significance test will treat dependent image pairs as independent.",
+        "No semantic-corner conclusion will be drawn from visual inspection alone."
+      ],
+      "status": "partially_executable_feature_only"
+    },
+    {
+      "id": "c9_voxel_maps_and_weight_pca",
+      "source": "Results, pp.1416-1417, concerning category-selective peaks in prediction maps; Methods, 'PCA analysis', p.1424, using the top 20000 voxels per NSD subject and 20 principal components.",
+      "prediction": "Whole-brain prediction maps, ROI localization from voxelwise peaks and PCA of concatenated voxelwise encoding weights cannot be reproduced from four ROI means per subject. Fitting one weight vector per ROI does not recreate the original voxel dimension or the top-voxel selection procedure.",
+      "primary_metric": "Not estimable: voxelwise significant-prediction maps and explained variance/tuning of the first 20 encoding-weight principal components.",
+      "control_metrics": [
+        "No PCA of the 20 ROI-level targets will be presented as a reproduction of the voxelwise PCA.",
+        "Raw BOLD and voxel masks are not mounted and will not be reconstructed from ROI means."
+      ],
+      "status": "not_executable_roi_means_only"
+    },
+    {
+      "id": "c10_human_interaction_scene_specificity",
+      "source": "Results preview, p.1416, and Fig. 4 caption concerning scenes with people and unique variance.",
+      "prediction": "The claim that improvements and unique variance are greatest for scenes depicting people interacting with one another and their environment cannot be tested quantitatively because the mounted stimulus metadata contain no interaction, person-presence or scene-content annotations.",
+      "primary_metric": "Not estimable: content-stratified held-out R2 gain and unique CLIP variance for human-interaction scenes.",
+      "control_metrics": [
+        "Post hoc manual grouping of a convenient subset will not be substituted for the paper's content analysis.",
+        "Overall FFA1, EBA and PPA effects in c1 do not by themselves establish scene-content specificity."
+      ],
+      "status": "not_executable_missing_content_annotations"
+    }
+  ],
+  "rois": [
+    "V1v",
+    "FFA1",
+    "EBA",
+    "PPA"
+  ],
+  "conditions": [
+    {
+      "name": "clip_visual",
+      "feature_kind": "clip",
+      "expected_dimension": 1024,
+      "role": "primary_test_feature_space"
+    },
+    {
+      "name": "resnet50_imagenet",
+      "feature_kind": "resnet50",
+      "expected_dimension": 2048,
+      "role": "primary_baseline_feature_space"
+    },
+    {
+      "name": "joint_clip_and_resnet50",
+      "feature_kind": "train-only-standardized concatenation of clip and resnet50",
+      "expected_dimension": 3072,
+      "role": "variance_partitioning_only"
+    },
+    {
+      "name": "embedding_similarity",
+      "feature_kind": "clip and resnet50 without brain responses",
+      "role": "descriptive_fig_1b_analogue"
+    }
+  ],
+  "response_source": "measured",
+  "protocol": "main",
+  "analysis_unit": {
+    "encoding": "One image within one subject and one ROI; all valid repetitions of that image are aggregated before splitting or fitting.",
+    "inference": "The independent inferential unit is subject, n=5. ROI cells within a subject are repeated measurements and are not counted as independent subjects.",
+    "primary_high_level_average": "FFA1, EBA and PPA are averaged within subject after computing each ROI's held-out R2; V1v remains a separate control."
+  },
+  "split_rule": "For each subject, aggregate responses by image ID and then make one seeded, stratified 80:20 train/test split over eligible unique image IDs, approximately following the paper's 4-to-1 ratio. Stratify where feasible by source dataset, unique/shared status and nominal repetition class. Use the identical subject-specific split for every ROI and feature condition. No trial, repetition or near-duplicate ID may cross the split. This is a LAION analysis split, not a claim to reconstruct NSD's split. Test images remain untouched until all preprocessing and regularization choices are locked.",
+  "preprocessing_chain": [
+    "Call primitives.describe() and inspect bundle_manifest.json. Record mounted contents and verify whether the provenance of clip and resnet50 satisfies c2. Use only the data primitives for subsequent reads.",
+    "Load stimulus metadata with primitives.load_metadata(); assert that image_name is nonempty and globally unique and retain the bundle image-ID ordering. Run primitives.verify_alignment() and record any discrepancy rather than silently reindexing arrays.",
+    "For each of sub-01, sub-03, sub-05, sub-06 and sub-07 and each main ROI V1v, FFA1, EBA and PPA, load measured responses with primitives.load_responses(subject, roi, protocol='main'). Honor its eligibility and normalization assertions. Do not load face responses or mix legacy session responses with v1 cross-session responses.",
+    "Use the response object's image identifiers and valid-trial indicators. If responses are trial-level, average all valid repetitions within each image ID with equal repetition weights; if already image-averaged, verify one value per image ID. Audit observed repetition counts, including non-4/non-12 anomalies. Never reshape by an assumed repetition count.",
+    "Create the locked image-level train/test split after aggregation. Sort each training set by stable bundle image order for reproducible consecutive-fold cross-validation. Keep test responses and test-derived normalization statistics out of model selection.",
+    "Load only the aligned clip and resnet50 feature kinds using primitives.load_features(). Assert finite values, expected dimensions and exact image-ID alignment. Fit feature-column centering and scaling on training images only, setting zero-variance training scales to one, and apply those transformations unchanged to validation and test images. The joint condition concatenates the separately standardized feature blocks.",
+    "Use each main ROI response as returned by the data layer, without an additional full-dataset z-score. Fit an intercept using training responses only. main:FFA1 is the sole FFA1 target and is not merged with face:FFA1.",
+    "Fit ridge regression separately for each subject, ROI and feature condition. Sweep the paper's 100 alpha values, numpy.logspace(-8, 10, 100), using seven-fold sklearn-style KFold on training images with shuffle=false. Select alpha independently for each target by minimum mean validation squared error, then refit on all training images. Use a deterministic linear-algebra solver.",
+    "Evaluate once per locked test set. Compute R2 as 1-SSE/SST using the test-response mean as the reference and compute Pearson correlation separately. Retain negative R2 values and undefined-correlation diagnostics rather than clipping or discarding them.",
+    "For variance partitioning, evaluate the joint and both single-feature models on the same images and calculate unique_CLIP=R2_joint-R2_resnet50 and unique_resnet50=R2_joint-R2_CLIP. These estimates are descriptive and do not isolate language feedback from dataset confounds.",
+    "Load ROI-level noise ceilings with primitives.load_noise_ceiling() and keep them on their supplied 0-1 correlation scale. Report correlation and descriptively r/noise_ceiling where defined; do not compare R2 directly with a correlation-scale ceiling or infer voxelwise 85-percent-ceiling membership.",
+    "For c8 only, use the declared sampling seed to select 10000 stimulus IDs without replacement and 200000 unique unordered pairs. Compute pair similarities identically in both feature spaces and report descriptive correlations; this step uses no brain response.",
+    "Call primitives.record_analysis_check(name, passed) for every declared check with its actual outcome. A failed alignment, split-isolation or provenance check blocks the affected confirmatory interpretation rather than being bypassed."
+  ],
+  "statistics": [
+    {
+      "name": "cell_level_estimates",
+      "test": "estimate",
+      "method": "Report held-out R2, Pearson correlation, test-set size and selected alpha for all 5 subjects x 4 ROIs x 3 encoding conditions, plus joint-model and unique-variance estimates. Report high-level within-subject averages and V1v separately. No voxelwise bootstrap or FDR procedure is claimed."
+    },
+    {
+      "name": "primary_clip_advantage",
+      "test": "exact_sign_flip",
+      "n": 5,
+      "alternative": "greater",
+      "alpha": 0.05,
+      "parameters": {
+        "input": "Five within-subject differences: mean FFA1/EBA/PPA held-out R2 for clip minus the corresponding mean for resnet50.",
+        "statistic": "Mean within-subject difference.",
+        "permutations": "Complete enumeration of all 2^5=32 sign assignments; no Monte Carlo seed.",
+        "multiple_testing": "This is the single confirmatory brain-response test. Per-ROI, V1v, correlation, noise-ceiling and unique-variance results are secondary descriptive estimates."
+      },
+      "decision_rule": "The directional LAION adaptation is statistically confirmed only if the exact one-sided p-value is below 0.05. Otherwise report the effect estimate as not statistically confirmed, including the possibility of insufficient n=5 power; do not tune splits, ROIs or alpha grids to obtain significance."
+    },
+    {
+      "name": "embedding_similarity_estimate",
+      "test": "estimate",
+      "method": "Report Pearson and Spearman associations between matched pair-similarity samples without a pair-level p-value, because pairs sharing images are dependent. The semantic-corner interpretation remains untested."
+    }
+  ],
+  "paper_code_conflicts": [],
+  "code_verification": {
+    "official_repository": "https://github.com/ariaaay/clip2brain.git",
+    "status": "not_mounted_for_this_run",
+    "consequence": "No line-by-line paper-versus-code conflict can be confirmed. The ridge grid, consecutive seven-fold KFold, feature layers and variance-partitioning formulas are taken from the supplied Methods text; no uninspected repository behavior is presented as verified."
+  },
+  "undisclosed_assumptions": [
+    "The 2048-dimensional resnet50 and 1024-dimensional clip arrays match the paper's ImageNet ResNet50 penultimate and OpenAI CLIP ResNet50 final image-encoder representations only if bundle provenance confirms this; matching dimensions alone do not establish identity.",
+    "The paper does not fully specify its random train/test seed, stratification or image ordering. The seeded, image-grouped, subject-specific 80:20 split and stable bundle ordering are explicit LAION adaptations.",
+    "Minimum validation mean squared error is used to select each alpha because the paper specifies per-target cross-validation but does not state the selection criterion in the supplied text.",
+    "Training-only feature standardization and an unpenalized intercept are implementation assumptions; all conditions receive the same rules and the broad alpha grid is retained.",
+    "Equal-weight averaging of valid repetitions follows the paper's repetition averaging, but LAION's anomalous repetition counts are retained in the audit rather than forced into nominal groups.",
+    "ROI-mean responses, ROI-level noise ceilings and one ridge target per subject-by-ROI are adaptations of voxelwise encoding, not exact equivalents of NSD betas or voxelwise model selection.",
+    "Subject is the independent unit for inference; averaging three high-level ROIs within subject is a locked summary and does not create fifteen independent observations.",
+    "Positive c1 and c3 results would support predictive and unique-variance analogues on LAION-fMRI, but would not by themselves identify language feedback, dataset size or dataset diversity as causal factors."
+  ],
+  "seeds": {
+    "subject_image_train_test_split": 20231113,
+    "embedding_image_and_pair_sampling": 20231114
+  },
+  "checks": [
+    "runtime_describe_and_feature_provenance_recorded",
+    "metadata_image_names_unique_nonempty",
+    "metadata_stimuli_and_feature_alignment_verified",
+    "main_protocol_eligibility_and_no_face_or_legacy_mixing",
+    "image_id_grouped_repetition_aggregation_and_anomaly_audit",
+    "train_test_split_isolated_by_image_id_and_paired_across_conditions",
+    "feature_preprocessing_and_alpha_selection_use_training_data_only",
+    "feature_dimensions_finiteness_and_response_alignment",
+    "test_metrics_computed_without_clipping_negative_r2",
+    "noise_ceiling_scale_and_roi_versus_voxel_limit_enforced",
+    "unavailable_paper_claims_not_replaced_by_unmatched_controls"
+  ],
+  "require_figures": false,
+  "data_access": {
+    "laion": [
+      "bundle_manifest.json",
+      "stimuli/task-images_metadata.csv",
+      "laion/stimuli_227_order.json",
+      "laion/image_features",
+      "laion/roi_responses",
+      "noise_ceiling/noise_ceiling_summary.csv",
+      "noise_ceiling/noise_ceiling_metadata.json"
+    ],
+    "brain": []
+  }
+}

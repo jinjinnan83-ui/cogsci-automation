@@ -1,0 +1,14 @@
+# secrets
+.env
+**/.env
+# caches & OS junk
+.DS_Store
+**/.DS_Store
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+**/.pytest_cache/
+*.pyc
+.venv/
+# local monitoring logs
+.watch/*.log

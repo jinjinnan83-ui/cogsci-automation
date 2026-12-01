@@ -1,0 +1,10 @@
+{
+  "kind": "schema",
+  "error": "plan.conditions must be list",
+  "instruction": "Wrap the existing conditions object in a JSON list, e.g. \"conditions\": [{...}] with unchanged fields; keep all scientific decisions as-is.",
+  "paths": [
+    [
+      "conditions"
+    ]
+  ]
+}

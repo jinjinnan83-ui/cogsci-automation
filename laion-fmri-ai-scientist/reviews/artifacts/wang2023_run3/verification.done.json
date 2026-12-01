@@ -1,0 +1,15 @@
+{
+  "code": {
+    "reproduce.py": "9115db8904f8136f40a0e3d56db11f00afe84b7e6be514be780e292cbc078c9c",
+    "reproduce.sh": "c865c268558443ec42ba70b848448d6604e1609c3c1976de8c8cf0ed5be7add9"
+  },
+  "code_sha256": "048d4ae0710c9c61",
+  "frozen": "frozen-048d4ae0710c9c61-266228",
+  "directory": "clean_verify-048d4ae0710c9c61-ef8dc1",
+  "artifacts": {
+    "audit.json": "f6e324e86c21919e2ea675651361337b0594310772e2442de6731b71d125a017",
+    "guards.json": "e6b0151cb4b4616e13882ace6f6dd7aab33f893c94a582885a814501664dc025",
+    "results.csv": "97e8b744a13ab2da6f90714aab356d040769964ce7e49f6d53b82b0456ba07e8"
+  },
+  "plan_sha256": "c0fbfaa68183364f72e4643dea5ad02290732fb5ce12f89dd3348b1741963d33"
+}

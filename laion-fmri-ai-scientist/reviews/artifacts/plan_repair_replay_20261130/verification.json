@@ -1,0 +1,13 @@
+{
+  "schema": "PASS",
+  "stat_preflight": "PASS",
+  "conditions_content_preserved": true,
+  "claim_ids_preserved": true,
+  "original_predictions_preserved": true,
+  "changed_top_level": [
+    "claims",
+    "conditions",
+    "checks"
+  ],
+  "scientific_review": "NOT_RUN"
+}

@@ -1,0 +1,67 @@
+{
+  "outcome": "schema_and_stat_preflight_pass",
+  "steps": [
+    {
+      "error": "Claim C1_clip_vs_imagenet_encoding: primary_metric and control_metrics must use [a-z0-9_|] identifiers of 1–80 characters. Put descriptions in prediction.",
+      "instruction": "Replace claims[0].primary_metric and each control_metrics entry with compact [a-z0-9_|] identifiers of 1–80 chars (e.g. 'mean_high_level_r2_clip_minus_resnet50'); move all metric formulas and descriptions into the prediction field.",
+      "allowed_paths": [
+        [
+          "claims",
+          0
+        ]
+      ],
+      "edited_paths": [
+        [
+          "claims",
+          0
+        ]
+      ],
+      "changed": true
+    },
+    {
+      "error": "Claim C2_clip_unique_variance: primary_metric and control_metrics must use [a-z0-9_|] identifiers of 1–80 characters. Put descriptions in prediction.",
+      "instruction": "Rename primary_metric to an identifier only, e.g. u_clip, and replace each control_metrics entry with identifiers such as u_resnet50, r2_joint, r2_clip, r2_resnet50, u_clip_v1v, u_resnet50_v1v, pool_sensitivity; move the full formulas and definitions into prediction.",
+      "allowed_paths": [
+        [
+          "claims",
+          1
+        ]
+      ],
+      "edited_paths": [
+        [
+          "claims",
+          1,
+          "prediction"
+        ],
+        [
+          "claims",
+          1,
+          "primary_metric"
+        ],
+        [
+          "claims",
+          1,
+          "control_metrics"
+        ]
+      ],
+      "changed": true
+    },
+    {
+      "error": "plan.checks must use distinct [a-z0-9_|] identifiers of 1–80 characters",
+      "instruction": "Shorten the check identifiers so each is 1–80 characters and matches [a-z0-9_|] only—e.g. \"asset_inventory_and_feature_provenance\", \"metadata_and_feature_alignment\", \"main_protocol_eligibility_check\", \"repeat_anomaly_groupby_audit\", \"outer_split_disjoint_paired\", \"fold_local_preproc_and_alpha\", \"finite_preds_and_metric_impl\", \"all_subject_roi_and_nc_reporting\"—without changing which checks are declared.",
+      "allowed_paths": [
+        [
+          "checks"
+        ]
+      ],
+      "edited_paths": [
+        [
+          "checks"
+        ]
+      ],
+      "changed": true
+    }
+  ],
+  "small_model_tokens": 7346,
+  "planner_tokens": 5044
+}

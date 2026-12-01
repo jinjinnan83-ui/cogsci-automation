@@ -1,0 +1,53 @@
+{
+  "issues": [
+    {
+      "problem": "plan.conditions must be list",
+      "fix": "Wrap the existing conditions object in a JSON list, e.g. \"conditions\": [{...}] with unchanged fields; keep all scientific decisions as-is."
+    }
+  ],
+  "allowed_fields": [
+    {
+      "path": [
+        "conditions"
+      ],
+      "value": {
+        "subjects": [
+          "sub-01",
+          "sub-03",
+          "sub-05",
+          "sub-06",
+          "sub-07"
+        ],
+        "high_level_rois": [
+          "FFA1",
+          "EBA",
+          "PPA"
+        ],
+        "early_visual_control_rois": [
+          "V1v"
+        ],
+        "feature_spaces": {
+          "resnet50": {
+            "loader": "primitives.load_features('resnet50')",
+            "expected_dimension": 2048,
+            "role": "ImageNet/ResNet control, subject to provenance verification"
+          },
+          "clip": {
+            "loader": "primitives.load_features('clip')",
+            "expected_dimension": 1024,
+            "role": "CLIP visual representation, subject to provenance verification"
+          },
+          "resnet50_pca1024": {
+            "role": "Secondary dimension-matched sensitivity control derived from resnet50; deterministic PCA without whitening, training folds only"
+          },
+          "clip_plus_resnet50": {
+            "role": "Joint model for C2; equal treatment of the two standardized blocks, with no test-set fitting"
+          }
+        },
+        "analysis_unit": "One independent measured response per image per subject and main-protocol ROI, obtained by grouping trials by image_id. Encoding models are fitted separately by subject and ROI; images, rather than trials or voxels, are the evaluation units. Subjects are the independent units for confirmatory inference.",
+        "cross_subject_handling": "No cross-subject response pooling or cross-subject model fitting. Shared images do not turn the five subjects into independent image samples, and predict_roi's five-model average is not used as measured data.",
+        "excluded_conditions": "No face protocol, no legacy_session responses, no main:FFA1/face:FFA1 mixing, no DINOv2 substitute for the paper's matched YFCC/LAION/ViT models, and no brain-checkpoint predictions."
+      }
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "original_error": "plan.conditions must be list",
+  "small_model": "deepseek-v4-flash",
+  "planner_model": "kimi-k3.1-pro",
+  "allowed_paths": [
+    [
+      "conditions"
+    ]
+  ],
+  "edited_paths": [
+    [
+      "conditions"
+    ]
+  ],
+  "conditions_before": "dict",
+  "conditions_after": "list",
+  "validation": {
+    "status": "FAIL",
+    "error": "Claim C1_clip_vs_imagenet_encoding: primary_metric and control_metrics must use [a-z0-9_|] identifiers of 1–80 characters. Put descriptions in prediction."
+  },
+  "repair_prompt_characters": 1812,
+  "plan_characters": 16416,
+  "small_model_tokens": 2432,
+  "planner_tokens": 1188
+}

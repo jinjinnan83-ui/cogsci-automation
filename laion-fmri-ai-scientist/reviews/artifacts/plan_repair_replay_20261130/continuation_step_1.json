@@ -1,0 +1,82 @@
+{
+  "feedback": {
+    "kind": "schema",
+    "error": "Claim C1_clip_vs_imagenet_encoding: primary_metric and control_metrics must use [a-z0-9_|] identifiers of 1–80 characters. Put descriptions in prediction.",
+    "instruction": "Replace claims[0].primary_metric and each control_metrics entry with compact [a-z0-9_|] identifiers of 1–80 chars (e.g. 'mean_high_level_r2_clip_minus_resnet50'); move all metric formulas and descriptions into the prediction field.",
+    "paths": [
+      [
+        "claims",
+        0
+      ]
+    ]
+  },
+  "request": {
+    "issues": [
+      {
+        "problem": "Claim C1_clip_vs_imagenet_encoding: primary_metric and control_metrics must use [a-z0-9_|] identifiers of 1–80 characters. Put descriptions in prediction.",
+        "fix": "Replace claims[0].primary_metric and each control_metrics entry with compact [a-z0-9_|] identifiers of 1–80 chars (e.g. 'mean_high_level_r2_clip_minus_resnet50'); move all metric formulas and descriptions into the prediction field."
+      }
+    ],
+    "allowed_fields": [
+      {
+        "path": [
+          "claims",
+          0
+        ],
+        "value": {
+          "id": "C1_clip_vs_imagenet_encoding",
+          "source": "Abstract; Results, 'Multimodal embeddings best predict high-level visual cortex'; Fig. 1c and Fig. 3; Methods, 'Model details and feature extraction' and 'Voxelwise encoding models'.",
+          "prediction": "Within each LAION-fMRI subject, CLIP visual features will give higher held-out image-level encoding performance than ImageNet ResNet50 features in the high-level ROIs FFA1, EBA and PPA. This tests the relative feature-space prediction, not the paper's voxelwise maximum R2=79%. If the bundle manifest confirms that clip is OpenAI CLIP-ResNet50 and resnet50 is the corresponding ImageNet ResNet50 penultimate representation, the comparison is architecture-matched in the paper's sense; otherwise it is only a comparison of two cached feature spaces and cannot identify architecture or language supervision as the cause.",
+          "primary_metric": "For each subject s and model m, compute R2 separately in FFA1, EBA and PPA on identical held-out image IDs, then average the three ROI R2 values with equal ROI weight. The primary effect is d_s = mean_high_level_R2(CLIP) - mean_high_level_R2(ResNet50); report all five d_s values and their across-subject mean. R2 = 1 - SSE/sum((y_test-mean(y_test))^2), with negative R2 retained.",
+          "control_metrics": [
+            "Per-subject, per-ROI held-out R2 and Pearson r for both feature spaces, without selecting a favourable metric or ROI post hoc.",
+            "The same CLIP-minus-ResNet50 R2 contrast in V1v as an early-visual control.",
+            "A dimension sensitivity control comparing CLIP-1024 with ResNet50 reduced deterministically to 1024 PCA components, fitted using training data only; this controls dimension, not training objective or information content.",
+            "Predeclared descriptive contrasts within unique versus shared test images and within observed repetition-count strata where each stratum has at least 30 test images; these assess whether stimulus pool or response reliability drives the overall result.",
+            "ROI noise-ceiling summaries tabulated alongside performance. No voxelwise noise-corrected R2 or 85%-noise-ceiling claim is computed for ROI-mean targets.",
+            "Identical outer test IDs, ridge grid and fold structure for CLIP and ResNet50 within every subject and ROI."
+          ]
+        }
+      }
+    ]
+  },
+  "edits": [
+    {
+      "path": [
+        "claims",
+        0
+      ],
+      "value": {
+        "id": "C1_clip_vs_imagenet_encoding",
+        "source": "Abstract; Results, 'Multimodal embeddings best predict high-level visual cortex'; Fig. 1c and Fig. 3; Methods, 'Model details and feature extraction' and 'Voxelwise encoding models'.",
+        "prediction": "Within each LAION-fMRI subject, CLIP visual features will give higher held-out image-level encoding performance than ImageNet ResNet50 features in the high-level ROIs FFA1, EBA and PPA. This tests the relative feature-space prediction, not the paper's voxelwise maximum R2=79%. If the bundle manifest confirms that clip is OpenAI CLIP-ResNet50 and resnet50 is the corresponding ImageNet ResNet50 penultimate representation, the comparison is architecture-matched in the paper's sense; otherwise it is only a comparison of two cached feature spaces and cannot identify architecture or language supervision as the cause. Primary metric mean_high_level_r2_clip_minus_resnet50: For each subject s and model m, compute R2 separately in FFA1, EBA and PPA on identical held-out image IDs, then average the three ROI R2 values with equal ROI weight. The primary effect is d_s = mean_high_level_R2(CLIP) - mean_high_level_R2(ResNet50); report all five d_s values and their across-subject mean. R2 = 1 - SSE/sum((y_test-mean(y_test))^2), with negative R2 retained. Control metric per_subject_per_roi_r2_and_pearson_r: Per-subject, per-ROI held-out R2 and Pearson r for both feature spaces, without selecting a favourable metric or ROI post hoc. Control metric v1v_clip_minus_resnet50_r2: The same CLIP-minus-ResNet50 R2 contrast in V1v as an early-visual control. Control metric clip_1024_vs_resnet50_pca_1024: A dimension sensitivity control comparing CLIP-1024 with ResNet50 reduced deterministically to 1024 PCA components, fitted using training data only; this controls dimension, not training objective or information content. Control metric unique_shared_and_repetition_strata_contrasts: Predeclared descriptive contrasts within unique versus shared test images and within observed repetition-count strata where each stratum has at least 30 test images; these assess whether stimulus pool or response reliability drives the overall result. Control metric roi_noise_ceiling_summaries: ROI noise-ceiling summaries tabulated alongside performance. No voxelwise noise-corrected R2 or 85%-noise-ceiling claim is computed for ROI-mean targets. Control metric identical_outer_test_ids_ridge_grid_and_folds: Identical outer test IDs, ridge grid and fold structure for CLIP and ResNet50 within every subject and ROI.",
+        "primary_metric": "mean_high_level_r2_clip_minus_resnet50",
+        "control_metrics": [
+          "per_subject_per_roi_r2_and_pearson_r",
+          "v1v_clip_minus_resnet50_r2",
+          "clip_1024_vs_resnet50_pca_1024",
+          "unique_shared_and_repetition_strata_contrasts",
+          "roi_noise_ceiling_summaries",
+          "identical_outer_test_ids_ridge_grid_and_folds"
+        ]
+      }
+    }
+  ],
+  "result": {
+    "error": "Claim C1_clip_vs_imagenet_encoding: primary_metric and control_metrics must use [a-z0-9_|] identifiers of 1–80 characters. Put descriptions in prediction.",
+    "instruction": "Replace claims[0].primary_metric and each control_metrics entry with compact [a-z0-9_|] identifiers of 1–80 chars (e.g. 'mean_high_level_r2_clip_minus_resnet50'); move all metric formulas and descriptions into the prediction field.",
+    "allowed_paths": [
+      [
+        "claims",
+        0
+      ]
+    ],
+    "edited_paths": [
+      [
+        "claims",
+        0
+      ]
+    ],
+    "changed": true
+  }
+}
