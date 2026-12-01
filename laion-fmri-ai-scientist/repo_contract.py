@@ -45,13 +45,13 @@ DEFAULT_MAX_PATTERNS = 16
 DEFAULT_MAX_TABLE_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_TABLES_PER_ASSET = 32
 DEFAULT_MAX_MANIFEST_BYTES = 2 * 1024 * 1024
-MAX_MANIFEST_LIST_ITEMS = 16
-MAX_MANIFEST_DICT_ITEMS = 16
 MAX_SCALAR_CHARS = 200
 MAX_TOP_ENTRIES = 32
 
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$|^[+-]?\d+[eE][+-]?\d+$")
+_SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
+_HEX_DIGEST_RE = re.compile(r"^(?:sha(?:1|256|384|512):)?[0-9a-fA-F]{32,128}$")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SECTION_NUM_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:[.\s、:：)]|$)")
@@ -59,6 +59,8 @@ _SECTION_NUM_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:[.\s、:：)]|$)")
 SOURCE_ALIASES = {
     "repo_contract": REPO_CONTRACT_FILENAME,
     REPO_CONTRACT_FILENAME: REPO_CONTRACT_FILENAME,
+    "primitives": "primitives.py",
+    "primitives.py": "primitives.py",
     "plan": "plan.locked.json",
     "plan.locked.json": "plan.locked.json",
     "inputs": "inputs.json",
@@ -303,176 +305,192 @@ def inspect_table_schema(
     }
 
 
-def _summarize_manifest_value(value, *, depth: int = 0, max_patterns: int = DEFAULT_MAX_PATTERNS):
-    """Preserve compact manifest fields verbatim while summarizing high-cardinality collections."""
-    if value is None or isinstance(value, (bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if isinstance(value, str):
-        return value if len(value) <= MAX_SCALAR_CHARS else {
-            "_summary": "str", "len": len(value), "pattern": value_pattern(value)
-        }
-    if isinstance(value, list):
-        if len(value) <= MAX_MANIFEST_LIST_ITEMS and depth < 3 and all(
-            v is None or isinstance(v, (bool, int, float, str)) and len(str(v)) <= MAX_SCALAR_CHARS
-            for v in value
-        ):
-            return [_summarize_manifest_value(v, depth=depth + 1, max_patterns=max_patterns) for v in value]
-        patterns = collections.Counter(value_pattern(str(v)) for v in value)
-        return {
-            "_summary": "list",
-            "len": len(value),
-            "pattern_counts": _bounded_pattern_counts(patterns, max_patterns),
-        }
-    if isinstance(value, dict):
-        if len(value) <= MAX_MANIFEST_DICT_ITEMS and depth < 3:
-            return {
-                str(k): _summarize_manifest_value(value[k], depth=depth + 1, max_patterns=max_patterns)
-                for k in sorted(value, key=str)
-            }
-        key_patterns = collections.Counter(value_pattern(str(k)) for k in value)
-        return {
-            "_summary": "dict",
-            "len": len(value),
-            "key_pattern_counts": _bounded_pattern_counts(key_patterns, max_patterns),
-        }
-    return {"_summary": type(value).__name__}
+def _digest_placeholder(raw: str) -> str | None:
+    if _SHA256_RE.fullmatch(raw):
+        return "<sha256>"
+    if _HEX_DIGEST_RE.fullmatch(raw):
+        return "<hex_digest>"
+    return None
 
 
-def _iter_scope_nodes(stmts: list[ast.stmt]):
-    """Yield AST nodes inside a function body without descending into nested defs or classes."""
-    stack = list(reversed(stmts))
+def _collapse_container(raw_node, *, max_patterns: int = DEFAULT_MAX_PATTERNS) -> dict:
+    """Summarize a high-cardinality list or dict without emitting any raw keys or leaf values."""
+    leaf_patterns: collections.Counter = collections.Counter()
+    nested_key_patterns: collections.Counter = collections.Counter()
+    unique_leaves: set[tuple[str, str]] = set()
+    leaf_count = 0
+
+    stack = [raw_node]
     while stack:
-        node = stack.pop()
-        yield node
-        for child in reversed(list(ast.iter_child_nodes(node))):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            stack.append(child)
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur is not raw_node:
+                for k in cur:
+                    nested_key_patterns[value_pattern(str(k))] += 1
+            for v in cur.values():
+                stack.append(v)
+        elif isinstance(cur, list):
+            for v in cur:
+                stack.append(v)
+        else:
+            leaf_count += 1
+            unique_leaves.add((type(cur).__name__, str(cur)))
+            if cur is None:
+                leaf_patterns["<null>"] += 1
+            elif isinstance(cur, bool):
+                leaf_patterns["<bool>"] += 1
+            elif isinstance(cur, str):
+                ph = _digest_placeholder(cur)
+                leaf_patterns[ph if ph is not None else value_pattern(cur)] += 1
+            else:
+                leaf_patterns[value_pattern(str(cur))] += 1
+
+    if isinstance(raw_node, list):
+        out: dict = {
+            "_summary": "list",
+            "len": len(raw_node),
+            "leaf_count": leaf_count,
+            "unique_leaf_count": len(unique_leaves),
+            "pattern_counts": _bounded_pattern_counts(leaf_patterns, max_patterns),
+        }
+        if nested_key_patterns:
+            out["key_pattern_counts"] = _bounded_pattern_counts(nested_key_patterns, max_patterns)
+        return out
+
+    key_patterns = collections.Counter(value_pattern(str(k)) for k in raw_node)
+    key_patterns.update(nested_key_patterns)
+    return {
+        "_summary": "dict",
+        "len": len(raw_node),
+        "leaf_count": leaf_count,
+        "unique_leaf_count": len(unique_leaves),
+        "key_pattern_counts": _bounded_pattern_counts(key_patterns, max_patterns),
+        "leaf_pattern_counts": _bounded_pattern_counts(leaf_patterns, max_patterns),
+    }
 
 
-def _dict_literal_keys(node: ast.Dict) -> tuple[list[str], list[str]]:
-    keys: list[str] = []
-    meta_keys: list[str] = []
-    for k, v in zip(node.keys, node.values):
-        if isinstance(k, ast.Constant) and isinstance(k.value, str):
-            if k.value not in keys:
-                keys.append(k.value)
-            if k.value == "meta" and isinstance(v, ast.Dict):
-                for mk in v.keys:
-                    if isinstance(mk, ast.Constant) and isinstance(mk.value, str) and mk.value not in meta_keys:
-                        meta_keys.append(mk.value)
-    return keys, meta_keys
+def summarize_structured_value(
+    value,
+    *,
+    max_enum_values: int = DEFAULT_MAX_ENUM_VALUES,
+    max_patterns: int = DEFAULT_MAX_PATTERNS,
+):
+    """Apply the same `max_enum_values` cardinality ceiling to nested manifests and constants.
+
+    Guarantees at most `max_enum_values` distinct non-digest scalar leaves and at most
+    `max_enum_values` distinct dict keys survive anywhere in the returned tree.
+    """
+    def _inner(node) -> tuple[object, set[str], set[str]]:
+        if node is None or isinstance(node, bool):
+            return node, set(), set()
+        if isinstance(node, int):
+            return node, {f"int:{node}"}, set()
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                return str(node), set(), set()
+            return node, {f"float:{node}"}, set()
+        if isinstance(node, str):
+            ph = _digest_placeholder(node)
+            if ph is not None:
+                return ph, set(), set()
+            if len(node) > MAX_SCALAR_CHARS:
+                return {"_summary": "str", "len": len(node), "pattern": value_pattern(node)}, set(), set()
+            return node, {f"str:{node}"}, set()
+        if isinstance(node, list):
+            if len(node) > max_enum_values:
+                return _collapse_container(node, max_patterns=max_patterns), set(), set()
+            items_out = []
+            leaves: set[str] = set()
+            keys: set[str] = set()
+            for elem in node:
+                sub_val, sub_leaves, sub_keys = _inner(elem)
+                items_out.append(sub_val)
+                leaves |= sub_leaves
+                keys |= sub_keys
+            if len(leaves) > max_enum_values or len(keys) > max_enum_values:
+                return _collapse_container(node, max_patterns=max_patterns), set(), set()
+            return items_out, leaves, keys
+        if isinstance(node, dict):
+            if len(node) > max_enum_values:
+                return _collapse_container(node, max_patterns=max_patterns), set(), set()
+            ordered_keys = sorted(node, key=str)
+            out_dict: dict[str, object] = {}
+            scalar_leaves: set[str] = set()
+            all_leaves: set[str] = set()
+            own_keys: set[str] = set()
+            all_keys: set[str] = set()
+            for raw_k in ordered_keys:
+                k_str = str(raw_k)
+                k_tok = f"key:{k_str}"
+                own_keys.add(k_tok)
+                all_keys.add(k_tok)
+                raw_v = node[raw_k]
+                sub_val, sub_leaves, sub_keys = _inner(raw_v)
+                out_dict[k_str] = sub_val
+                all_leaves |= sub_leaves
+                all_keys |= sub_keys
+                if not isinstance(raw_v, (dict, list)):
+                    scalar_leaves |= sub_leaves
+            if len(all_leaves) > max_enum_values or len(all_keys) > max_enum_values:
+                # Preserve top-level scalar metadata while collapsing container subtrees that caused overflow.
+                collapsed_dict: dict[str, object] = {}
+                for raw_k in ordered_keys:
+                    k_str = str(raw_k)
+                    raw_v = node[raw_k]
+                    if isinstance(raw_v, (dict, list)):
+                        collapsed_dict[k_str] = _collapse_container(raw_v, max_patterns=max_patterns)
+                    else:
+                        collapsed_dict[k_str] = out_dict[k_str]
+                if len(scalar_leaves) > max_enum_values or len(own_keys) > max_enum_values:
+                    return _collapse_container(node, max_patterns=max_patterns), set(), set()
+                return collapsed_dict, scalar_leaves, own_keys
+            return out_dict, all_leaves, all_keys
+        return {"_summary": type(node).__name__}, set(), set()
+
+    summarized, _, _ = _inner(value)
+    return summarized
 
 
-def _inspect_function_node(node: ast.FunctionDef) -> dict:
-    sig = f"{node.name}({ast.unparse(node.args)})"
-    ret_ann = ast.unparse(node.returns) if node.returns is not None else ""
-    if ret_ann:
-        sig += f" -> {ret_ann}"
-    doc = (ast.get_docstring(node) or "").strip().splitlines()
-    first_doc = doc[0].strip()[:160] if doc else ""
-
-    local_dicts: dict[str, list[str]] = {}
-    local_meta: dict[str, list[str]] = {}
-    for item in _iter_scope_nodes(node.body):
-        if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
-            var = item.targets[0].id
-            if isinstance(item.value, ast.Dict):
-                dkeys, mkeys = _dict_literal_keys(item.value)
-                acc = local_dicts.setdefault(var, [])
-                for k in dkeys:
-                    if k not in acc:
-                        acc.append(k)
-                macc = local_meta.setdefault(var, [])
-                for mk in mkeys:
-                    if mk not in macc:
-                        macc.append(mk)
-        elif (
-            isinstance(item, ast.Assign)
-            and len(item.targets) == 1
-            and isinstance(item.targets[0], ast.Subscript)
-            and isinstance(item.targets[0].value, ast.Name)
-            and item.targets[0].value.id in local_dicts
-            and isinstance(item.targets[0].slice, ast.Constant)
-            and isinstance(item.targets[0].slice.value, str)
-        ):
-            var = item.targets[0].value.id
-            key = item.targets[0].slice.value
-            if key not in local_dicts[var]:
-                local_dicts[var].append(key)
-        elif (
-            isinstance(item, ast.Call)
-            and isinstance(item.func, ast.Attribute)
-            and isinstance(item.func.value, ast.Name)
-            and item.func.value.id in local_dicts
-            and item.func.attr == "update"
-        ):
-            var = item.func.value.id
-            for arg in item.args:
-                if isinstance(arg, ast.Dict):
-                    dkeys, _ = _dict_literal_keys(arg)
-                    for k in dkeys:
-                        if k not in local_dicts[var]:
-                            local_dicts[var].append(k)
-            for kw in item.keywords:
-                if kw.arg and kw.arg not in local_dicts[var]:
-                    local_dicts[var].append(kw.arg)
-
-    return_keys: list[str] = []
-    meta_keys: list[str] = []
-    guards: list[str] = []
-    returned_dict = False
-    has_value_return = False
-
-    for item in _iter_scope_nodes(node.body):
-        if isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id == "record_guard":
-            if item.args and isinstance(item.args[0], ast.Constant) and isinstance(item.args[0].value, str):
-                gname = item.args[0].value
-                if gname not in guards:
-                    guards.append(gname)
-        elif isinstance(item, ast.Return) and item.value is not None:
-            has_value_return = True
-            if isinstance(item.value, ast.Dict):
-                returned_dict = True
-                dkeys, mkeys = _dict_literal_keys(item.value)
-                for k in dkeys:
-                    if k not in return_keys:
-                        return_keys.append(k)
-                for mk in mkeys:
-                    if mk not in meta_keys:
-                        meta_keys.append(mk)
-            elif isinstance(item.value, ast.Name) and item.value.id in local_dicts:
-                returned_dict = True
-                for k in local_dicts[item.value.id]:
-                    if k not in return_keys:
-                        return_keys.append(k)
-                for mk in local_meta.get(item.value.id, []):
-                    if mk not in meta_keys:
-                        meta_keys.append(mk)
-
-    out: dict = {"kind": "function", "signature": sig}
-    if first_doc:
-        out["doc"] = first_doc
-    inferred_ret = ret_ann or ("dict" if returned_dict else ("None" if not has_value_return else ""))
-    if inferred_ret:
-        out["return_type"] = inferred_ret
-    if return_keys:
-        out["return_keys"] = return_keys
-    if meta_keys:
-        out["meta_keys"] = meta_keys
-    if guards:
-        out["guards"] = guards
-    return out
+def _extract_literal_header(lines: list[str], node: ast.FunctionDef | ast.ClassDef, *, strip_indent: bool = False) -> str:
+    """Extract the exact `def ...:` or `class ...:` header directly from source lines (no ast.unparse)."""
+    first_stmt = node.body[0]
+    if first_stmt.lineno == node.lineno:
+        raw_header = lines[node.lineno - 1][:first_stmt.col_offset].rstrip()
+        return raw_header.lstrip() if strip_indent else raw_header
+    end_idx = first_stmt.lineno - 1
+    while end_idx > node.lineno and (
+        not lines[end_idx - 1].strip() or lines[end_idx - 1].lstrip().startswith("#")
+    ):
+        end_idx -= 1
+    header_lines = lines[node.lineno - 1:end_idx]
+    if strip_indent and header_lines:
+        indent = len(header_lines[0]) - len(header_lines[0].lstrip())
+        header_lines = [
+            line[indent:] if len(line) >= indent and not line[:indent].strip() else line.lstrip()
+            for line in header_lines
+        ]
+    return "\n".join(line.rstrip() for line in header_lines)
 
 
-def inspect_primitives_contract(primitives_path: Path | str | None = None) -> dict:
-    """Deterministically extract public constants, signatures, return dict keys, and guards."""
+def _node_line_bounds(node: ast.AST) -> tuple[int, int]:
+    decorators = getattr(node, "decorator_list", None) or []
+    start = min([node.lineno, *(d.lineno for d in decorators)])
+    end = getattr(node, "end_lineno", None) or node.lineno
+    return int(start), int(end)
+
+
+def inspect_primitives_contract(
+    primitives_path: Path | str | None = None,
+    *,
+    max_enum_values: int = DEFAULT_MAX_ENUM_VALUES,
+    max_patterns: int = DEFAULT_MAX_PATTERNS,
+) -> dict:
+    """Index public constants and exact source line bounds + literal headers of symbols."""
     target = Path(primitives_path) if primitives_path is not None else (ROOT / "primitives.py")
     if target.is_symlink() or not target.is_file():
         raise FileNotFoundError(f"Primitives module not found: {target}")
     source = target.read_text(encoding="utf-8")
+    lines = source.splitlines()
     tree = ast.parse(source, filename=target.name)
 
     constants: dict = {}
@@ -489,39 +507,39 @@ def inspect_primitives_contract(primitives_path: Path | str | None = None) -> di
                     raw_val = list(raw_val)
                 elif isinstance(raw_val, (set, frozenset)):
                     raw_val = sorted(raw_val, key=str)
-                constants[name] = _summarize_manifest_value(raw_val)
+                constants[name] = summarize_structured_value(
+                    raw_val, max_enum_values=max_enum_values, max_patterns=max_patterns
+                )
         elif isinstance(stmt, ast.FunctionDef) and not stmt.name.startswith("_"):
-            symbols[stmt.name] = _inspect_function_node(stmt)
+            start_line, end_line = _node_line_bounds(stmt)
+            symbols[stmt.name] = {
+                "kind": "function",
+                "start_line": start_line,
+                "end_line": end_line,
+                "signature": _extract_literal_header(lines, stmt),
+            }
         elif isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
-            methods: dict[str, str] = {}
-            guards: list[str] = []
+            start_line, end_line = _node_line_bounds(stmt)
+            methods: dict[str, dict] = {}
             for item in stmt.body:
                 if isinstance(item, ast.FunctionDef) and not item.name.startswith("_"):
-                    msig = f"{item.name}({ast.unparse(item.args)})"
-                    if item.returns is not None:
-                        msig += f" -> {ast.unparse(item.returns)}"
-                    methods[item.name] = msig
-                    for sub in _iter_scope_nodes(item.body):
-                        if (
-                            isinstance(sub, ast.Call)
-                            and isinstance(sub.func, ast.Name)
-                            and sub.func.id == "record_guard"
-                            and sub.args
-                            and isinstance(sub.args[0], ast.Constant)
-                            and isinstance(sub.args[0].value, str)
-                        ):
-                            if sub.args[0].value not in guards:
-                                guards.append(sub.args[0].value)
-            cls_entry: dict = {"kind": "class", "methods": methods}
-            doc = (ast.get_docstring(stmt) or "").strip().splitlines()
-            if doc:
-                cls_entry["doc"] = doc[0].strip()[:160]
-            if guards:
-                cls_entry["guards"] = guards
-            symbols[stmt.name] = cls_entry
+                    m_start, m_end = _node_line_bounds(item)
+                    methods[item.name] = {
+                        "start_line": m_start,
+                        "end_line": m_end,
+                        "signature": _extract_literal_header(lines, item, strip_indent=True),
+                    }
+            symbols[stmt.name] = {
+                "kind": "class",
+                "start_line": start_line,
+                "end_line": end_line,
+                "signature": _extract_literal_header(lines, stmt),
+                "methods": methods,
+            }
 
     return {
         "source_sha256": sha256_text(source),
+        "line_count": len(lines),
         "constants": constants,
         "symbols": symbols,
     }
@@ -629,6 +647,8 @@ def inspect_asset_contract(
         raise FileNotFoundError(f"Asset path does not exist: {root}")
 
     if root.is_file():
+        if declared_subpaths is not None and any(s.strip("/") for s in declared_subpaths):
+            raise ValueError(f"Single-file asset {root} only accepts [''] in data_access")
         manifests: dict[str, dict] = {}
         tables: dict[str, dict] = {}
         if _subpath_allowed("", declared_subpaths):
@@ -636,7 +656,9 @@ def inspect_asset_contract(
                 manifests[root.name] = {
                     "sha256": sha256_file(root),
                     "bytes": root.stat().st_size,
-                    "fields": _summarize_manifest_value(read_json(root), max_patterns=max_patterns),
+                    "fields": summarize_structured_value(
+                        read_json(root), max_enum_values=max_enum_values, max_patterns=max_patterns
+                    ),
                 }
             elif root.suffix.lower() in {".csv", ".tsv"} and root.stat().st_size <= max_table_bytes:
                 tables[root.name] = inspect_table_schema(
@@ -648,6 +670,16 @@ def inspect_asset_contract(
             "manifests": manifests,
             "tables": tables,
         }
+
+    if declared_subpaths is not None:
+        root_resolved = root.resolve()
+        for raw_sub in declared_subpaths:
+            rel_sub = raw_sub.strip("/")
+            if not rel_sub:
+                continue
+            cand = (root / rel_sub).resolve()
+            if not cand.is_relative_to(root_resolved) or not (root / rel_sub).exists():
+                raise ValueError(f"Declared asset subpath {raw_sub!r} does not exist under {root}")
 
     all_top_entries: list[Path] = []
     for child in sorted(root.iterdir(), key=lambda p: p.name):
@@ -690,7 +722,9 @@ def inspect_asset_contract(
                 manifests[rel] = {
                     "sha256": sha256_file(entry),
                     "bytes": size,
-                    "fields": _summarize_manifest_value(read_json(entry), max_patterns=max_patterns),
+                    "fields": summarize_structured_value(
+                        read_json(entry), max_enum_values=max_enum_values, max_patterns=max_patterns
+                    ),
                 }
             elif entry.suffix.lower() in {".csv", ".tsv"} and size <= max_table_bytes:
                 if len(tables) < max_tables:
@@ -768,7 +802,7 @@ def detect_repo_contract(
             "smoke": "/out/smoke.csv",
             "full": "/out/results.csv",
             "required_columns": ["claim_id", "metric", "value"],
-            "claim_id_source": "plan.locked.json#/claims/*/id",
+            "claim_id_source": "plan.locked.json:/claims",
             "not_testable_metric": "not_testable",
         },
         "guards_file": "/out/guards.json",
@@ -780,7 +814,9 @@ def detect_repo_contract(
 
     return {
         "schema_version": 1,
-        "primitives": inspect_primitives_contract(primitives_path),
+        "primitives": inspect_primitives_contract(
+            primitives_path, max_enum_values=max_enum_values, max_patterns=max_patterns
+        ),
         "spec": inspect_spec_contract(spec_path),
         "runtime_contract": runtime_contract,
         "assets": asset_contracts,
@@ -881,6 +917,20 @@ def _resolve_asset_submap(assets_obj: dict, kind_key: str, query: str) -> tuple[
     return matches[0]
 
 
+def _resolve_symbol_line_span(primitives_meta: dict, sym_query: str) -> tuple[int, int] | None:
+    symbols = primitives_meta.get("symbols", {})
+    if sym_query in symbols:
+        entry = symbols[sym_query]
+        return int(entry["start_line"]), int(entry["end_line"])
+    if "." in sym_query:
+        cls_name, _, meth_name = sym_query.partition(".")
+        cls_entry = symbols.get(cls_name)
+        if isinstance(cls_entry, dict) and meth_name in (cls_entry.get("methods") or {}):
+            m_entry = cls_entry["methods"][meth_name]
+            return int(m_entry["start_line"]), int(m_entry["end_line"])
+    return None
+
+
 def _resolve_json_selector(source_name: str, document: dict, selector: str) -> tuple[str, object]:
     if selector == "" or selector.startswith("/"):
         return selector, _resolve_json_pointer(document, selector)
@@ -888,17 +938,6 @@ def _resolve_json_selector(source_name: str, document: dict, selector: str) -> t
     if source_name == REPO_CONTRACT_FILENAME:
         if selector == "runtime":
             return "/runtime_contract", document["runtime_contract"]
-        if selector.startswith("symbol:"):
-            sym = selector.partition(":")[2]
-            symbols = document.get("primitives", {}).get("symbols", {})
-            constants = document.get("primitives", {}).get("constants", {})
-            if sym in symbols:
-                ptr = f"/primitives/symbols/{_escape_pointer_token(sym)}"
-                return ptr, symbols[sym]
-            if sym in constants:
-                ptr = f"/primitives/constants/{_escape_pointer_token(sym)}"
-                return ptr, constants[sym]
-            raise KeyError(f"Symbol {sym!r} not found in repo_contract.locked.json")
         if selector.startswith("constant:"):
             cname = selector.partition(":")[2]
             constants = document.get("primitives", {}).get("constants", {})
@@ -969,40 +1008,46 @@ def _resolve_json_selector(source_name: str, document: dict, selector: str) -> t
     raise ValueError(f"Unsupported selector {selector!r} for source {source_name!r}")
 
 
+def _extract_line_range(text: str, selector: str) -> tuple[str, str]:
+    lines = text.splitlines()
+    span = selector.partition(":")[2]
+    start_s, sep, end_s = span.partition("-")
+    if not sep or not start_s.isdigit() or not end_s.isdigit():
+        raise ValueError(f"Line selector must be 'lines:<start>-<end>', got {selector!r}")
+    start, end = int(start_s), int(end_s)
+    if not 1 <= start <= end <= len(lines):
+        raise ValueError(f"Line range {start}-{end} out of bounds (1..{len(lines)})")
+    return f"lines:{start}-{end}", "\n".join(lines[start - 1:end])
+
+
 def _extract_spec_slice(spec_text: str, selector: str) -> tuple[str, str]:
     lines = spec_text.splitlines()
     if selector == "":
         return f"lines:1-{len(lines)}", spec_text
     if selector.startswith("lines:"):
-        span = selector.partition(":")[2]
-        start_s, sep, end_s = span.partition("-")
-        if not sep or not start_s.isdigit() or not end_s.isdigit():
-            raise ValueError(f"Line selector must be 'lines:<start>-<end>', got {selector!r}")
-        start, end = int(start_s), int(end_s)
-        if not 1 <= start <= end <= len(lines):
-            raise ValueError(f"Line range {start}-{end} out of bounds (1..{len(lines)})")
-        return f"lines:{start}-{end}", "\n".join(lines[start - 1:end])
+        return _extract_line_range(spec_text, selector)
     if selector.startswith("section:"):
-        query = selector.partition(":")[2].strip()
+        query = re.sub(r"^#+\s*", "", selector.partition(":")[2].strip())
         if not query:
             raise ValueError("Empty section selector")
         sections = parse_spec_sections(spec_text)
         exact_num = [s for s in sections if s.get("number") == query]
         if len(exact_num) == 1:
             chosen = exact_num[0]
+        elif len(exact_num) > 1:
+            raise ValueError(
+                f"Ambiguous section number {query!r}; matched {[s['heading'] for s in exact_num]}"
+            )
         else:
             exact_head = [s for s in sections if s["heading"] == query]
             if len(exact_head) == 1:
                 chosen = exact_head[0]
+            elif len(exact_head) > 1:
+                raise ValueError(
+                    f"Ambiguous section heading {query!r}; matched {[s['heading'] for s in exact_head]}"
+                )
             else:
-                sub_matches = [s for s in sections if query.lower() in s["heading"].lower()]
-                if not sub_matches:
-                    raise KeyError(f"Section {query!r} not found in laion_spec.md")
-                if len(sub_matches) > 1:
-                    raise ValueError(
-                        f"Ambiguous section selector {query!r}; matched {[s['heading'] for s in sub_matches]}"
-                    )
-                chosen = sub_matches[0]
+                raise KeyError(f"Section {query!r} not found in laion_spec.md")
         s_line, e_line = chosen["start_line"], chosen["end_line"]
         return f"lines:{s_line}-{e_line}", "\n".join(lines[s_line - 1:e_line])
     raise ValueError(f"Unsupported spec selector {selector!r}; use 'section:<id>' or 'lines:<start>-<end>'")
@@ -1012,9 +1057,28 @@ def _load_verified_locked_source(
     run_root: Path,
     canonical_source: str,
     *,
+    primitives_path: Path | None = None,
     spec_path: Path | None = None,
 ) -> tuple[str, object]:
     """Load and hash-verify a locked source without mutating any input file."""
+    if canonical_source == "primitives.py":
+        target = primitives_path if primitives_path is not None else (ROOT / "primitives.py")
+        if target.is_symlink() or not target.is_file():
+            raise FileNotFoundError(f"Locked primitives file not found: {target}")
+        text = target.read_text(encoding="utf-8")
+        digest = sha256_text(text)
+        rc_path = run_root / REPO_CONTRACT_FILENAME
+        if rc_path.is_file():
+            expected = read_json(rc_path).get("primitives", {}).get("source_sha256")
+            if expected and expected != digest:
+                raise ValueError("primitives.py SHA256 disagrees with repo_contract.locked.json")
+        inputs_path = run_root / "inputs.json"
+        if inputs_path.is_file():
+            expected_in = read_json(inputs_path).get("primitives.py")
+            if expected_in and expected_in != digest:
+                raise ValueError("primitives.py SHA256 disagrees with inputs.json")
+        return digest, text
+
     if canonical_source == "laion_spec.md":
         target = spec_path if spec_path is not None else (ROOT / "prompts/laion_spec.md")
         if target.is_symlink() or not target.is_file():
@@ -1055,12 +1119,14 @@ def extract_slices(
     *,
     consumer: str = "host",
     manifest_path: Path | str | None = None,
+    primitives_path: Path | str | None = None,
     spec_path: Path | str | None = None,
 ) -> list[dict]:
     """Extract verbatim slices on demand from locked sources and log to `prompt_manifest.json`.
 
     Never creates static slice files on disk. Preserves pre-existing keys in
-    `prompt_manifest.json` and enforces SHA256 consistency across calls.
+    `prompt_manifest.json`, deduplicates identical slice records, and enforces SHA256
+    consistency across calls.
     """
     if not specs:
         raise ValueError("Supply at least one slice specification")
@@ -1080,9 +1146,17 @@ def extract_slices(
         if not raw_manifest.is_absolute() and not manifest_target.resolve().is_relative_to(root):
             raise ValueError("Relative manifest_path must stay inside run_root")
 
+    resolved_primitives = Path(primitives_path) if primitives_path is not None else None
     resolved_spec = Path(spec_path) if spec_path is not None else None
     source_cache: dict[str, tuple[str, object]] = {}
     extracted: list[dict] = []
+
+    def _get_source(name: str) -> tuple[str, object]:
+        if name not in source_cache:
+            source_cache[name] = _load_verified_locked_source(
+                root, name, primitives_path=resolved_primitives, spec_path=resolved_spec
+            )
+        return source_cache[name]
 
     for item in specs:
         if isinstance(item, tuple) and len(item) == 2:
@@ -1095,15 +1169,52 @@ def extract_slices(
         canonical_source = SOURCE_ALIASES.get(raw_source)
         if canonical_source is None:
             raise ValueError(f"Unsupported slice source: {raw_source!r}")
-        if canonical_source not in source_cache:
-            source_cache[canonical_source] = _load_verified_locked_source(
-                root, canonical_source, spec_path=resolved_spec
-            )
-        source_sha256, payload = source_cache[canonical_source]
+        source_sha256, payload = _get_source(canonical_source)
 
         if canonical_source == "laion_spec.md":
             assert isinstance(payload, str)
             resolved_pointer, slice_text = _extract_spec_slice(payload, selector)
+        elif canonical_source == "primitives.py":
+            assert isinstance(payload, str)
+            if selector == "":
+                prim_lines = payload.splitlines()
+                resolved_pointer, slice_text = f"lines:1-{len(prim_lines)}", payload
+            elif selector.startswith("lines:"):
+                resolved_pointer, slice_text = _extract_line_range(payload, selector)
+            elif selector.startswith("symbol:"):
+                _, rc_doc = _get_source(REPO_CONTRACT_FILENAME)
+                assert isinstance(rc_doc, dict)
+                sym = selector.partition(":")[2]
+                span = _resolve_symbol_line_span(rc_doc.get("primitives", {}), sym)
+                if span is None:
+                    raise KeyError(f"Symbol {sym!r} not found in locked primitives index")
+                s_line, e_line = span
+                prim_lines = payload.splitlines()
+                resolved_pointer = f"lines:{s_line}-{e_line}"
+                slice_text = "\n".join(prim_lines[s_line - 1:e_line])
+            else:
+                raise ValueError(f"Unsupported primitives selector {selector!r}")
+        elif canonical_source == REPO_CONTRACT_FILENAME and selector.startswith("symbol:"):
+            assert isinstance(payload, dict)
+            sym = selector.partition(":")[2]
+            prim_meta = payload.get("primitives", {})
+            span = _resolve_symbol_line_span(prim_meta, sym)
+            if span is not None:
+                prim_sha, prim_text = _get_source("primitives.py")
+                assert isinstance(prim_text, str)
+                s_line, e_line = span
+                prim_lines = prim_text.splitlines()
+                if not 1 <= s_line <= e_line <= len(prim_lines):
+                    raise ValueError(f"Locked symbol {sym!r} line span {s_line}-{e_line} out of bounds")
+                canonical_source = "primitives.py"
+                source_sha256 = prim_sha
+                resolved_pointer = f"lines:{s_line}-{e_line}"
+                slice_text = "\n".join(prim_lines[s_line - 1:e_line])
+            elif sym in prim_meta.get("constants", {}):
+                resolved_pointer = f"/primitives/constants/{_escape_pointer_token(sym)}"
+                slice_text = compact_verbatim_json(prim_meta["constants"][sym])
+            else:
+                raise KeyError(f"Symbol {sym!r} not found in repo_contract.locked.json")
         else:
             assert isinstance(payload, dict)
             resolved_pointer, subnode = _resolve_json_selector(canonical_source, payload, selector)
@@ -1146,8 +1257,15 @@ def extract_slices(
     recorded_slices = manifest.setdefault("slices", [])
     if not isinstance(recorded_slices, list):
         raise ValueError("prompt_manifest.json slices must be a list")
+    seen_keys = {
+        (rec.get("consumer"), rec.get("source"), rec.get("selector"), rec.get("slice_sha256"))
+        for rec in recorded_slices if isinstance(rec, dict)
+    }
     for entry in extracted:
-        recorded_slices.append({k: v for k, v in entry.items() if k != "text"})
+        dedup_key = (entry["consumer"], entry["source"], entry["selector"], entry["slice_sha256"])
+        if dedup_key not in seen_keys:
+            recorded_slices.append({k: v for k, v in entry.items() if k != "text"})
+            seen_keys.add(dedup_key)
 
     atomic_json(manifest_target, manifest)
     return extracted
@@ -1160,6 +1278,7 @@ def extract_slice(
     *,
     consumer: str = "host",
     manifest_path: Path | str | None = None,
+    primitives_path: Path | str | None = None,
     spec_path: Path | str | None = None,
 ) -> dict:
     """Convenience wrapper to extract and record a single verbatim slice."""
@@ -1168,6 +1287,7 @@ def extract_slice(
         [(source, selector)],
         consumer=consumer,
         manifest_path=manifest_path,
+        primitives_path=primitives_path,
         spec_path=spec_path,
     )[0]
 
@@ -1186,6 +1306,7 @@ def main(argv: list[str] | None = None) -> int:
     slc.add_argument("--run-root", type=Path, required=True)
     slc.add_argument("--consumer", default="cli")
     slc.add_argument("--manifest", type=Path, default=None)
+    slc.add_argument("--primitives", type=Path, default=None)
     slc.add_argument("--spec", type=Path, default=None)
     slc.add_argument("items", nargs="+", help="SOURCE::SELECTOR")
 
@@ -1210,7 +1331,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"Expected SOURCE::SELECTOR, got {raw_item!r}")
         specs.append((src, sel))
     results = extract_slices(
-        args.run_root, specs, consumer=args.consumer, manifest_path=args.manifest, spec_path=args.spec
+        args.run_root,
+        specs,
+        consumer=args.consumer,
+        manifest_path=args.manifest,
+        primitives_path=args.primitives,
+        spec_path=args.spec,
     )
     print(json.dumps(results, ensure_ascii=False, indent=2))
     return 0

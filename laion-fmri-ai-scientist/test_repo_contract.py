@@ -23,6 +23,7 @@ from repo_contract import (
     read_json,
     sha256_file,
     sha256_text,
+    summarize_structured_value,
 )
 
 
@@ -79,41 +80,43 @@ class RepoContractDetectorTests(unittest.TestCase):
     def test_detects_real_primitives_and_spec_deterministically(self):
         contract = detect_repo_contract()
         primitives = contract["primitives"]
+        prim_source_lines = (ROOT / "primitives.py").read_text(encoding="utf-8").splitlines()
         self.assertEqual(primitives["source_sha256"], sha256_file(ROOT / "primitives.py"))
+        self.assertEqual(primitives["line_count"], len(prim_source_lines))
         self.assertEqual(primitives["constants"]["MAIN_ROIS"], ["V1v", "FFA1", "EBA", "PPA"])
         self.assertEqual(primitives["constants"]["FACE_ROIS"], ["OFA", "FFA1", "FFA2"])
         self.assertEqual(
             primitives["constants"]["INDIVIDUAL_SUBJECTS"],
             ["sub-01", "sub-03", "sub-05", "sub-06", "sub-07"],
         )
-        # 20-entry checkpoint SHA256 map is summarized rather than dumped verbatim.
-        self.assertEqual(primitives["constants"]["INDIVIDUAL_SHA256"]["_summary"], "dict")
-        self.assertEqual(primitives["constants"]["INDIVIDUAL_SHA256"]["len"], 20)
+        # Closed 20-checkpoint interface names (20 <= 32) stay intact; raw SHA256 digests are masked.
+        ind_map = primitives["constants"]["INDIVIDUAL_SHA256"]
+        self.assertEqual(len(ind_map), 20)
+        self.assertIn("ckpt_sub-01_EBA_imagenet.pt", ind_map)
+        self.assertIn("ckpt_sub-07_V1v_imagenet.pt", ind_map)
+        self.assertEqual(set(ind_map.values()), {"<sha256>"})
+        self.assertNotIn("6a8c781ba4620dca07db505ddba66523e4811730d8f0d5092ea1cca8073e2463", json.dumps(ind_map))
 
         symbols = primitives["symbols"]
-        load_meta = symbols["load_metadata"]
-        self.assertEqual(load_meta["signature"], "load_metadata(path=None) -> dict")
-        self.assertEqual(load_meta["return_type"], "dict")
-        self.assertEqual(
-            load_meta["return_keys"],
-            ["path", "n", "image_name", "dataset", "participant", "unique_or_shared", "n_reps", "index"],
-        )
+        for sym_entry in symbols.values():
+            self.assertNotIn("return_keys", sym_entry)
+            self.assertNotIn("meta_keys", sym_entry)
+            self.assertNotIn("guards", sym_entry)
 
-        load_resp = symbols["load_responses"]
-        self.assertEqual(load_resp["return_keys"], ["y", "image_id", "session", "run", "beta_index", "meta"])
-        self.assertIn("normalization_pool", load_resp["meta_keys"])
-        self.assertEqual(load_resp["guards"], ["load_responses"])
+        load_meta = symbols["load_metadata"]
+        self.assertEqual(load_meta["signature"], "def load_metadata(path=None) -> dict:")
+        self.assertLess(load_meta["start_line"], load_meta["end_line"])
 
         paired = symbols["paired_inference"]
-        self.assertIn("p_exact", paired["return_keys"])
-        self.assertIn("p_tost", paired["return_keys"])
-        self.assertEqual(paired["guards"], ["paired_t", "exact_sign_flip", "paired_tost"])
+        # Literal source header preserved without ast.unparse rewriting `.05` -> `0.05`.
+        self.assertIn("alpha=.05", paired["signature"])
+        self.assertNotIn("alpha=0.05", paired["signature"])
 
         scaler = symbols["TrainOnlyScaler"]
         self.assertEqual(scaler["kind"], "class")
-        self.assertIn("fit", scaler["methods"])
-        self.assertIn("transform", scaler["methods"])
-        self.assertEqual(scaler["guards"], ["TrainOnlyScaler.fit"])
+        self.assertEqual(scaler["signature"], "class TrainOnlyScaler:")
+        self.assertEqual(scaler["methods"]["fit"]["signature"], "def fit(self, train):")
+        self.assertEqual(scaler["methods"]["transform"]["signature"], "def transform(self, values):")
 
         spec_info = contract["spec"]
         self.assertEqual(spec_info["source_sha256"], sha256_file(ROOT / "prompts/laion_spec.md"))
@@ -332,11 +335,14 @@ class OnDemandLiteralSlicerTests(unittest.TestCase):
         )
         self.assertEqual(len(results), 9)
 
-        # 1) Verbatim check: JSON slices equal exact compact serialization of the locked nodes.
-        self.assertEqual(
-            results[0]["text"],
-            compact_verbatim_json(self.contract["primitives"]["symbols"]["load_metadata"]),
+        # 1) Verbatim check: symbol slices are exact source lines; JSON slices match locked nodes.
+        prim_lines = (ROOT / "primitives.py").read_text(encoding="utf-8").splitlines()
+        lm_meta = self.contract["primitives"]["symbols"]["load_metadata"]
+        expected_load_meta_src = "\n".join(
+            prim_lines[lm_meta["start_line"] - 1:lm_meta["end_line"]]
         )
+        self.assertEqual(results[0]["source"], "primitives.py")
+        self.assertEqual(results[0]["text"], expected_load_meta_src)
         self.assertEqual(
             json.loads(results[1]["text"])["fields"]["layout"],
             "hardlink_bundle_v1",
@@ -494,6 +500,158 @@ class OnDemandLiteralSlicerTests(unittest.TestCase):
         manifest = read_json(cli_run / PROMPT_MANIFEST_FILENAME)
         self.assertEqual(len(manifest["slices"]), 2)
         self.assertEqual(manifest["slices"][0]["consumer"], "cli_test")
+
+    def test_symbol_slices_are_verbatim_source_lines_without_control_flow_flattening(self):
+        prim_lines = (ROOT / "primitives.py").read_text(encoding="utf-8").splitlines()
+
+        paired_slice = extract_slice(
+            self.run_root, "repo_contract", "symbol:paired_inference", spec_path=self.spec_file
+        )
+        p_meta = self.contract["primitives"]["symbols"]["paired_inference"]
+        self.assertEqual(
+            paired_slice["text"],
+            "\n".join(prim_lines[p_meta["start_line"] - 1:p_meta["end_line"]]),
+        )
+        self.assertIn("alpha=.05", paired_slice["text"])
+        self.assertIn("if margin is not None:", paired_slice["text"])
+
+        desc_slice = extract_slice(
+            self.run_root, "repo_contract", "symbol:describe", spec_path=self.spec_file
+        )
+        d_meta = self.contract["primitives"]["symbols"]["describe"]
+        self.assertEqual(
+            desc_slice["text"],
+            "\n".join(prim_lines[d_meta["start_line"] - 1:d_meta["end_line"]]),
+        )
+        self.assertIn("if full:", desc_slice["text"])
+
+        method_slice = extract_slice(
+            self.run_root, "repo_contract", "symbol:TrainOnlyScaler.fit", spec_path=self.spec_file
+        )
+        m_meta = self.contract["primitives"]["symbols"]["TrainOnlyScaler"]["methods"]["fit"]
+        self.assertEqual(
+            method_slice["text"],
+            "\n".join(prim_lines[m_meta["start_line"] - 1:m_meta["end_line"]]),
+        )
+
+        # Closed 20-key constant slice keeps all 20 checkpoint names and zero raw hashes.
+        const_slice = extract_slice(
+            self.run_root, "repo_contract", "constant:INDIVIDUAL_SHA256", spec_path=self.spec_file
+        )
+        parsed_const = json.loads(const_slice["text"])
+        self.assertEqual(len(parsed_const), 20)
+        self.assertIn("ckpt_sub-05_PPA_imagenet.pt", parsed_const)
+        self.assertNotIn("3a1dcca6fb380ecf8887df31141b0e0d3d8987a07e44fb0416b92356814eabd4", const_slice["text"])
+
+        # Tampering with a custom primitives.py after locking must be rejected.
+        custom_prim = self.tmp / "custom_primitives.py"
+        custom_prim.write_text("def sample_fn(alpha=.05):\n    return {'a': 1}\n", encoding="utf-8")
+        custom_run = self.tmp / "custom_prim_run"
+        lock_repo_contract(custom_run, primitives_path=custom_prim, spec_path=self.spec_file)
+        custom_prim.write_text("def sample_fn(alpha=.05):\n    return {'a': 2}\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "primitives.py SHA256 disagrees"):
+            extract_slice(
+                custom_run, "repo_contract", "symbol:sample_fn",
+                primitives_path=custom_prim, spec_path=self.spec_file,
+            )
+
+    def test_nested_manifest_16x16_and_16x16x16_respect_leaf_cardinality_cap(self):
+        # 1) Exact 32 vs 33 boundary on nested structures.
+        exact_32 = {f"g{g}": [f"keep32_{g}_{j}" for j in range(8)] for g in range(4)}
+        sum_32 = summarize_structured_value(exact_32)
+        self.assertIn("keep32_3_7", compact_verbatim_json(sum_32))
+
+        over_33 = {f"g{g}": [f"drop33_{g}_{j}" for j in range(11)] for g in range(3)}
+        sum_33 = summarize_structured_value(over_33)
+        text_33 = compact_verbatim_json(sum_33)
+        for g in range(3):
+            for j in range(11):
+                self.assertNotIn(f"drop33_{g}_{j}", text_33)
+
+        # 2) 16 x 16 = 256 leaf strings inside bundle_manifest.json alongside top-level layout.
+        leaves_256 = []
+        nested_16x16 = {}
+        for i in range(16):
+            bucket = []
+            for j in range(16):
+                tok = f"leak256_{i:02d}_{j:02d}"
+                leaves_256.append(tok)
+                bucket.append(tok)
+            nested_16x16[f"bucket_{i:02d}"] = bucket
+
+        # 3) 16 x 16 x 16 = 4096 strings at depth 2 in run_manifest.json, plus 16 x 16 nested dict keys.
+        leaves_4096 = []
+        mid_keys_256 = []
+        nested_4096 = {}
+        for i in range(16):
+            mid = {}
+            for j in range(16):
+                mk = f"midkey_{i:02d}_{j:02d}"
+                mid_keys_256.append(mk)
+                arr = []
+                for k in range(16):
+                    tok = f"leak4096_{i:02d}_{j:02d}_{k:02d}"
+                    leaves_4096.append(tok)
+                    arr.append(tok)
+                mid[mk] = arr
+            nested_4096[f"top_{i:02d}"] = mid
+
+        asset_dir = self.tmp / "nested_manifest_asset"
+        asset_dir.mkdir(parents=True)
+        atomic_json(asset_dir / "bundle_manifest.json", {
+            "layout": "hardlink_bundle_v1",
+            **nested_16x16,
+        })
+        atomic_json(asset_dir / "run_manifest.json", nested_4096)
+
+        nested_run = self.tmp / "nested_manifest_run"
+        _, locked_path = lock_repo_contract(
+            nested_run, spec_path=self.spec_file, assets={"laion": asset_dir}
+        )
+        locked_text = locked_path.read_text(encoding="utf-8")
+        b_slice = extract_slice(
+            nested_run, "repo_contract", "manifest:bundle_manifest.json", spec_path=self.spec_file
+        )
+        r_slice = extract_slice(
+            nested_run, "repo_contract", "manifest:run_manifest.json", spec_path=self.spec_file
+        )
+        self.assertEqual(json.loads(b_slice["text"])["fields"]["layout"], "hardlink_bundle_v1")
+
+        combined = "\n".join([locked_text, b_slice["text"], r_slice["text"]])
+        for secret in (*leaves_256, *leaves_4096, *mid_keys_256):
+            self.assertNotIn(secret, combined)
+
+    def test_manifest_deduplication_exact_section_match_and_missing_subpath_rejection(self):
+        dedup_run = self.tmp / "dedup_run"
+        lock_repo_contract(dedup_run, spec_path=self.spec_file, assets={"laion": self.bundle})
+        for _ in range(3):
+            extract_slice(
+                dedup_run, "laion_spec", "section:3", consumer="same_step", spec_path=self.spec_file
+            )
+        manifest = read_json(dedup_run / PROMPT_MANIFEST_FILENAME)
+        self.assertEqual(len(manifest["slices"]), 1)
+
+        # Exact heading works; partial substring match ('读取') is rejected.
+        exact_sec = extract_slice(
+            dedup_run, "laion_spec", "section:3. 读取方式（硬性）",
+            consumer="same_step", spec_path=self.spec_file,
+        )
+        self.assertIn("load_metadata()", exact_sec["text"])
+        with self.assertRaises(KeyError):
+            extract_slice(
+                dedup_run, "laion_spec", "section:读取",
+                consumer="same_step", spec_path=self.spec_file,
+            )
+
+        # Non-existent declared subpath in plan.data_access is rejected instead of empty contract.
+        bad_sub_run = self.tmp / "bad_sub_run"
+        bad_sub_run.mkdir()
+        atomic_json(bad_sub_run / "plan.locked.json", {
+            "response_source": "measured",
+            "data_access": {"laion": ["does_not_exist"]},
+        })
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            lock_repo_contract(bad_sub_run, spec_path=self.spec_file, assets={"laion": self.bundle})
 
 
 if __name__ == "__main__":
