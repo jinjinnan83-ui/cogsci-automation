@@ -25,6 +25,8 @@ def main() -> int:
     parser.add_argument("--tokens", type=int, required=True)
     parser.add_argument("--turns", type=int, default=24)
     parser.add_argument("--context-bytes", type=int, default=96_000)
+    parser.add_argument("--legacy-identifiers", action="store_true",
+                        help="Reload a locked plan whose metric and check names predate the short-identifier rule")
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--resume-attempt", type=int, default=4,
                         help="planning.state.json attempt counter before the next loop increment")

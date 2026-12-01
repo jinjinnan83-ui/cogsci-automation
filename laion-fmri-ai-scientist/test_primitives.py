@@ -1587,9 +1587,14 @@ def test_executor_compacts_history_and_retries_provider_context_limit(tmp_path, 
     assert len(requests) == 3
     assert "large source text" in requests[1]
     assert "large source text" not in requests[2]
-    assert "Folded 1 earlier execution turns" in requests[2]
+    assert "_folded_chars" in requests[2]
+    resent = json.loads(requests[2])
+    ra.assert_tool_pairing(resent)
+    stored = read_json(run.work / "transcript.json")
+    assert "large source text" in json.dumps(stored["turns"][0]["reply"], ensure_ascii=False)
+    assert stored["folded_until"] >= 1
     assert (run.code / "large.py").read_text() == large_source
-    assert len(read_json(run.work / "transcript.json")["turns"]) == 2
+    assert len(stored["turns"]) == 2
 
 
 def test_plan_requires_literal_metric_and_check_identifiers():
