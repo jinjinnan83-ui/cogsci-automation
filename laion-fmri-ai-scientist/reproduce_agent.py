@@ -50,6 +50,9 @@ EXEC_PROMPT_LOW = 22_000
 EXEC_CACHE_TTL_FOLD_SECONDS = 280
 EXEC_FOLD_ARGUMENT_CHARS = 1024
 EXEC_FOLD_SHORT_TOOL_CHARS = 400
+# Same bound as a read_file text payload. Larger write/edit arguments are rejected
+# by the tool instead of being copied into the next request.
+TOOL_TEXT_CHARS = 8_000
 # Sandbox logs are not visible to read_file, so a folded run_* result keeps
 # this much of the tail instead of a few hundred characters.
 EXEC_FOLD_LOG_CHARS = 1200
@@ -280,8 +283,8 @@ def tool_schemas() -> list[dict]:
     descriptions = {
         "list_files": "List one directory level (pass '' for root overview, 'inputs/<asset>' or a subpath).",
         "read_file": "Read a focused UTF-8 range (inclusive 1-based, up to 400 lines or 8000 chars); narrow the range if truncated.",
-        "write_file": "Create or overwrite a UTF-8 file in the candidate directory.",
-        "edit_file": "Replace one exact unique substring `old` with `new` in a candidate file.",
+        "write_file": "Create or overwrite a UTF-8 file in the candidate directory. content must be at most 8000 characters.",
+        "edit_file": "Replace one exact unique substring `old` with `new` in a candidate file. Each of old and new must be at most 8000 characters.",
         "run_check": "Run `bash reproduce.sh check` in sandbox; verifies the smoke table and locked checks.",
         "run_experiment": "Run `bash reproduce.sh full` after this exact code passes run_check.",
     }
@@ -302,6 +305,17 @@ class ToolPairingError(AssertionError):
 
 def message_byte_size(value) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _require_tool_text(label: str, value) -> None:
+    """Reject write/edit payloads larger than one read_file text result."""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if len(value) > TOOL_TEXT_CHARS:
+        raise ValueError(
+            f"{label} exceeds {TOOL_TEXT_CHARS} characters ({len(value)}); "
+            "split it into smaller write_file or edit_file calls"
+        )
 
 
 def cached_prompt_tokens(usage: dict | None) -> int | None:
@@ -511,14 +525,27 @@ def advance_folded_until(
     measured_tokens: int | None, measured_bytes: int | None,
     high: int, low: int, force: bool = False,
 ) -> int:
-    """Move the fold cursor forward only. Below `high` and not `force`, leave it."""
+    """Fold from the view about to be sent.
+
+    The trigger is the estimate of that view (previous tokens/bytes ratio, or
+    bytes/4 when prompt_tokens is missing), not the previous request's token
+    count alone. Folding stops at the latest complete turn even if the
+    estimate is still above `low`. `reasoning_content` is not folded, so a
+    view can remain above `low`.
+    """
     complete = complete_turn_count(turns)
     cursor = max(0, min(int(folded_until), complete))
     if complete == 0:
         return 0
     if force:
         return max(cursor, complete - 1)
-    if not isinstance(measured_tokens, int) or measured_tokens < high:
+    if cursor >= complete - 1:
+        return cursor
+    outgoing = estimate_prompt_tokens(
+        execution_view(prefix, turns[:complete], cursor),
+        measured_tokens, measured_bytes,
+    )
+    if outgoing < high:
         return cursor
     while cursor < complete - 1:
         view = execution_view(prefix, turns[:complete], cursor)
@@ -529,9 +556,14 @@ def advance_folded_until(
 
 
 def fold_through(prefix: list, turns: list, folded_until: int) -> int:
-    """Emergency fold used after LLMContextLimit: fold every complete turn."""
+    """Emergency fold. Keep the latest complete turn raw until older turns are folded."""
     complete = complete_turn_count(turns)
-    return max(max(0, min(int(folded_until), complete)), complete)
+    cursor = max(0, min(int(folded_until), complete))
+    if complete == 0:
+        return 0
+    if cursor < complete - 1:
+        return complete - 1
+    return complete
 
 
 def empty_usage_totals() -> dict:
@@ -541,16 +573,26 @@ def empty_usage_totals() -> dict:
         "billing_equivalent": 0.0,
         "requests": 0,
         "cache_unreported": 0,
+        "prompt_tokens_missing": 0,
     }
 
 
 def record_request_usage(state: dict, usage: dict | None, view_bytes: int) -> dict:
     """Accumulate raw prompt tokens and the review-15 billing equivalent."""
+    totals = state.setdefault("usage_totals", empty_usage_totals())
+    totals.setdefault("prompt_tokens_missing", 0)
     prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
     if type(prompt) is not int or prompt < 0:
-        return {}
+        totals["prompt_tokens_missing"] = int(totals.get("prompt_tokens_missing") or 0) + 1
+        totals["requests"] = int(totals.get("requests") or 0) + 1
+        return {
+            "prompt_tokens": None,
+            "cached_tokens": None,
+            "billing_equivalent": None,
+            "prompt_tokens_missing": True,
+            "request_view_bytes": view_bytes,
+        }
     cached = cached_prompt_tokens(usage)
-    totals = state.setdefault("usage_totals", empty_usage_totals())
     totals["prompt_tokens"] = int(totals.get("prompt_tokens") or 0) + prompt
     totals["requests"] = int(totals.get("requests") or 0) + 1
     if cached is None:
@@ -1066,6 +1108,8 @@ class Reproduction:
         )
         if self.kimi.hostname == self.reviewer.hostname or self.kimi.model.lower() == self.reviewer.model.lower():
             raise ValueError("Generation and review require distinct provider hosts and model families")
+        if self.repairer.model.lower() == self.reviewer.model.lower():
+            raise ValueError("Schema repair and scientific review must use different models")
         self.known_code = None
 
     def model(self, client: LLMClient, messages: list[dict], *, json_output=False, tools=None):
@@ -1517,13 +1561,16 @@ class Reproduction:
                 lines = list(itertools.islice(handle, start - 1, end))
             block = "".join(lines).rstrip("\n")
             return {"path": path, "start": start, "end": start + len(lines) - 1,
-                    "text": block[:8000], "truncated": len(block) > 8000}
+                    "text": block[:TOOL_TEXT_CHARS], "truncated": len(block) > TOOL_TEXT_CHARS}
         if name == "write_file":
+            _require_tool_text("write_file content", args.get("content"))
             target = relative_file(self.code, args["path"])
             target.parent.mkdir(parents=True, exist_ok=True)
             atomic_text(target, args["content"])
             return {"written": args["path"]}
         if name == "edit_file":
+            _require_tool_text("edit_file old", args.get("old"))
+            _require_tool_text("edit_file new", args.get("new"))
             target = relative_file(self.code, args["path"])
             if not target.is_file():
                 raise ValueError(f"File does not exist: {args['path']}")
@@ -1667,7 +1714,10 @@ class Reproduction:
             if not pending:
                 if len(turns) >= self.args.turns:
                     raise RuntimeError(f"Execution turn budget exhausted after {len(turns)} turns; saved execution/transcript.json")
-                force = bool(turns) and float(turns[-1].get("max_tool_seconds") or 0) >= ttl_seconds
+                finished_at = state.get("last_request_finished_at")
+                gap = max(0.0, time.time() - float(finished_at)) if isinstance(finished_at, (int, float)) else 0.0
+                tool_sum = float(turns[-1].get("tool_seconds_sum") or 0) if turns else 0.0
+                force = max(gap, tool_sum) >= ttl_seconds
                 folded_until = advance_folded_until(
                     prefix, turns, int(state.get("folded_until") or 0),
                     measured_tokens=state.get("last_prompt_tokens"),
@@ -1692,7 +1742,9 @@ class Reproduction:
                         state["folded_until"] = folded_until
                         atomic_json(transcript, state)
                 usage = record_request_usage(state, self.kimi.last_usage, view_bytes)
-                turn = {"reply": reply, "results": [], "inflight": None, "max_tool_seconds": 0, **usage}
+                state["last_request_finished_at"] = time.time()
+                turn = {"reply": reply, "results": [], "inflight": None,
+                        "max_tool_seconds": 0, "tool_seconds_sum": 0, **usage}
                 turns.append(turn)
                 atomic_json(transcript, state)
             calls = turn["reply"].get("tool_calls") or []
@@ -1716,6 +1768,7 @@ class Reproduction:
                     finally:
                         elapsed = time.monotonic() - started
                         turn["max_tool_seconds"] = max(float(turn.get("max_tool_seconds") or 0), elapsed)
+                        turn["tool_seconds_sum"] = float(turn.get("tool_seconds_sum") or 0) + elapsed
                 turn["results"].append({
                     "role": "tool", "tool_call_id": call["id"],
                     "content": json.dumps(result, ensure_ascii=False),

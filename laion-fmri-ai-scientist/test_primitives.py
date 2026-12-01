@@ -1570,7 +1570,8 @@ def test_executor_compacts_history_and_retries_provider_context_limit(tmp_path, 
     run.args.turns = 2
     run.args.context_bytes = 80_000
     plan = {"data_access": {}}
-    large_source = "# " + "large source text " * 2600
+    # Longer than the argument-fold threshold, still within the 8,000-character write cap.
+    large_source = "# " + "large source text " * 400
     requests = []
 
     def fake_model(client, messages, **kwargs):

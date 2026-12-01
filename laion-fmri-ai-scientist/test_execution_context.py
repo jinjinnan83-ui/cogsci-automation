@@ -11,6 +11,7 @@ from reproduce_agent import (
     EXEC_FOLD_LOG_CHARS,
     EXEC_PROMPT_HIGH,
     EXEC_PROMPT_LOW,
+    TOOL_TEXT_CHARS,
     ToolPairingError,
     advance_folded_until,
     assert_tool_pairing,
@@ -20,8 +21,10 @@ from reproduce_agent import (
     estimate_prompt_tokens,
     execution_view,
     fold_arguments,
+    fold_through,
     fold_tool_content,
     fold_turn,
+    main,
     message_byte_size,
     record_request_usage,
     request_messages,
@@ -408,3 +411,163 @@ def test_cache_fields_and_billing_equivalent_stay_separate():
     assert state["usage_totals"]["cache_unreported"] == 1
     assert state["usage_totals"]["cached_tokens"] == 800
     assert state["usage_totals"]["billing_equivalent"] == 280 + 50
+
+
+def test_outgoing_view_over_high_folds_even_if_the_previous_request_was_small():
+    """Review 18 A6: the view about to be sent, not the previous prompt_tokens alone."""
+    prefix = _prefix()
+    huge = "W" * 200_000
+    turns = [
+        _turn("0", "write_file", json.dumps({"path": "big.py", "content": huge}), {"written": "big.py"}),
+        _turn("1", "list_files", json.dumps({"path": ""}), {"entries": ["big.py"]}),
+    ]
+    raw = execution_view(prefix, turns, 0)
+    assert message_byte_size(raw) > 200_000
+    measured_tokens, measured_bytes = 1_000, 4_000
+    assert estimate_prompt_tokens(raw, measured_tokens, measured_bytes) >= EXEC_PROMPT_HIGH
+    cursor = advance_folded_until(
+        prefix, turns, 0,
+        measured_tokens=measured_tokens, measured_bytes=measured_bytes,
+        high=EXEC_PROMPT_HIGH, low=EXEC_PROMPT_LOW,
+    )
+    assert cursor == 1
+    view = execution_view(prefix, turns, cursor)
+    assert "W" * 50 not in json.dumps(view, ensure_ascii=False)
+    assert_tool_pairing(view)
+
+
+def test_low_watermark_can_stay_above_the_target_when_reasoning_is_unfolded():
+    """Review 18 A7: folding stops with only the latest turn raw, and need not reach LOW."""
+    prefix = _prefix()
+    turns = [
+        _turn(str(i), "list_files", json.dumps({"path": ""}), {"entries": ["a.py"]}, reasoning="R" * 80_000)
+        for i in range(4)
+    ]
+    raw_bytes = message_byte_size(execution_view(prefix, turns, 0))
+    cursor = advance_folded_until(
+        prefix, turns, 0,
+        measured_tokens=100_000, measured_bytes=raw_bytes,
+        high=EXEC_PROMPT_HIGH, low=EXEC_PROMPT_LOW,
+    )
+    view = execution_view(prefix, turns, cursor)
+    estimate = estimate_prompt_tokens(view, 100_000, raw_bytes)
+    assert cursor == 3
+    assert estimate > EXEC_PROMPT_LOW
+    assert "R" * 80 in json.dumps(view, ensure_ascii=False)
+
+
+def test_missing_prompt_tokens_falls_back_to_bytes_and_is_counted():
+    prefix = _prefix()
+    turns = [
+        _turn("0", "write_file", json.dumps({"path": "big.py", "content": "Q" * 200_000}), {"written": "big.py"}),
+        _turn("1", "list_files", "{}", {"entries": []}),
+    ]
+    cursor = advance_folded_until(
+        prefix, turns, 0,
+        measured_tokens=None, measured_bytes=None,
+        high=EXEC_PROMPT_HIGH, low=EXEC_PROMPT_LOW,
+    )
+    assert cursor == 1
+    state = {}
+    recorded = record_request_usage(state, {}, 12)
+    assert recorded["prompt_tokens_missing"] is True
+    assert state["usage_totals"]["prompt_tokens_missing"] == 1
+    assert state["usage_totals"]["requests"] == 1
+    assert "last_prompt_tokens" not in state
+    record_request_usage(state, {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}}, 12)
+    assert state["usage_totals"]["prompt_tokens_missing"] == 1
+    assert state["last_prompt_tokens"] == 10
+
+
+def test_write_and_edit_arguments_share_the_read_file_text_cap(tmp_path, monkeypatch):
+    _ra, run = _executor_fixture(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="8000"):
+        run.dispatch("write_file", {"path": "big.py", "content": "x" * (TOOL_TEXT_CHARS + 1)}, {})
+    assert not (run.code / "big.py").exists()
+    written = run.dispatch("write_file", {"path": "ok.py", "content": "x" * TOOL_TEXT_CHARS}, {})
+    assert written == {"written": "ok.py"}
+    with pytest.raises(ValueError, match="8000"):
+        run.dispatch("edit_file", {"path": "ok.py", "old": "y" * (TOOL_TEXT_CHARS + 1), "new": "z"}, {})
+    with pytest.raises(ValueError, match="8000"):
+        run.dispatch("edit_file", {"path": "ok.py", "old": "x", "new": "z" * (TOOL_TEXT_CHARS + 1)}, {})
+
+
+def test_emergency_fold_keeps_the_latest_turn_raw_first():
+    prefix = _prefix()
+    turns = [
+        _turn("0", "read_file", "{}", {"path": "a.py", "start": 1, "end": 1, "text": "OLDTEXT" + "Z" * 2000}),
+        _turn("1", "list_files", "{}", {"entries": ["mid"]}),
+        _turn("2", "list_files", "{}", {"entries": ["mid2"]}),
+        _turn("3", "read_file", "{}", {"path": "b.py", "start": 1, "end": 1, "text": "NEWTEXT" + "Y" * 2000}),
+    ]
+    assert fold_through(prefix, turns, 0) == 3
+    kept = execution_view(prefix, turns, 3)
+    blob = json.dumps(kept, ensure_ascii=False)
+    assert "OLDTEXT" not in blob
+    assert "NEWTEXT" in blob
+    assert_tool_pairing(kept)
+    assert fold_through(prefix, turns, 3) == 4
+
+
+def test_two_tool_durations_sum_past_the_ttl_and_fold_older_turns(tmp_path, monkeypatch):
+    ra, run = _executor_fixture(tmp_path, monkeypatch)
+    run.args.turns = 3
+    run.args.seconds = 10**9
+    run.args.prompt_high = 10**9
+    clock = {"t": 0.0}
+    monkeypatch.setattr(ra.time, "monotonic", lambda: clock["t"])
+    seen = []
+    calls = {"n": 0}
+
+    def model(client, messages, **kwargs):
+        seen.append(messages)
+        client.last_usage = {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 0}}
+        if len(seen) == 1:
+            return _executor_reply(("read_file", {"path": "old.py", "start": 1, "end": 2}))
+        if len(seen) == 2:
+            return _executor_reply(
+                ("read_file", {"path": "a.py", "start": 1, "end": 2}),
+                ("read_file", {"path": "b.py", "start": 1, "end": 2}),
+            )
+        return {"role": "assistant", "content": "stop"}
+
+    def dispatch(name, args, plan):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"path": "old.py", "start": 1, "end": 2, "text": "MARK1" + "Z" * 2000}
+        clock["t"] += 150
+        return {"path": args["path"], "start": 1, "end": 2, "text": "MARK2"}
+
+    monkeypatch.setattr(run, "model", model)
+    monkeypatch.setattr(run, "dispatch", dispatch)
+    with pytest.raises(RuntimeError, match="turn budget"):
+        run.execute({"data_access": {}})
+    third = json.dumps(seen[2], ensure_ascii=False)
+    assert "MARK1" not in third
+    assert "MARK2" in third
+    stored = read_json(run.work / "transcript.json")
+    assert stored["turns"][1]["tool_seconds_sum"] >= EXEC_CACHE_TTL_FOLD_SECONDS
+    assert stored["folded_until"] == 1
+    assert_tool_pairing(seen[2])
+
+
+def test_verify_exception_order_checks_llm_error_before_runtime_error():
+    import inspect
+
+    from llm import LLMError
+
+    source = inspect.getsource(main)
+    llm_at = source.find("except LLMError:")
+    runtime_at = source.find("except (RuntimeError, ValueError)")
+    assert llm_at != -1 and runtime_at != -1
+    assert llm_at < runtime_at
+    assert issubclass(LLMError, RuntimeError)
+
+
+def test_repair_model_must_differ_from_the_reviewer(tmp_path, monkeypatch):
+    ra, run = _executor_fixture(tmp_path, monkeypatch)
+    assert run.repairer.model != run.reviewer.model
+    monkeypatch.setenv("DEEPSEEK_MODEL", run.repairer.model)
+    run.args.output = tmp_path / "same-model"
+    with pytest.raises(ValueError, match="different models"):
+        ra.Reproduction(run.args)
