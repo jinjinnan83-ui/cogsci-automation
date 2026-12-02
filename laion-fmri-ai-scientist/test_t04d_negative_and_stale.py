@@ -977,6 +977,85 @@ class StalePropagationNegativeTests(unittest.TestCase):
         )
         self.assertEqual(read_json(path)["stale_claims"], stale_history)
 
+    def test_pending_stale_invalidation_blocks_scheduling_and_lease_creation_until_resumed(self):
+        self.beads.transition_task("task-1-loader", "in_progress", actor="host")
+        self.beads.transition_task("task-1-loader", "frozen", actor="host")
+        self.assertEqual(self.beads.read_only_view().get_task("task-2-stats")["status"], "open")
+
+        with patch.object(self.beads, "transition_task", side_effect=OSError("beads interrupted")):
+            with self.assertRaises(OSError):
+                invalidate_task_and_propagate_stale(
+                    self.run_root,
+                    "task-1-loader",
+                    beads_store=self.beads,
+                    reason="Upstream loader schema fixed",
+                    actor="host",
+                )
+
+        # While stale_invalidation.txn.json is still pending, scheduling and lease creation must fail closed.
+        with self.assertRaisesRegex(LeaseViolationError, "pending"):
+            prepare_scheduled_task_session(
+                self.run_root,
+                beads_store=self.beads,
+                task_id="task-2-stats",
+                objective="Attempt interleaved scheduling during pending stale invalidation.",
+                dynamic_instruction="Should be blocked before transitioning task-2.",
+                read_set=["config.py"],
+                slice_specs=[("plan", "claim:C2_cross_roi_consistency")],
+                assets=self.assets,
+            )
+        self.assertEqual(self.beads.read_only_view().get_task("task-2-stats")["status"], "open")
+
+        with self.assertRaisesRegex(LeaseViolationError, "pending"):
+            create_task_lease(
+                self.run_root,
+                task_id="task-2-stats",
+                write_set=["stats_helper.py"],
+                read_set=["config.py"],
+            )
+
+        resumed = invalidate_task_and_propagate_stale(
+            self.run_root,
+            "task-1-loader",
+            beads_store=self.beads,
+            reason="Upstream loader schema fixed",
+            actor="host",
+        )
+        self.assertTrue(resumed["ok"])
+        view = self.beads.read_only_view()
+        self.assertEqual(view.get_task("task-1-loader")["status"], "stale")
+        self.assertNotIn("task-2-stats", [t["id"] for t in view.ready_tasks()])
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            prepare_scheduled_task_session(
+                self.run_root,
+                beads_store=self.beads,
+                task_id="task-2-stats",
+                objective="Downstream cannot schedule once upstream is stale.",
+                dynamic_instruction="Should reject on unmet prerequisites.",
+                read_set=["config.py"],
+                slice_specs=[("plan", "claim:C2_cross_roi_consistency")],
+                assets=self.assets,
+            )
+
+    def test_prepare_scheduled_task_session_rejects_cross_run_beads_store(self):
+        other_root = self.tmp / "other_run"
+        other_beads = open_host_beads(other_root, actor="host", backend="sqlite")
+        other_beads.import_initial_code_plan(self.plan, self.dag_plan, actor="host")
+
+        with self.assertRaisesRegex(BeadsPermissionError, "different run_root"):
+            prepare_scheduled_task_session(
+                self.run_root,
+                beads_store=other_beads,
+                task_id="task-1-loader",
+                objective="Cross-run Beads store must be rejected.",
+                dynamic_instruction="Should fail before Beads transition or lease creation.",
+                read_set=["config.py"],
+                slice_specs=[("plan", "claim:C1_high_level_encoding")],
+                assets=self.assets,
+            )
+        self.assertEqual(other_beads.read_only_view().get_task("task-1-loader")["status"], "open")
+        self.assertEqual(self.beads.read_only_view().get_task("task-1-loader")["status"], "open")
+
     def test_transitive_downstream_stale_propagation_and_explicit_recovery(self):
         # 1) Seed valid staged analysis.py + reproduce.sh first, then promote task-1, task-2 (with delta7), task-3, task-4.
         # Promote task-1 (with analysis primitives satisfied in candidate/analysis.py so evaluate_ready_for_full passes)

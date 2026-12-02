@@ -560,10 +560,10 @@ class TaskLease:
         return any(canonical_input_path.startswith(prefix) for prefix in self._input_read_prefixes)
 
 
-def create_task_lease(
-    run_root: Path | str,
+def _create_task_lease_unlocked(
+    resolved_root: Path,
     *,
-    task_id: str,
+    clean_task_id: str,
     write_set: Sequence[str],
     read_set: Sequence[str],
     allow_overwrite: Sequence[str] = (),
@@ -572,14 +572,11 @@ def create_task_lease(
     max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
     match_window_lines: int = DEFAULT_MATCH_WINDOW_LINES,
     max_failure_summary_chars: int = DEFAULT_MAX_FAILURE_SUMMARY_CHARS,
-    actor: str = "host",
 ) -> TaskLease:
-    """Create a host-minted `TaskLease` and populate an isolated staging copy of `candidate/`."""
-    if not isinstance(actor, str) or actor.strip().lower() != "host":
-        raise LeaseViolationError(f"Actor {actor!r} cannot create or modify a TaskLease; host only")
-    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id.strip()):
-        raise ValueError(f"Invalid task_id {task_id!r}")
-    clean_task_id = task_id.strip()
+    from stage_review import _pending_stale_transaction
+
+    if _pending_stale_transaction(resolved_root) is not None:
+        raise LeaseViolationError("Cannot create a TaskLease while a host stale invalidation is pending")
 
     if type(max_write_bytes) is not int or max_write_bytes <= 0:
         raise ValueError("max_write_bytes must be a positive integer")
@@ -587,11 +584,6 @@ def create_task_lease(
         raise ValueError("match_window_lines must be a non-negative integer")
     if type(max_failure_summary_chars) is not int or max_failure_summary_chars < 80:
         raise ValueError("max_failure_summary_chars must be an integer >= 80")
-
-    raw_root = Path(run_root)
-    if raw_root.is_symlink():
-        raise LeaseViolationError(f"Refusing symlink run_root: {raw_root}")
-    resolved_root = raw_root.resolve()
 
     cand = Path(candidate_dir) if candidate_dir is not None else (resolved_root / "candidate")
     if cand.is_symlink():
@@ -692,6 +684,49 @@ def create_task_lease(
     final_lease = TaskLease(_LEASE_MINT_SECRET, spec_payload)
     atomic_json(lease_record_path, {**final_lease.to_spec_dict(), "lease_sha256": digest})
     return final_lease
+
+
+def create_task_lease(
+    run_root: Path | str,
+    *,
+    task_id: str,
+    write_set: Sequence[str],
+    read_set: Sequence[str],
+    allow_overwrite: Sequence[str] = (),
+    include_write_set_in_read_set: bool = True,
+    candidate_dir: Path | str | None = None,
+    max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
+    match_window_lines: int = DEFAULT_MATCH_WINDOW_LINES,
+    max_failure_summary_chars: int = DEFAULT_MAX_FAILURE_SUMMARY_CHARS,
+    actor: str = "host",
+) -> TaskLease:
+    """Create a host-minted `TaskLease` and populate an isolated staging copy of `candidate/`."""
+    if not isinstance(actor, str) or actor.strip().lower() != "host":
+        raise LeaseViolationError(f"Actor {actor!r} cannot create or modify a TaskLease; host only")
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id.strip()):
+        raise ValueError(f"Invalid task_id {task_id!r}")
+    clean_task_id = task_id.strip()
+
+    raw_root = Path(run_root)
+    if raw_root.is_symlink():
+        raise LeaseViolationError(f"Refusing symlink run_root: {raw_root}")
+    resolved_root = raw_root.resolve()
+
+    from stage_review import _serial_lock
+
+    with _serial_lock(resolved_root):
+        return _create_task_lease_unlocked(
+            resolved_root,
+            clean_task_id=clean_task_id,
+            write_set=write_set,
+            read_set=read_set,
+            allow_overwrite=allow_overwrite,
+            include_write_set_in_read_set=include_write_set_in_read_set,
+            candidate_dir=candidate_dir,
+            max_write_bytes=max_write_bytes,
+            match_window_lines=match_window_lines,
+            max_failure_summary_chars=max_failure_summary_chars,
+        )
 
 
 def mvp_tool_schemas() -> list[dict]:
@@ -1629,42 +1664,56 @@ def prepare_scheduled_task_session(
     """
     if not isinstance(beads_store, HostBeadsStore):
         raise LeaseViolationError("prepare_scheduled_task_session is a host-only coordinator")
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id.strip()):
+        raise ValueError(f"Invalid task_id {task_id!r}")
+    clean_task_id = task_id.strip()
+    raw_root = Path(run_root)
+    if raw_root.is_symlink():
+        raise LeaseViolationError(f"Refusing symlink run_root: {raw_root}")
+    resolved_root = raw_root.resolve()
+    if beads_store.run_root != resolved_root:
+        raise BeadsPermissionError("Host Beads store belongs to a different run_root")
 
-    ro_view = beads_store.read_only_view()
-    ready_ids = {t["id"] for t in ro_view.ready_tasks()}
-    current = ro_view.get_task(task_id)
-    if current["status"] == "open":
-        if task_id not in ready_ids:
-            raise ValueError(f"Task {task_id!r} is not ready in Beads (unmet prerequisites)")
-        beads_store.transition_task(task_id, "in_progress", actor="host")
-    elif current["status"] != "in_progress":
-        raise ValueError(f"Task {task_id!r} has status {current['status']!r}; cannot start session")
+    from stage_review import _pending_stale_transaction, _serial_lock
 
-    meta = current.get("metadata") or {}
-    owned_files = list(meta.get("owned_files") or [])
-    raw_slices = list(slice_specs if slice_specs is not None else (meta.get("contract_slices") or []))
-    # Beads stores metadata as JSON, so `(source, selector)` tuples come back as 2-element lists.
-    # Restore the tuple shape here (host-side, before assembly) instead of loosening T03's
-    # accepted `_normalize_slice_spec` shape check. Anything else passes through unchanged
-    # and is still validated by the assembler.
-    effective_slices = [
-        tuple(item)
-        if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item)
-        else item
-        for item in raw_slices
-    ]
-    if not effective_slices:
-        raise ValueError(f"Task {task_id!r} requires at least one narrow contract slice specification")
+    with _serial_lock(resolved_root):
+        if _pending_stale_transaction(resolved_root) is not None:
+            raise LeaseViolationError("Cannot schedule a task while a host stale invalidation is pending")
 
-    lease = create_task_lease(
-        run_root,
-        task_id=task_id,
-        write_set=owned_files,
-        read_set=read_set,
-        allow_overwrite=allow_overwrite,
-        max_write_bytes=max_write_bytes,
-        actor="host",
-    )
+        ro_view = beads_store.read_only_view()
+        ready_ids = {t["id"] for t in ro_view.ready_tasks()}
+        current = ro_view.get_task(clean_task_id)
+        if current["status"] == "open":
+            if clean_task_id not in ready_ids:
+                raise ValueError(f"Task {clean_task_id!r} is not ready in Beads (unmet prerequisites)")
+            beads_store.transition_task(clean_task_id, "in_progress", actor="host")
+        elif current["status"] != "in_progress":
+            raise ValueError(f"Task {clean_task_id!r} has status {current['status']!r}; cannot start session")
+
+        meta = current.get("metadata") or {}
+        owned_files = list(meta.get("owned_files") or [])
+        raw_slices = list(slice_specs if slice_specs is not None else (meta.get("contract_slices") or []))
+        # Beads stores metadata as JSON, so `(source, selector)` tuples come back as 2-element lists.
+        # Restore the tuple shape here (host-side, before assembly) instead of loosening T03's
+        # accepted `_normalize_slice_spec` shape check. Anything else passes through unchanged
+        # and is still validated by the assembler.
+        effective_slices = [
+            tuple(item)
+            if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item)
+            else item
+            for item in raw_slices
+        ]
+        if not effective_slices:
+            raise ValueError(f"Task {clean_task_id!r} requires at least one narrow contract slice specification")
+
+        lease = _create_task_lease_unlocked(
+            resolved_root,
+            clean_task_id=clean_task_id,
+            write_set=owned_files,
+            read_set=read_set,
+            allow_overwrite=allow_overwrite,
+            max_write_bytes=max_write_bytes,
+        )
     gateway = ExecutorToolGateway(
         lease,
         assets=assets,
