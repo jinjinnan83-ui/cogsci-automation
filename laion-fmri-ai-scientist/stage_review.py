@@ -12,6 +12,8 @@ import contextlib
 import copy
 import difflib
 import fcntl
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -955,6 +957,38 @@ def _mark_submission(run_root: Path, sub_path: Path, sub: dict, *, promoted: boo
     atomic_json(sub_path, updated)
 
 
+def _reviewed_delta7_records(root: Path, lease_id: str, prior: Mapping[str, object]) -> dict[str, dict]:
+    delta7 = prior.get("delta7")
+    if not isinstance(delta7, dict) or not delta7.get("accepted") or not delta7.get("confirmed_claims"):
+        return {}
+    packet_path = _packet_path(root, lease_id)
+    if packet_path.is_symlink():
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked review packet")
+    packet_bytes = packet_path.read_bytes()
+    if hashlib.sha256(packet_bytes).hexdigest() != prior.get("packet_sha256"):
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Review packet changed before Δ7 publication")
+    packet = json.loads(packet_bytes)
+    reviewed = {item["claim_id"]: item for item in packet.get("not_testable_evidence", [])}
+    claim_ids = delta7["confirmed_claims"]
+    if any(claim_id not in reviewed for claim_id in claim_ids):
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Confirmed claim is missing from the review packet")
+    return {claim_id: reviewed[claim_id] for claim_id in claim_ids}
+
+
+def _preflight_delta7(
+    root: Path, lease_id: str, sub: Mapping[str, object], prior: Mapping[str, object],
+) -> dict[str, dict]:
+    if _delta7_confirmation_path(root).is_symlink():
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked delta7_confirmations.json")
+    reviewed = _reviewed_delta7_records(root, lease_id, prior)
+    if reviewed:
+        out_dir = _report_out_dir(root, sub)
+        live = {item["claim_id"]: item for item in _evidence_records(out_dir, list(reviewed))}
+        if live != reviewed:
+            raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Objective evidence changed after review")
+    return reviewed
+
+
 def _finish_frozen_promotion(
     root: Path,
     lease_id: str,
@@ -964,25 +998,15 @@ def _finish_frozen_promotion(
     four: Mapping[str, str],
 ) -> None:
     """Finish idempotent records after Beads has made the freeze irrevocable."""
-    delta7 = prior.get("delta7")
-    if isinstance(delta7, dict) and delta7.get("accepted") and delta7.get("confirmed_claims"):
-        claim_ids = list(delta7["confirmed_claims"])
-        packet_path = _packet_path(root, lease_id)
-        if sha256_file(packet_path) != prior.get("packet_sha256"):
-            raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Review packet changed before Δ7 publication")
-        packet = read_json(packet_path)
-        reviewed = {
-            item["claim_id"]: item
-            for item in packet.get("not_testable_evidence", [])
-        }
-        out_dir = _report_out_dir(root, sub)
-        live = {item["claim_id"]: item for item in _evidence_records(out_dir, claim_ids)}
-        if any(live.get(claim_id) != reviewed.get(claim_id) for claim_id in claim_ids):
-            raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Objective evidence changed after review")
-        publish_verified_delta7(
-            root, out_dir=out_dir, claim_ids=claim_ids,
-            candidate_tree_sha256=four["candidate_tree_sha256"], lease_id=lease_id,
-        )
+    reviewed = _reviewed_delta7_records(root, lease_id, prior)
+    records = prior.get("delta7_records")
+    if records is None:
+        records = reviewed
+    elif records != reviewed:
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Saved Δ7 evidence does not match the review packet")
+    _publish_delta7_records(
+        root, records=records, candidate_tree_sha256=four["candidate_tree_sha256"], lease_id=lease_id,
+    )
     updated = dict(prior)
     updated.update(promoted=True, frozen=True, status="promoted_frozen")
     _write_review_record(root, lease_id, updated)
@@ -1085,6 +1109,23 @@ def publish_verified_delta7(
     if not claim_ids:
         return
     records = {item["claim_id"]: item for item in _evidence_records(out_dir, claim_ids)}
+    for claim_id in claim_ids:
+        if claim_id not in records:
+            raise ReviewRejected("DELTA7_UNBOUND_CLAIM", f"Claim {claim_id} has no evidence record to publish")
+    _publish_delta7_records(
+        run_root, records=records, candidate_tree_sha256=candidate_tree_sha256, lease_id=lease_id,
+    )
+
+
+def _publish_delta7_records(
+    run_root: Path,
+    *,
+    records: Mapping[str, dict],
+    candidate_tree_sha256: str,
+    lease_id: str,
+) -> None:
+    if not records:
+        return
     path = _delta7_confirmation_path(run_root)
     if path.is_symlink():
         raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked delta7_confirmations.json")
@@ -1094,10 +1135,7 @@ def publish_verified_delta7(
         if isinstance(current, dict) and isinstance(current.get("claims"), dict):
             document = dict(current)
             document["claims"] = dict(current["claims"])
-    for claim_id in claim_ids:
-        record = records.get(claim_id)
-        if record is None:
-            raise ReviewRejected("DELTA7_UNBOUND_CLAIM", f"Claim {claim_id} has no evidence record to publish")
+    for claim_id, record in records.items():
         document["claims"][claim_id] = {
             "claim_id": claim_id,
             "decision": "objective_data_boundary",
@@ -1272,6 +1310,7 @@ def review_promote_and_freeze(
                 if packet["bound_hashes"] != four:
                     raise ReviewRejected("HASH_BINDING_REJECTED", "Review packet hashes drifted from the host recomputation")
                 atomic_json(_packet_path(root, lease_id), packet)
+                packet_sha256 = sha256_file(_packet_path(root, lease_id))
                 messages = review_messages(packet)
                 assert reviewer is not None
                 try:
@@ -1319,46 +1358,40 @@ def review_promote_and_freeze(
                     "delta7": delta7,
                     "promoted": False,
                     "frozen": False,
-                    "packet_sha256": sha256_file(_packet_path(root, lease_id)),
+                    "packet_sha256": packet_sha256,
                 }
-                ready = _require_ready_for_full(
-                    root,
-                    sub,
-                    code_for_ready,
-                    norm_assets,
-                    delta7 if isinstance(delta7, dict) else {},
-                )
-                _write_review_record(root, lease_id, prior)
             else:
                 delta7 = prior.get("delta7") or {}
-                out_dir = _report_out_dir(root, sub)
+
+            try:
+                records = _preflight_delta7(root, lease_id, sub, prior)
                 ready = _require_ready_for_full(
-                    root,
-                    sub,
-                    code_for_ready,
-                    norm_assets,
+                    root, sub, code_for_ready, norm_assets,
                     delta7 if isinstance(delta7, dict) else {},
                 )
+                if prior.get("delta7_records") != records:
+                    prior["delta7_records"] = records
+                    _write_review_record(root, lease_id, prior)
 
-            if _delta7_confirmation_path(root).is_symlink():
-                raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked delta7_confirmations.json")
-            promoted = _promote_unlocked(
-                run_root=root,
-                candidate_dir=candidate_dir,
-                staging_dir=staging_dir,
-                lease_id=lease_id,
-                task_id=task_id,
-                expected_tree_hash=four["candidate_tree_sha256"],
-                fault_at=fault_at,
-            )
-            try:
+                promoted = _promote_unlocked(
+                    run_root=root,
+                    candidate_dir=candidate_dir,
+                    staging_dir=staging_dir,
+                    lease_id=lease_id,
+                    task_id=task_id,
+                    expected_tree_hash=four["candidate_tree_sha256"],
+                    fault_at=fault_at,
+                )
                 file_hashes = _touched_hashes(candidate_dir, sub)
                 _write_freeze(
                     root, task_id=task_id, lease_id=lease_id,
                     file_hashes=file_hashes, bound_hashes=four,
                 )
+                _preflight_delta7(root, lease_id, sub, prior)
                 note = "T04-C host freeze " + " ".join(f"{key}={four[key]}" for key in FOUR_HASH_KEYS)
                 beads_store.transition_task(task_id, "frozen", note=note, actor="host")
+            except PromotionInterrupted:
+                raise
             except Exception as exc:
                 frozen_now = beads_store.read_only_view().get_task(task_id)["status"] == "frozen"
                 current = _load_journal(root, lease_id)
