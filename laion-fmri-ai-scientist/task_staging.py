@@ -115,6 +115,21 @@ def _reject_frozen_mutation(run_root: Path, rel_path: str) -> None:
     assert_path_mutable(run_root, rel_path)
 
 
+def _check_lease_not_stale(lease: TaskLease) -> None:
+    """Reject staging mutations when the host has invalidated this lease via T04-D stale propagation."""
+    path = lease.lease_record_path
+    if path.is_symlink():
+        raise LeaseViolationError(f"Lease record {path.name} is a symlink")
+    if not path.is_file():
+        return
+    doc = read_json(path)
+    if isinstance(doc, dict) and doc.get("stale"):
+        root_task = doc.get("stale_root_task") or lease.task_id
+        raise LeaseViolationError(
+            f"Lease {lease.lease_id} is stale (upstream task {root_task} invalidated)"
+        )
+
+
 def _check_no_beads_component(raw_path: str) -> None:
     parts = [p for p in raw_path.replace("\\", "/").split("/") if p]
     low_parts = {p.lower() for p in parts}
@@ -1186,6 +1201,7 @@ class ExecutorToolGateway:
         return {"query": query, "matches": matches, "truncated": truncated}
 
     def _tool_stage_write_file(self, args: dict) -> dict:
+        _check_lease_not_stale(self._lease)
         # Strict argument check: block model attempts to self-declare `is_new` or `allow_overwrite`.
         forbidden_self_decl = {"is_new", "create", "overwrite", "allow_overwrite", "write_set"} & set(args.keys())
         if forbidden_self_decl:
@@ -1233,6 +1249,7 @@ class ExecutorToolGateway:
         }
 
     def _tool_stage_edit_blocks(self, args: dict) -> dict:
+        _check_lease_not_stale(self._lease)
         if "expected_range_hash" in args:
             raise ValueError("stage_edit_blocks does not use expected_range_hash; pass base_file_hash")
         if set(args.keys()) != {"path", "base_file_hash", "edits"}:
@@ -1352,6 +1369,11 @@ class ExecutorToolGateway:
             raise ValueError(f"submit_stage_patch received unexpected arguments: {extra}")
         if "note" in args and not isinstance(args["note"], str):
             raise ValueError("note must be a string when provided")
+
+        try:
+            _check_lease_not_stale(self._lease)
+        except LeaseViolationError as exc:
+            return self._fail_patch_submission("STALE_LEASE", str(exc))
 
         try:
             # 1) Verify locked contracts and stable `candidate/` baseline did not drift.

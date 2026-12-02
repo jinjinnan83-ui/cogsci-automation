@@ -7,6 +7,7 @@ it does not replay the diff. Only the host Beads store can freeze a task.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
 import difflib
@@ -214,6 +215,10 @@ def _journal_path(run_root: Path, lease_id: str) -> Path:
 
 def _freeze_manifest_path(run_root: Path) -> Path:
     return run_root / "execution" / "freeze_manifest.json"
+
+
+def _stale_events_path(run_root: Path) -> Path:
+    return run_root / "execution" / "stale_events.json"
 
 
 def _load_submission(run_root: Path, lease_id: str) -> tuple[Path, dict, dict]:
@@ -1081,6 +1086,15 @@ def review_promote_and_freeze(
             four = None
             _recover_unlocked(root)
             sub_path, sub, lease_doc = _load_submission(root, lease_id)
+            if (
+                lease_doc.get("stale")
+                or sub.get("stale")
+                or sub.get("stage_status") == "STALE_INVALIDATED"
+            ):
+                raise ReviewRejected(
+                    "STALE_INVALIDATED",
+                    f"Submission {lease_id} was invalidated by stale propagation and cannot be promoted",
+                )
             task_id = sub["task_id"]
             candidate_dir = Path(lease_doc["candidate_dir"])
             staging_dir = Path(lease_doc["staging_dir"])
@@ -1331,3 +1345,241 @@ def review_promote_and_freeze(
                 False, promoted=False, frozen=False, status="rejected",
                 error_code="HASH_BINDING_REJECTED", summary=str(exc),
             )
+
+
+def _is_primary_lease_file(path: Path) -> bool:
+    name = path.name
+    if not name.endswith(".json"):
+        return False
+    return not name.endswith((
+        ".submission.json",
+        ".review.json",
+        ".review_packet.json",
+        ".test_report.json",
+    ))
+
+
+def _unfreeze_tasks_in_manifest(
+    root: Path,
+    affected_ids: set[str],
+    *,
+    root_task_id: str,
+    reason: str,
+) -> list[str]:
+    path = _freeze_manifest_path(root)
+    if path.is_symlink():
+        raise FreezeViolation("Freeze manifest is a symlink; refusing stale update")
+    if not path.is_file():
+        return []
+    document = _read_manifest(root)
+    files = document["files"]
+    unfrozen: list[str] = []
+    history = list(document.get("stale_history") or [])
+    remaining: dict[str, dict] = {}
+    for rel_path, meta in files.items():
+        if isinstance(meta, dict) and meta.get("task_id") in affected_ids:
+            unfrozen.append(rel_path)
+            history.append({
+                "path": rel_path,
+                "previous": meta,
+                "stale_root_task": root_task_id,
+                "stale_reason": reason,
+            })
+        else:
+            remaining[rel_path] = meta
+    if unfrozen:
+        document["files"] = remaining
+        document["stale_history"] = history
+        atomic_json(path, document)
+    return sorted(unfrozen)
+
+
+def _mark_affected_lease_artifacts_stale(
+    root: Path,
+    affected_ids: set[str],
+    *,
+    root_task_id: str,
+    reason: str,
+) -> list[str]:
+    leases_dir = _leases_dir(root)
+    if not leases_dir.is_dir():
+        return []
+    affected_leases: set[str] = set()
+    for path in sorted(leases_dir.iterdir()):
+        if not path.is_file() or not _is_primary_lease_file(path):
+            continue
+        lease_doc = read_json(path)
+        if isinstance(lease_doc, dict) and lease_doc.get("task_id") in affected_ids:
+            lid = str(lease_doc.get("lease_id") or path.stem)
+            affected_leases.add(lid)
+            lease_doc["stale"] = True
+            lease_doc["stale_root_task"] = root_task_id
+            lease_doc["stale_reason"] = reason
+            atomic_json(path, lease_doc)
+
+    for suffix in (".submission.json", ".review.json"):
+        for path in sorted(leases_dir.glob(f"*{suffix}")):
+            lid = path.name[:-len(suffix)]
+            doc = read_json(path)
+            if not isinstance(doc, dict):
+                continue
+            if doc.get("task_id") not in affected_ids and doc.get("lease_id") not in affected_leases and lid not in affected_leases:
+                continue
+            affected_leases.add(str(doc.get("lease_id") or lid))
+            doc["stale"] = True
+            doc["stale_root_task"] = root_task_id
+            doc["stale_reason"] = reason
+            if suffix == ".submission.json":
+                doc["stage_status"] = "STALE_INVALIDATED"
+                doc["promoted"] = False
+                doc["frozen"] = False
+            else:
+                doc["accepted"] = False
+                doc["status"] = "stale"
+            atomic_json(path, doc)
+
+    return sorted(affected_leases)
+
+
+def _invalidate_delta7_for_leases(
+    root: Path,
+    affected_lease_ids: set[str],
+    *,
+    root_task_id: str,
+    reason: str,
+) -> list[str]:
+    if not affected_lease_ids:
+        return []
+    path = _delta7_confirmation_path(root)
+    if path.is_symlink():
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked delta7_confirmations.json")
+    if not path.is_file():
+        return []
+    document = read_json(path)
+    claims = document.get("claims") if isinstance(document, dict) else None
+    if not isinstance(claims, dict):
+        return []
+    removed: list[str] = []
+    stale_claims = list(document.get("stale_claims") or [])
+    remaining: dict[str, dict] = {}
+    for claim_id, item in claims.items():
+        if isinstance(item, dict) and item.get("lease_id") in affected_lease_ids:
+            removed.append(claim_id)
+            stale_claims.append({
+                "claim_id": claim_id,
+                "previous": item,
+                "stale_root_task": root_task_id,
+                "stale_reason": reason,
+            })
+        else:
+            remaining[claim_id] = item
+    if removed:
+        document["claims"] = remaining
+        document["stale_claims"] = stale_claims
+        atomic_json(path, document)
+    return sorted(removed)
+
+
+def invalidate_task_and_propagate_stale(
+    run_root: Path | str,
+    task_id: str,
+    *,
+    beads_store: HostBeadsStore,
+    reason: str,
+    actor: str = "host",
+) -> dict:
+    """Host-only stale invalidation: marks root and downstream Beads tasks/artifacts stale without touching unrelated tasks."""
+    _require_host(actor, beads_store)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty string")
+    clean_reason = reason.strip()
+    root = Path(run_root).resolve()
+
+    with _serial_lock(root):
+        view = beads_store.read_only_view()
+        all_tasks = {t["id"]: t for t in view.list_tasks()}
+        if task_id not in all_tasks:
+            raise KeyError(f"Unknown Beads task {task_id!r}")
+        root_status = all_tasks[task_id]["status"]
+        if root_status not in {"frozen", "closed", "stale"}:
+            raise ValueError(
+                f"Only frozen, closed, or stale tasks can initiate stale invalidation (got {task_id!r}: {root_status!r})"
+            )
+
+        graph = view.dependency_graph()
+        children: dict[str, list[str]] = collections.defaultdict(list)
+        for tid, deps in graph.items():
+            for dep in deps:
+                children[dep].append(tid)
+        for dep in children:
+            children[dep].sort()
+
+        downstream_ids: list[str] = []
+        seen: set[str] = {task_id}
+        queue = collections.deque(children.get(task_id, []))
+        while queue:
+            cur = queue.popleft()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            downstream_ids.append(cur)
+            queue.extend(children.get(cur, []))
+
+        affected_ids = {task_id} | set(downstream_ids)
+        transitioned_to_stale: list[str] = []
+        blocked_in_progress: list[str] = []
+
+        if root_status in {"frozen", "closed"}:
+            beads_store.transition_task(
+                task_id, "stale", note=f"T04-D stale root: {clean_reason}", actor="host",
+            )
+            transitioned_to_stale.append(task_id)
+
+        for dep_id in downstream_ids:
+            dep_status = all_tasks[dep_id]["status"]
+            if dep_status in {"frozen", "closed"}:
+                beads_store.transition_task(
+                    dep_id,
+                    "stale",
+                    note=f"T04-D stale propagated from {task_id}: {clean_reason}",
+                    actor="host",
+                )
+                transitioned_to_stale.append(dep_id)
+            elif dep_status == "in_progress":
+                beads_store.transition_task(
+                    dep_id,
+                    "blocked",
+                    note=f"T04-D blocked by stale upstream {task_id}: {clean_reason}",
+                    actor="host",
+                )
+                blocked_in_progress.append(dep_id)
+
+        unfrozen_paths = _unfreeze_tasks_in_manifest(
+            root, affected_ids, root_task_id=task_id, reason=clean_reason,
+        )
+        invalidated_leases = _mark_affected_lease_artifacts_stale(
+            root, affected_ids, root_task_id=task_id, reason=clean_reason,
+        )
+        invalidated_delta7 = _invalidate_delta7_for_leases(
+            root, set(invalidated_leases), root_task_id=task_id, reason=clean_reason,
+        )
+
+        event = {
+            "root_task_id": task_id,
+            "downstream_task_ids": downstream_ids,
+            "transitioned_to_stale": transitioned_to_stale,
+            "blocked_in_progress": blocked_in_progress,
+            "unfrozen_paths": unfrozen_paths,
+            "invalidated_leases": invalidated_leases,
+            "invalidated_delta7_claims": invalidated_delta7,
+            "reason": clean_reason,
+        }
+        events_path = _stale_events_path(root)
+        events_doc = {"version": 1, "events": []}
+        if events_path.is_file():
+            existing = read_json(events_path)
+            if isinstance(existing, dict) and isinstance(existing.get("events"), list):
+                events_doc["events"] = list(existing["events"])
+        events_doc["events"].append(event)
+        atomic_json(events_path, events_doc)
+        return {"ok": True, **event}
