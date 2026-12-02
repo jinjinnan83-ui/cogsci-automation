@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from beads_host import (
     MODEL_ROLES,
     BeadsPermissionError,
@@ -41,23 +43,56 @@ def _seed_t04a_fixture(tmp: Path) -> tuple[Path, Path, Path, dict]:
     """Create a locked run_root, candidate baseline, and mounted /inputs/ assets."""
     laion_bundle = tmp / "laion_bundle"
     (laion_bundle / "stimuli").mkdir(parents=True, exist_ok=True)
-    (laion_bundle / "private_notes").mkdir(parents=True, exist_ok=True)
+    (laion_bundle / "analysis_units").mkdir(parents=True, exist_ok=True)
 
     atomic_json(laion_bundle / "bundle_manifest.json", {
         "layout": "hardlink_bundle_v1",
         "rois": ["V1v", "FFA1", "EBA", "PPA"],
         "subjects": ["sub-01", "sub-02", "sub-03", "sub-04", "sub-05"],
     })
-    atomic_json(laion_bundle / "private_notes" / "unlisted_sidecar.json", {
+    atomic_json(laion_bundle / "analysis_units" / "unlisted_sidecar.json", {
         "secret_marker": "OUTSIDE_TASK_READ_SET_DO_NOT_LEAK",
     })
     (laion_bundle / "stimuli" / "features_clip.npy").write_bytes(b"\x93NUMPY\x01\x00binary_payload")
 
+    img_names: list[str] = []
     with (laion_bundle / "stimuli" / "task-images_metadata.csv").open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["image_name", "unique_or_shared", "n_reps"])
+        writer.writerow(["image_name", "dataset", "participant", "unique_or_shared", "n_reps"])
         for i in range(40):
-            writer.writerow([f"img_{i:04d}.jpg", "shared" if i < 8 else "unique", "12rep" if i < 8 else "4rep"])
+            img_name = f"img_{i:04d}.jpg"
+            img_names.append(img_name)
+            kind = "shared" if i < 8 else "unique"
+            writer.writerow([
+                img_name,
+                "LAION",
+                "shared" if kind == "shared" else "sub-01",
+                kind,
+                "12rep" if i < 8 else "4rep",
+            ])
+
+    feat_dir = laion_bundle / "laion" / "image_features"
+    feat_dir.mkdir(parents=True, exist_ok=True)
+    np.save(feat_dir / "resnet50_227.npy", np.ones((40, 8), dtype=np.float32))
+    np.save(feat_dir / "resnet50_227_names.npy", np.asarray(img_names, dtype=str))
+
+    resp_dir = laion_bundle / "laion_voxelz_v1" / "main" / "all_nc20" / "main" / "roi_responses"
+    resp_dir.mkdir(parents=True, exist_ok=True)
+    rois = ["V1v", "FFA1", "EBA", "PPA"]
+    np.savez(
+        resp_dir / "sub-01.npz",
+        responses=np.linspace(0.1, 1.2, 40 * len(rois), dtype=np.float32).reshape(40, len(rois)),
+        image_label=np.asarray(img_names, dtype=str),
+        session=np.asarray(["ses-01"] * 40, dtype=str),
+        run=np.asarray(["run-01"] * 40, dtype=str),
+        beta_index=np.arange(40, dtype=np.int32),
+        roi_names=np.asarray(rois, dtype=str),
+        analysis_status=np.asarray(["eligible"] * len(rois), dtype=str),
+        target_keys=np.asarray([f"main:{r}" for r in rois], dtype=str),
+        n_support=np.asarray([20] * len(rois), dtype=np.int32),
+        normalization=np.asarray("voxel_z"),
+        normalization_pool=np.asarray("training trials"),
+    )
 
     single_sidecar = tmp / "protocol_note.json"
     atomic_json(single_sidecar, {"note": "readonly single-file json sidecar"})
@@ -278,7 +313,7 @@ class TaskLeaseAndAccessControlTests(unittest.TestCase):
 
         # 5) Inputs outside task Read Set (even though plan.data_access allows whole `laion`) -> blocked!
         with self.assertRaisesRegex(LeaseViolationError, "outside task Read Set"):
-            gateway.dispatch("read_file", {"path": "inputs/laion/private_notes/unlisted_sidecar.json"})
+            gateway.dispatch("read_file", {"path": "inputs/laion/analysis_units/unlisted_sidecar.json"})
 
         # 6) Undeclared/inactive brain asset in plan.data_access -> blocked even if added to read_set!
         brain_lease = create_task_lease(
@@ -603,7 +638,7 @@ class StageEditBlocksAndPatchTests(unittest.TestCase):
         lease = create_task_lease(
             self.run_root,
             task_id="task-limits",
-            write_set=["mod_a.py", "upstream_loader.py"],
+            write_set=["mod_a.py", "upstream_loader.py", "reproduce.sh"],
             read_set=["upstream_loader.py", "inputs/laion/"],
         )
         gateway = ExecutorToolGateway(lease, assets=self.assets, plan=self.plan)
@@ -718,7 +753,31 @@ class StageEditBlocksAndPatchTests(unittest.TestCase):
         self.assertEqual(len(noisy_res["failure_summary"]), DEFAULT_MAX_FAILURE_SUMMARY_CHARS)
         self.assertTrue(noisy_res["failure_summary"].endswith("...[truncated]"))
 
-        # 5) Clean `submit_stage_patch` generates Unified Diff via difflib without promoting or freezing!
+        # 5) Clean `submit_stage_patch` generates Unified Diff via difflib and executes T04-B
+        #    guards + check run without promoting or freezing!
+        gateway.dispatch(
+            "stage_write_file",
+            {
+                "path": "mod_a.py",
+                "content": (
+                    "import os, pathlib\n"
+                    "from primitives import load_features, load_metadata, load_responses, record_analysis_check\n"
+                    "meta = load_metadata()\n"
+                    "feat = load_features('resnet50')\n"
+                    "resp = load_responses('sub-01', 'FFA1', protocol='main')\n"
+                    "record_analysis_check('asset_inventory_and_feature_provenance', bool(meta['n'] == 40 and feat.shape == (40, 8)))\n"
+                    "record_analysis_check('metadata_and_feature_alignment', bool(list(resp['image_id']) == list(meta['image_name'])))\n"
+                    "train_ids, test_ids = set(meta['image_name'][:20]), set(meta['image_name'][20:])\n"
+                    "record_analysis_check('outer_split_disjoint_paired', bool(train_ids and test_ids and train_ids.isdisjoint(test_ids)))\n"
+                    "out_dir = pathlib.Path(os.environ.get('LAION_OUT_DIR', '/out'))\n"
+                    "(out_dir / 'smoke.csv').write_text('claim_id,metric,value\\nC1_clip_vs_imagenet_encoding,mean_high_level_r2_clip_minus_resnet50,0.12\\n', encoding='utf-8')\n"
+                ),
+            },
+        )
+        gateway.dispatch(
+            "stage_write_file",
+            {"path": "reproduce.sh", "content": "#!/bin/bash\nset -euo pipefail\npython3 mod_a.py \"$1\"\n"},
+        )
         base_loader_hash = sha256_file(lease.staging_dir / "upstream_loader.py")
         gateway.dispatch(
             "stage_edit_blocks",
@@ -735,14 +794,11 @@ class StageEditBlocksAndPatchTests(unittest.TestCase):
         )
         patch_res = gateway.dispatch("submit_stage_patch", {"note": "Ready for T04-B/C"})
         self.assertTrue(patch_res["ok"])
-        self.assertEqual(patch_res["stage_status"], "STAGED_DIFF_READY")
+        self.assertEqual(patch_res["stage_status"], "VALIDATED_AWAITING_REVIEW")
         self.assertFalse(patch_res["promoted"])
         self.assertFalse(patch_res["frozen"])
-        self.assertEqual(
-            patch_res["pending_gates"],
-            ["T04-B:validation_and_tests", "T04-C:review_and_promotion"],
-        )
-        self.assertEqual(patch_res["added_files"], ["mod_a.py"])
+        self.assertEqual(patch_res["pending_gates"], ["T04-C:review_and_promotion"])
+        self.assertEqual(patch_res["added_files"], ["mod_a.py", "reproduce.sh"])
         self.assertEqual(patch_res["modified_files"], ["upstream_loader.py"])
 
         diff_path = lease.lease_record_path.parent / f"{lease.lease_id}.diff"
@@ -773,7 +829,7 @@ class StageEditBlocksAndPatchTests(unittest.TestCase):
                         "metadata_and_feature_alignment",
                     ],
                     "depends_on": [],
-                    "owned_files": ["upstream_loader.py", "roi_helper.py"],
+                    "owned_files": ["upstream_loader.py", "roi_helper.py", "reproduce.sh"],
                     # Narrow selectors ONLY (symbol:, section:, manifest:, column:, claim:)
                     "contract_slices": [
                         ("repo_contract", "symbol:load_metadata"),
@@ -868,16 +924,37 @@ class StageEditBlocksAndPatchTests(unittest.TestCase):
             with self.assertRaises(BeadsPermissionError):
                 gw.dispatch(bad_call[0], bad_call[1], role="executor")
 
-        gw.dispatch("stage_write_file", {"path": "roi_helper.py", "content": "ROIS = ('V1v', 'FFA1')\n"})
+        gw.dispatch(
+            "stage_write_file",
+            {
+                "path": "roi_helper.py",
+                "content": (
+                    "import os, pathlib\n"
+                    "from primitives import load_features, load_metadata, load_responses, record_analysis_check\n"
+                    "ROIS = ('V1v', 'FFA1')\n"
+                    "meta = load_metadata()\n"
+                    "feat = load_features('resnet50')\n"
+                    "resp = load_responses('sub-01', 'FFA1', protocol='main')\n"
+                    "record_analysis_check('asset_inventory_and_feature_provenance', bool(meta['n'] == 40 and feat.ndim == 2))\n"
+                    "record_analysis_check('metadata_and_feature_alignment', bool(list(resp['image_id']) == list(meta['image_name'])))\n"
+                    "out_dir = pathlib.Path(os.environ.get('LAION_OUT_DIR', '/out'))\n"
+                    "(out_dir / 'smoke.csv').write_text('claim_id,metric,value\\nC1_clip_vs_imagenet_encoding,mean_high_level_r2_clip_minus_resnet50,0.15\\n', encoding='utf-8')\n"
+                ),
+            },
+        )
+        gw.dispatch(
+            "stage_write_file",
+            {"path": "reproduce.sh", "content": "#!/bin/bash\nset -euo pipefail\npython3 roi_helper.py \"$1\"\n"},
+        )
         submitted = gw.dispatch("submit_stage_patch", {})
         self.assertTrue(submitted["ok"])
         self.assertFalse(submitted["promoted"])
         self.assertFalse(submitted["frozen"])
-        # Task remains `in_progress` (NOT `frozen`, since T04-C review binding is not run in T04-A).
+        # Task remains `in_progress` (NOT `frozen`, since T04-C review binding is not run in T04-B).
         self.assertEqual(session["beads_view"].get_task("task-01-loader")["status"], "in_progress")
         self.assertEqual(
             read_json(session["lease"].lease_record_path.parent / f"{session['lease'].lease_id}.submission.json")["stage_status"],
-            "STAGED_DIFF_READY",
+            "VALIDATED_AWAITING_REVIEW",
         )
 
 

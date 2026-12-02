@@ -61,6 +61,11 @@ from repo_contract import (
     sha256_file,
     sha256_text,
 )
+from stage_validation import (
+    DEFAULT_TEST_TIMEOUT_SECONDS,
+    GuardValidationError,
+    validate_and_test_staged_tree,
+)
 
 DEFAULT_MAX_WRITE_BYTES = 64 * 1024  # 64 KB configurable starting cap
 DEFAULT_MATCH_WINDOW_LINES = 2
@@ -910,6 +915,8 @@ class ExecutorToolGateway:
         max_read_lines: int = DEFAULT_MAX_READ_LINES,
         max_read_chars: int = DEFAULT_MAX_READ_CHARS,
         max_input_text_bytes: int = DEFAULT_MAX_INPUT_TEXT_BYTES,
+        container_runner: Callable[..., dict] | None = None,
+        test_timeout_seconds: int = DEFAULT_TEST_TIMEOUT_SECONDS,
         post_stage_validator: Callable[[TaskLease, dict[str, str], str], dict] | None = None,
     ) -> None:
         if not isinstance(lease, TaskLease):
@@ -941,6 +948,8 @@ class ExecutorToolGateway:
         self._max_read_lines = max_read_lines
         self._max_read_chars = max_read_chars
         self._max_input_text_bytes = max_input_text_bytes
+        self._container_runner = container_runner
+        self._test_timeout_seconds = test_timeout_seconds
         self._post_stage_validator = post_stage_validator
 
     @property
@@ -1324,6 +1333,12 @@ class ExecutorToolGateway:
         }
 
     def _tool_submit_stage_patch(self, args: dict) -> dict:
+        forbidden_diff_keys = {"diff", "patch", "unified_diff"} & set(args.keys())
+        if forbidden_diff_keys:
+            raise LeaseViolationError(
+                f"Model-authored Unified Diff ({sorted(forbidden_diff_keys)}) is forbidden; "
+                "host generates Unified Diff exclusively via difflib"
+            )
         extra = sorted(set(args.keys()) - {"note"})
         if extra:
             raise ValueError(f"submit_stage_patch received unexpected arguments: {extra}")
@@ -1433,7 +1448,8 @@ class ExecutorToolGateway:
         diff_sha256 = sha256_text(full_diff)
         staged_tree_hash = canonical_sha256(staged_map)
 
-        # Optional hook reserved for T04-B/T04-C; explicitly NOT invoked/faked when None.
+        # Optional custom host hook (e.g. reserved for T04-C or test injection); runs in addition to,
+        # never instead of, T04-B validation and test execution.
         if self._post_stage_validator is not None:
             try:
                 hook_result = self._post_stage_validator(self._lease, staged_map, full_diff)
@@ -1445,6 +1461,49 @@ class ExecutorToolGateway:
                     str(hook_result.get("detail") or "Post-stage hook rejected patch"),
                 )
 
+        # 4) T04-B deterministic host static guards (`ast.parse`, `check_no_raw_data_io`,
+        #    `check_no_beads_access`, Δ6 anti-batch `record_analysis_check`) + real test execution
+        #    (`bash reproduce.sh check` -> `verify_guards` -> `load_results` -> `ReadyForFull`).
+        task_checks: list[str] | None = None
+        task_primary_claims: list[str] | None = None
+        is_loader_only = False
+        if self._beads_view is not None:
+            try:
+                t_info = self._beads_view.get_task(self._lease.task_id)
+                t_meta = t_info.get("metadata") or {}
+                if "checks" in t_meta:
+                    task_checks = list(t_meta.get("checks") or [])
+                raw_prim = t_meta["primary_claims"] if "primary_claims" in t_meta else t_meta.get("claims", [])
+                task_primary_claims = list(raw_prim or [])
+                is_loader_only = len(task_primary_claims) == 0 and bool(task_checks)
+            except KeyError:
+                pass
+
+        try:
+            t04b_res = validate_and_test_staged_tree(
+                run_root=self._lease.run_root,
+                staging_dir=self._lease.staging_dir,
+                candidate_dir=self._lease.candidate_dir,
+                lease_id=self._lease.lease_id,
+                task_id=self._lease.task_id,
+                base_tree_hash=self._lease.base_tree_hash,
+                staged_tree_hash=staged_tree_hash,
+                diff_sha256=diff_sha256,
+                contract_hash=self._lease.contract_hash,
+                contract_hashes=self._lease.contract_hashes,
+                plan=dict(self._plan),
+                assets=self._assets,
+                task_checks=task_checks,
+                task_primary_claims=task_primary_claims,
+                is_prerequisite_loader_only=is_loader_only,
+                container_runner=self._container_runner,
+                timeout_seconds=self._test_timeout_seconds,
+            )
+        except GuardValidationError as exc:
+            return self._fail_patch_submission(exc.error_code, str(exc))
+        except (ValueError, OSError, RuntimeError) as exc:
+            return self._fail_patch_submission("VALIDATION_OR_TEST_ERROR", str(exc))
+
         leases_dir = self._lease.lease_record_path.parent
         diff_artifact = leases_dir / f"{self._lease.lease_id}.diff"
         submission_artifact = leases_dir / f"{self._lease.lease_id}.submission.json"
@@ -1452,15 +1511,19 @@ class ExecutorToolGateway:
         submission_record = {
             "lease_id": self._lease.lease_id,
             "task_id": self._lease.task_id,
-            "stage_status": "STAGED_DIFF_READY",
+            "stage_status": "VALIDATED_AWAITING_REVIEW",
             "promoted": False,
             "frozen": False,
-            "pending_gates": ["T04-B:validation_and_tests", "T04-C:review_and_promotion"],
+            "pending_gates": ["T04-C:review_and_promotion"],
             "base_tree_hash": self._lease.base_tree_hash,
             "staged_tree_hash": staged_tree_hash,
             "contract_hash": self._lease.contract_hash,
+            "contract_slices_sha256": t04b_res["contract_slices_sha256"],
             "diff_sha256": diff_sha256,
             "diff_artifact": diff_artifact.name,
+            "test_report_sha256": t04b_res["test_report_sha256"],
+            "test_report_artifact": t04b_res["report_path"].name,
+            "ready_for_full": t04b_res["ready_for_full"],
             "added_files": added,
             "modified_files": modified,
             "touched_file_hashes": {p: staged_map[p] for p in touched},
@@ -1469,14 +1532,17 @@ class ExecutorToolGateway:
 
         return {
             "ok": True,
-            "stage_status": "STAGED_DIFF_READY",
+            "stage_status": "VALIDATED_AWAITING_REVIEW",
             "promoted": False,
             "frozen": False,
-            "pending_gates": ["T04-B:validation_and_tests", "T04-C:review_and_promotion"],
+            "pending_gates": ["T04-C:review_and_promotion"],
             "base_tree_hash": self._lease.base_tree_hash,
             "staged_tree_hash": staged_tree_hash,
             "contract_hash": self._lease.contract_hash,
+            "contract_slices_sha256": t04b_res["contract_slices_sha256"],
             "diff_sha256": diff_sha256,
+            "test_report_sha256": t04b_res["test_report_sha256"],
+            "ready_for_full": t04b_res["ready_for_full"],
             "added_files": added,
             "modified_files": modified,
             "touched_file_hashes": {p: staged_map[p] for p in touched},
@@ -1495,6 +1561,7 @@ def prepare_scheduled_task_session(
     slice_specs: Sequence[dict | tuple[str, str]] | None = None,
     assets: Mapping[str, Path | str] | None = None,
     max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
+    container_runner: Callable[..., dict] | None = None,
     primitives_path: Path | str | None = None,
     spec_path: Path | str | None = None,
 ) -> dict:
@@ -1549,6 +1616,7 @@ def prepare_scheduled_task_session(
         lease,
         assets=assets,
         beads_view=ro_view,
+        container_runner=container_runner,
     )
     assembled = assemble_prompt(
         lease.run_root,
