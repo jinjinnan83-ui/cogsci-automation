@@ -1,0 +1,1569 @@
+"""T04-A Task Leases, Read/Write Set Gateway, Isolated Staging, and MVP 5 Tools.
+
+Implements ONLY the T04-A gate:
+1. Non-self-expanding host-minted `TaskLease` binding:
+   - `write_set` (with explicit host-only `allow_overwrite` subset),
+   - `read_set` (candidate relative paths/prefixes + `/inputs/<asset>/...` read-only text
+     and JSON sidecar paths compatible with `plan.data_access`),
+   - `base_tree_hash` (via `file_map` + `canonical_sha256`),
+   - `contract_hash` (locked contract artifacts digest),
+   - isolated per-lease `staging_dir` under `execution/staging/<task_id>/<lease_id>/`.
+2. Exact MVP 5 execution tools (and zero direct `candidate/`, chunk, turn-plan, shell,
+   `bd`/`sqlite3`, or `read_validation_report` tools):
+   - `read_file`: reads authorized staged/candidate or `/inputs/` text & JSON sidecars
+     and returns `file_hash`.
+   - `search_code`: searches strictly within authorized Read Set text files.
+   - `stage_write_file`: creates new files in `staging_dir`; allows repeated overwrites
+     within the current lease ONLY for files absent from `base_tree` (unless host lease
+     explicitly grants `allow_overwrite`). New-vs-existing is determined solely by the
+     host against `base_tree`, never self-declared by the model.
+   - `stage_edit_blocks`: validates full-file `base_file_hash` (no `expected_range_hash`),
+     requires unique exact whole-line matching of `old_text` within a ±2 line window
+     (zero or multiple matches rejected; no fuzzy matching or whitespace normalization),
+     verifies non-overlapping edits on the same base snapshot, applies bottom-up in one
+     atomic pass, and returns `staged_file_hash`.
+   - `submit_stage_patch`: in T04-A ONLY generates host `difflib` Unified Diff as audit
+     evidence (never replayed) and validates lease/Write Set/no-deletion/no-rename/plain
+     text/64KB size invariants, returning an inline `failure_summary` (<= 800 chars) on
+     failure and leaving T04-B (AST/IO/Primitives Guard/test suite) and T04-C (review
+     packet/promotion/freeze) explicitly unexecuted and unpromoted.
+"""
+from __future__ import annotations
+
+import copy
+import difflib
+import itertools
+import json
+import os
+import shutil
+import types
+import uuid
+from pathlib import Path
+from typing import Callable, Mapping, Sequence
+
+from beads_host import (
+    BEADS_DB_FILENAME,
+    BEADS_DIRNAME,
+     INITIAL_CODE_PLAN_FILENAME,
+    TASK_ID_RE,
+    BeadsPermissionError,
+    BeadsReadOnlyView,
+    HostBeadsStore,
+    guard_model_tool_call,
+)
+from prompt_assembler import assemble_prompt
+from repo_contract import (
+    FORBIDDEN_NAMES,
+    REPO_CONTRACT_FILENAME,
+    atomic_json,
+    canonical_sha256,
+    read_json,
+    sha256_file,
+    sha256_text,
+)
+
+DEFAULT_MAX_WRITE_BYTES = 64 * 1024  # 64 KB configurable starting cap
+DEFAULT_MATCH_WINDOW_LINES = 2
+DEFAULT_MAX_FAILURE_SUMMARY_CHARS = 800
+DEFAULT_MAX_READ_LINES = 400
+DEFAULT_MAX_READ_CHARS = 8_000
+DEFAULT_MAX_INPUT_TEXT_BYTES = 2_000_000
+DEFAULT_MAX_SEARCH_RESULTS = 50
+MAX_SEARCH_RESULTS_CAP = 100
+
+MVP_TOOL_NAMES = (
+    "read_file",
+    "search_code",
+    "stage_write_file",
+    "stage_edit_blocks",
+    "submit_stage_patch",
+)
+
+BINARY_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".pdf",
+    ".npy", ".npz", ".pt", ".pth", ".ckpt", ".safetensors", ".onnx",
+    ".h5", ".hdf5", ".pkl", ".pickle", ".joblib", ".parquet", ".feather",
+    ".nii", ".gz", ".bz2", ".xz", ".zip", ".tar", ".7z",
+    ".so", ".dylib", ".dll", ".exe", ".bin", ".o", ".a", ".pyc", ".pyo",
+    ".db", ".sqlite", ".sqlite3", ".duckdb",
+})
+
+_LEASE_MINT_SECRET = object()
+
+
+class LeaseViolationError(PermissionError):
+    """Raised on lease self-expansion, Read/Write Set violation, symlink, or deletion/rename."""
+
+
+class StaleBaseHashError(ValueError):
+    """Raised when `stage_edit_blocks` receives a `base_file_hash` that does not match."""
+
+
+def _is_forbidden_segment(name: str) -> bool:
+    low = name.lower()
+    return name in FORBIDDEN_NAMES or low.startswith("paper_source")
+
+
+def _check_no_beads_component(raw_path: str) -> None:
+    parts = [p for p in raw_path.replace("\\", "/").split("/") if p]
+    low_parts = {p.lower() for p in parts}
+    if BEADS_DIRNAME in low_parts or BEADS_DB_FILENAME in low_parts or ".beads" in raw_path.lower():
+        raise BeadsPermissionError(f"Access to protected Beads storage is forbidden: {raw_path!r}")
+
+
+def _assert_no_symlink_chain(root: Path, target: Path) -> None:
+    """Reject symlinks on `root` and every path component from `root` down to `target`."""
+    if root.is_symlink():
+        raise LeaseViolationError(f"Symlink root is forbidden: {root}")
+    resolved_root = root.resolve()
+    try:
+        rel_parts = target.relative_to(root).parts
+    except ValueError:
+        rel_parts = target.relative_to(resolved_root).parts
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise LeaseViolationError(f"Symlink is forbidden: {part!r}")
+    resolved_target = cur.resolve()
+    if resolved_target != resolved_root and not resolved_target.is_relative_to(resolved_root):
+        raise LeaseViolationError(f"Path escapes designated directory: {target}")
+
+
+def _has_binary_extension(rel_path: str) -> bool:
+    low = rel_path.lower()
+    if low.endswith(".nii.gz"):
+        return True
+    ext = Path(low).suffix
+    return ext in BINARY_EXTENSIONS
+
+
+def _validate_plain_text_content(content: str, *, label: str) -> bytes:
+    """Validate UTF-8 plain text without NUL or binary control bytes; return UTF-8 bytes."""
+    if not isinstance(content, str):
+        raise ValueError(f"{label} must be a UTF-8 string")
+    try:
+        encoded = content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{label} is not valid UTF-8 text: {exc}") from exc
+    if "\x00" in content:
+        raise ValueError(f"{label} contains NUL bytes; binary content is forbidden in MVP")
+    for ch in content:
+        code = ord(ch)
+        if (0 < code < 32 and ch not in ("\t", "\n", "\r")) or code == 127:
+            raise ValueError(
+                f"{label} contains binary control byte U+{code:04X}; only plain text is allowed"
+            )
+    return encoded
+
+
+def _read_verified_plain_text_file(path: Path, *, max_bytes: int, label: str) -> str:
+    if path.is_symlink():
+        raise LeaseViolationError(f"Symlink is forbidden: {label}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Regular file not found: {label}")
+    if _has_binary_extension(path.name):
+        raise ValueError(f"Binary file format is forbidden in text tool: {label}")
+    st = path.stat()
+    if st.st_size > max_bytes:
+        raise ValueError(f"File {label!r} ({st.st_size} bytes) exceeds limit ({max_bytes} bytes)")
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        raise ValueError(f"Binary file (contains NUL bytes) is forbidden: {label}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Non-UTF-8 / binary file is forbidden: {label}") from exc
+    _validate_plain_text_content(text, label=label)
+    return text
+
+
+def normalize_candidate_path(raw_path: str, *, allow_dir_prefix: bool = False) -> tuple[str, bool]:
+    """Normalize a candidate-relative path; rejects `/`, `..`, backslashes, `.beads`, and forbidden names."""
+    if not isinstance(raw_path, str) or not raw_path:
+        raise ValueError("Path must be a nonempty string")
+    if raw_path != raw_path.strip() or "\x00" in raw_path or "\n" in raw_path or "\r" in raw_path:
+        raise ValueError(f"Malformed path string: {raw_path!r}")
+    _check_no_beads_component(raw_path)
+    if "\\" in raw_path:
+        raise ValueError(f"Backslashes are forbidden in paths: {raw_path!r}")
+    if raw_path.startswith("/"):
+        raise LeaseViolationError(f"Absolute path is forbidden in candidate space: {raw_path!r}")
+
+    is_prefix = raw_path.endswith("/")
+    if is_prefix and not allow_dir_prefix:
+        raise ValueError(f"Expected a file path, got directory prefix: {raw_path!r}")
+
+    trimmed = raw_path[:-1] if is_prefix else raw_path
+    parts = trimmed.split("/")
+    if not parts or any(not p or p in {".", ".."} for p in parts):
+        raise LeaseViolationError(f"Illegal path traversal or empty segment in {raw_path!r}")
+    for part in parts:
+        if _is_forbidden_segment(part):
+            raise LeaseViolationError(f"Path touches forbidden/isolated segment {part!r}: {raw_path!r}")
+    norm = "/".join(parts)
+    if norm == "inputs" or norm.startswith("inputs/"):
+        raise LeaseViolationError(f"Read-only /inputs/ path is not part of candidate tree: {raw_path!r}")
+    return (norm + "/" if is_prefix else norm), is_prefix
+
+
+def is_inputs_path(raw_path: str) -> bool:
+    return isinstance(raw_path, str) and (
+        raw_path.startswith("inputs/")
+        or raw_path.startswith("/inputs/")
+        or raw_path in {"inputs", "/inputs"}
+    )
+
+
+def normalize_inputs_path(raw_path: str, *, allow_dir_prefix: bool = False) -> tuple[str, str, str, bool]:
+    """Normalize `inputs/<asset>/<rel>` or `/inputs/<asset>/<rel>` -> `(canonical, asset, rel, is_prefix)`."""
+    if not isinstance(raw_path, str) or not raw_path or raw_path != raw_path.strip():
+        raise ValueError(f"Malformed inputs path: {raw_path!r}")
+    if "\x00" in raw_path or "\\" in raw_path or "\n" in raw_path or "\r" in raw_path:
+        raise ValueError(f"Malformed inputs path: {raw_path!r}")
+    _check_no_beads_component(raw_path)
+
+    stripped_lead = raw_path[1:] if raw_path.startswith("/") else raw_path
+    if not stripped_lead.startswith("inputs/"):
+        raise ValueError(f"Input path must be under inputs/<asset>/<path>: {raw_path!r}")
+
+    is_prefix = stripped_lead.endswith("/")
+    body = stripped_lead[:-1] if is_prefix else stripped_lead
+    parts = body.split("/")
+    if len(parts) < 2 or any(not p or p in {".", ".."} for p in parts):
+        raise LeaseViolationError(f"Illegal inputs path: {raw_path!r}")
+    for part in parts[1:]:
+        if _is_forbidden_segment(part):
+            raise LeaseViolationError(f"Input path touches forbidden segment {part!r}: {raw_path!r}")
+
+    asset_name = parts[1]
+    rel = "/".join(parts[2:])
+    if is_prefix and not allow_dir_prefix:
+        raise ValueError(f"Expected input file path, got directory prefix: {raw_path!r}")
+    if not rel:
+        canonical = f"inputs/{asset_name}/" if is_prefix else f"inputs/{asset_name}"
+        return canonical, asset_name, "", is_prefix
+    canonical = f"inputs/{asset_name}/{rel}" + ("/" if is_prefix else "")
+    return canonical, asset_name, rel, is_prefix
+
+
+def file_map(root: Path | str) -> dict[str, str]:
+    """Build deterministic `{posix_rel_path: sha256}` map; rejects symlinks and special files.
+
+    Byte-for-byte compatible with `reproduce_agent.file_map` and `canonical_sha256`.
+    """
+    base = Path(root)
+    if base.is_symlink():
+        raise LeaseViolationError(f"Unexpected symlink directory: {base}")
+    if not base.exists():
+        return {}
+    files: dict[str, str] = {}
+    for path in sorted(base.rglob("*")):
+        if path.is_symlink():
+            raise LeaseViolationError(f"Unexpected symlink in {base}: {path.name}")
+        if path.is_file():
+            rel = path.relative_to(base).as_posix()
+            files[rel] = sha256_file(path)
+        elif not path.is_dir():
+            raise ValueError(f"Expected a regular file or directory: {path.name}")
+    return files
+
+
+def compute_locked_contract_hashes(run_root: Path | str) -> tuple[dict[str, str], str]:
+    """Compute SHA256 map and canonical aggregate hash over locked contract artifacts in `run_root`."""
+    root = Path(run_root)
+    if root.is_symlink():
+        raise LeaseViolationError(f"Refusing symlink run_root: {root}")
+    resolved = root.resolve()
+
+    plan_path = resolved / "plan.locked.json"
+    contract_path = resolved / REPO_CONTRACT_FILENAME
+    if not plan_path.is_file():
+        raise FileNotFoundError(f"Missing locked scientific plan: {plan_path}")
+    if not contract_path.is_file():
+        raise FileNotFoundError(f"Missing locked engineering contract: {contract_path}")
+
+    audit_path = resolved / "audit.json"
+    if audit_path.is_file():
+        audit = read_json(audit_path)
+        plan_sha = sha256_file(plan_path)
+        if audit.get("verdict") != "PASS" or audit.get("plan_sha256") != plan_sha:
+            raise ValueError("audit.json does not PASS or disagrees with plan.locked.json")
+
+    hashes: dict[str, str] = {
+        "plan.locked.json": sha256_file(plan_path),
+        REPO_CONTRACT_FILENAME: sha256_file(contract_path),
+    }
+    for optional_name in ("inputs.json", INITIAL_CODE_PLAN_FILENAME):
+        opt_path = resolved / optional_name
+        if opt_path.is_file():
+            hashes[optional_name] = sha256_file(opt_path)
+    return hashes, canonical_sha256(hashes)
+
+
+def _check_plan_data_access_file(plan: Mapping[str, object], asset_name: str, rel: str) -> None:
+    """Verify `inputs/<asset>/<rel>` is permitted by `plan.data_access` (compatible with `reproduce_agent`)."""
+    if asset_name == "brain" and plan.get("response_source", "measured") not in {"model", "both"}:
+        raise LeaseViolationError(
+            "Asset 'brain' is only readable when plan.response_source is 'model' or 'both'"
+        )
+    data_access = plan.get("data_access")
+    if not isinstance(data_access, Mapping):
+        raise LeaseViolationError("Locked plan lacks a valid data_access mapping")
+    declared = data_access.get(asset_name)
+    if not isinstance(declared, list) or not declared:
+        raise LeaseViolationError(
+            f"Asset {asset_name!r} is not declared in plan.data_access; reading is refused"
+        )
+    if "" in declared:
+        return
+    clean_rel = rel.strip("/")
+    for entry in declared:
+        if not isinstance(entry, str):
+            continue
+        clean_entry = entry.strip("/")
+        if not clean_entry or clean_rel == clean_entry or clean_rel.startswith(clean_entry + "/"):
+            return
+    raise LeaseViolationError(
+        f"inputs/{asset_name}/{clean_rel} is outside plan.data_access[{asset_name!r}]={declared}"
+    )
+
+
+def _truncate_failure_summary(text: str, max_chars: int = DEFAULT_MAX_FAILURE_SUMMARY_CHARS) -> str:
+    compact = text.strip()
+    if len(compact) <= max_chars:
+        return compact
+    suffix = "...[truncated]"
+    keep = max(0, max_chars - len(suffix))
+    return compact[:keep] + suffix
+
+
+class TaskLease:
+    """Immutable, non-self-expanding host task lease.
+
+    Attributes are locked via custom `__setattr__`/`__delattr__` AND re-verified on every
+    tool call against the host-persisted `lease_sha256` manifest, defeating even
+    `object.__setattr__` mutation attempts.
+    """
+
+    __slots__ = (
+        "_lease_id",
+        "_task_id",
+        "_run_root",
+        "_candidate_dir",
+        "_staging_dir",
+        "_lease_record_path",
+        "_write_set",
+        "_allow_overwrite",
+        "_read_files",
+        "_read_prefixes",
+        "_input_read_files",
+        "_input_read_prefixes",
+        "_base_file_map",
+        "_base_tree_hash",
+        "_contract_hashes",
+        "_contract_hash",
+        "_max_write_bytes",
+        "_match_window_lines",
+        "_max_failure_summary_chars",
+        "_lease_sha256",
+    )
+
+    def __init__(self, secret: object, payload: dict) -> None:
+        if secret is not _LEASE_MINT_SECRET:
+            raise LeaseViolationError("Only host `create_task_lease` may mint a TaskLease")
+        for slot_name, key in (
+            ("_lease_id", "lease_id"),
+            ("_task_id", "task_id"),
+            ("_run_root", "run_root"),
+            ("_candidate_dir", "candidate_dir"),
+            ("_staging_dir", "staging_dir"),
+            ("_lease_record_path", "lease_record_path"),
+            ("_write_set", "write_set"),
+            ("_allow_overwrite", "allow_overwrite"),
+            ("_read_files", "read_files"),
+            ("_read_prefixes", "read_prefixes"),
+            ("_input_read_files", "input_read_files"),
+            ("_input_read_prefixes", "input_read_prefixes"),
+            ("_base_file_map", "base_file_map"),
+            ("_base_tree_hash", "base_tree_hash"),
+            ("_contract_hashes", "contract_hashes"),
+            ("_contract_hash", "contract_hash"),
+            ("_max_write_bytes", "max_write_bytes"),
+            ("_match_window_lines", "match_window_lines"),
+            ("_max_failure_summary_chars", "max_failure_summary_chars"),
+            ("_lease_sha256", "lease_sha256"),
+        ):
+            object.__setattr__(self, slot_name, payload[key])
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise LeaseViolationError("TaskLease is immutable and cannot self-expand permissions")
+
+    def __delattr__(self, name: str) -> None:
+        raise LeaseViolationError("TaskLease attributes cannot be deleted")
+
+    @property
+    def lease_id(self) -> str:
+        return self._lease_id
+
+    @property
+    def task_id(self) -> str:
+        return self._task_id
+
+    @property
+    def run_root(self) -> Path:
+        return self._run_root
+
+    @property
+    def candidate_dir(self) -> Path:
+        return self._candidate_dir
+
+    @property
+    def staging_dir(self) -> Path:
+        return self._staging_dir
+
+    @property
+    def lease_record_path(self) -> Path:
+        return self._lease_record_path
+
+    @property
+    def write_set(self) -> frozenset[str]:
+        return self._write_set
+
+    @property
+    def allow_overwrite(self) -> frozenset[str]:
+        return self._allow_overwrite
+
+    @property
+    def read_files(self) -> frozenset[str]:
+        return self._read_files
+
+    @property
+    def read_prefixes(self) -> tuple[str, ...]:
+        return self._read_prefixes
+
+    @property
+    def input_read_files(self) -> frozenset[str]:
+        return self._input_read_files
+
+    @property
+    def input_read_prefixes(self) -> tuple[str, ...]:
+        return self._input_read_prefixes
+
+    @property
+    def base_file_map(self) -> Mapping[str, str]:
+        return self._base_file_map
+
+    @property
+    def base_tree_hash(self) -> str:
+        return self._base_tree_hash
+
+    @property
+    def contract_hashes(self) -> Mapping[str, str]:
+        return self._contract_hashes
+
+    @property
+    def contract_hash(self) -> str:
+        return self._contract_hash
+
+    @property
+    def max_write_bytes(self) -> int:
+        return self._max_write_bytes
+
+    @property
+    def match_window_lines(self) -> int:
+        return self._match_window_lines
+
+    @property
+    def max_failure_summary_chars(self) -> int:
+        return self._max_failure_summary_chars
+
+    @property
+    def lease_sha256(self) -> str:
+        return self._lease_sha256
+
+    def to_spec_dict(self) -> dict:
+        return {
+            "lease_id": self._lease_id,
+            "task_id": self._task_id,
+            "run_root": str(self._run_root),
+            "candidate_dir": str(self._candidate_dir),
+            "staging_dir": str(self._staging_dir),
+            "write_set": sorted(self._write_set),
+            "allow_overwrite": sorted(self._allow_overwrite),
+            "read_files": sorted(self._read_files),
+            "read_prefixes": list(self._read_prefixes),
+            "input_read_files": sorted(self._input_read_files),
+            "input_read_prefixes": list(self._input_read_prefixes),
+            "base_file_map": dict(self._base_file_map),
+            "base_tree_hash": self._base_tree_hash,
+            "contract_hashes": dict(self._contract_hashes),
+            "contract_hash": self._contract_hash,
+            "max_write_bytes": self._max_write_bytes,
+            "match_window_lines": self._match_window_lines,
+            "max_failure_summary_chars": self._max_failure_summary_chars,
+        }
+
+    def compute_digest(self) -> str:
+        return canonical_sha256(self.to_spec_dict())
+
+    def verify_integrity(self) -> None:
+        """Verify in-memory lease matches host-persisted `lease_sha256` manifest."""
+        if not self._lease_record_path.is_file():
+            raise LeaseViolationError("Host lease manifest is missing")
+        persisted = read_json(self._lease_record_path)
+        actual = self.compute_digest()
+        if actual != self._lease_sha256 or persisted.get("lease_sha256") != actual:
+            raise LeaseViolationError(
+                "TaskLease integrity check failed: lease tampering or self-expansion detected"
+            )
+
+    def is_candidate_readable(self, norm_candidate_path: str) -> bool:
+        if norm_candidate_path in self._read_files:
+            return True
+        return any(norm_candidate_path.startswith(prefix) for prefix in self._read_prefixes)
+
+    def is_input_readable(self, canonical_input_path: str) -> bool:
+        if canonical_input_path in self._input_read_files:
+            return True
+        return any(canonical_input_path.startswith(prefix) for prefix in self._input_read_prefixes)
+
+
+def create_task_lease(
+    run_root: Path | str,
+    *,
+    task_id: str,
+    write_set: Sequence[str],
+    read_set: Sequence[str],
+    allow_overwrite: Sequence[str] = (),
+    include_write_set_in_read_set: bool = True,
+    candidate_dir: Path | str | None = None,
+    max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
+    match_window_lines: int = DEFAULT_MATCH_WINDOW_LINES,
+    max_failure_summary_chars: int = DEFAULT_MAX_FAILURE_SUMMARY_CHARS,
+    actor: str = "host",
+) -> TaskLease:
+    """Create a host-minted `TaskLease` and populate an isolated staging copy of `candidate/`."""
+    if not isinstance(actor, str) or actor.strip().lower() != "host":
+        raise LeaseViolationError(f"Actor {actor!r} cannot create or modify a TaskLease; host only")
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id.strip()):
+        raise ValueError(f"Invalid task_id {task_id!r}")
+    clean_task_id = task_id.strip()
+
+    if type(max_write_bytes) is not int or max_write_bytes <= 0:
+        raise ValueError("max_write_bytes must be a positive integer")
+    if type(match_window_lines) is not int or match_window_lines < 0:
+        raise ValueError("match_window_lines must be a non-negative integer")
+    if type(max_failure_summary_chars) is not int or max_failure_summary_chars < 80:
+        raise ValueError("max_failure_summary_chars must be an integer >= 80")
+
+    raw_root = Path(run_root)
+    if raw_root.is_symlink():
+        raise LeaseViolationError(f"Refusing symlink run_root: {raw_root}")
+    resolved_root = raw_root.resolve()
+
+    cand = Path(candidate_dir) if candidate_dir is not None else (resolved_root / "candidate")
+    if cand.is_symlink():
+        raise LeaseViolationError(f"Refusing symlink candidate_dir: {cand}")
+    cand.mkdir(parents=True, exist_ok=True)
+    resolved_cand = cand.resolve()
+
+    norm_writes: set[str] = set()
+    for item in write_set:
+        norm_p, _ = normalize_candidate_path(item, allow_dir_prefix=False)
+        if _has_binary_extension(norm_p):
+            raise ValueError(f"Binary target path {norm_p!r} is forbidden in Write Set")
+        norm_writes.add(norm_p)
+
+    norm_overwrites: set[str] = set()
+    for item in allow_overwrite:
+        norm_p, _ = normalize_candidate_path(item, allow_dir_prefix=False)
+        norm_overwrites.add(norm_p)
+    extra_overwrites = sorted(norm_overwrites - norm_writes)
+    if extra_overwrites:
+        raise ValueError(f"allow_overwrite paths must belong to write_set; extra={extra_overwrites}")
+
+    cand_read_files: set[str] = set(norm_writes) if include_write_set_in_read_set else set()
+    cand_read_prefixes: set[str] = set()
+    inp_read_files: set[str] = set()
+    inp_read_prefixes: set[str] = set()
+
+    for item in read_set:
+        if is_inputs_path(item):
+            canonical_in, asset_name, rel_in, is_pref = normalize_inputs_path(item, allow_dir_prefix=True)
+            if is_pref:
+                inp_read_prefixes.add(canonical_in)
+            elif not rel_in:
+                # Bare `inputs/<asset>` authorizes a single-file asset or whole-asset directory prefix.
+                inp_read_files.add(f"inputs/{asset_name}")
+                inp_read_prefixes.add(f"inputs/{asset_name}/")
+            else:
+                if _has_binary_extension(canonical_in):
+                    raise ValueError(f"Binary input path {canonical_in!r} cannot be added to text Read Set")
+                inp_read_files.add(canonical_in)
+        else:
+            norm_r, is_pref = normalize_candidate_path(item, allow_dir_prefix=True)
+            if is_pref:
+                cand_read_prefixes.add(norm_r)
+            else:
+                if _has_binary_extension(norm_r):
+                    raise ValueError(f"Binary path {norm_r!r} cannot be added to text Read Set")
+                cand_read_files.add(norm_r)
+
+    base_map = file_map(resolved_cand)
+    base_tree_hash = canonical_sha256(base_map)
+    contract_hashes, contract_hash = compute_locked_contract_hashes(resolved_root)
+
+    lease_id = f"lease-{clean_task_id}-{uuid.uuid4().hex[:12]}"
+    exec_dir = resolved_root / "execution"
+    staging_dir = (exec_dir / "staging" / clean_task_id / lease_id).resolve()
+    leases_dir = (exec_dir / "leases").resolve()
+    staging_dir.mkdir(parents=True, exist_ok=False)
+    leases_dir.mkdir(parents=True, exist_ok=True)
+
+    # Materialize isolated baseline copy into staging_dir without touching candidate_dir.
+    for rel_path in sorted(base_map):
+        src = resolved_cand / rel_path
+        dst = staging_dir / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst, follow_symlinks=False)
+
+    staged_init_map = file_map(staging_dir)
+    if staged_init_map != base_map or canonical_sha256(staged_init_map) != base_tree_hash:
+        raise RuntimeError("Staging initialization hash mismatch against candidate base_tree")
+
+    lease_record_path = leases_dir / f"{lease_id}.json"
+    spec_payload = {
+        "lease_id": lease_id,
+        "task_id": clean_task_id,
+        "run_root": resolved_root,
+        "candidate_dir": resolved_cand,
+        "staging_dir": staging_dir,
+        "lease_record_path": lease_record_path,
+        "write_set": frozenset(norm_writes),
+        "allow_overwrite": frozenset(norm_overwrites),
+        "read_files": frozenset(cand_read_files),
+        "read_prefixes": tuple(sorted(cand_read_prefixes)),
+        "input_read_files": frozenset(inp_read_files),
+        "input_read_prefixes": tuple(sorted(inp_read_prefixes)),
+        "base_file_map": types.MappingProxyType(dict(base_map)),
+        "base_tree_hash": base_tree_hash,
+        "contract_hashes": types.MappingProxyType(dict(contract_hashes)),
+        "contract_hash": contract_hash,
+        "max_write_bytes": max_write_bytes,
+        "match_window_lines": match_window_lines,
+        "max_failure_summary_chars": max_failure_summary_chars,
+        "lease_sha256": "",
+    }
+    provisional = TaskLease(_LEASE_MINT_SECRET, spec_payload)
+    digest = provisional.compute_digest()
+    spec_payload["lease_sha256"] = digest
+    final_lease = TaskLease(_LEASE_MINT_SECRET, spec_payload)
+    atomic_json(lease_record_path, {**final_lease.to_spec_dict(), "lease_sha256": digest})
+    return final_lease
+
+
+def mvp_tool_schemas() -> list[dict]:
+    """Return the exact 5 MVP tool schemas (no direct candidate write, chunk, plan, or shell tools)."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": (
+                    "Read an authorized UTF-8 text file or /inputs/ JSON/text sidecar within the "
+                    "task Read Set and return its text slice and full-file SHA256 (`file_hash`)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_code",
+                "description": (
+                    "Search literal text across files authorized by the task Read Set "
+                    "(staged/candidate code by default, or an authorized inputs/ prefix)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "path": {"type": "string"},
+                        "max_results": {"type": "integer"},
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "stage_write_file",
+                "description": (
+                    "Create a new plain-text file in the isolated staging directory (or overwrite "
+                    "a file newly created within this lease and absent from base_tree). Pre-existing "
+                    "base_tree files cannot be overwritten unless the host lease grants allow_overwrite."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "stage_edit_blocks",
+                "description": (
+                    "Apply non-overlapping whole-line block edits to an existing authorized file in "
+                    "staging after verifying full-file `base_file_hash`. Each `old_text` must match "
+                    "complete line(s) uniquely and verbatim within ±2 lines of `[start_line, end_line]`."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "base_file_hash": {"type": "string"},
+                        "edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "start_line": {"type": "integer"},
+                                    "end_line": {"type": "integer"},
+                                    "old_text": {"type": "string"},
+                                    "new_text": {"type": "string"},
+                                },
+                                "required": ["start_line", "end_line", "old_text", "new_text"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    "required": ["path", "base_file_hash", "edits"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "submit_stage_patch",
+                "description": (
+                    "Validate staged files against lease/Write Set/plain-text/size constraints and "
+                    "have the host generate a Unified Diff for audit/review evidence."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "note": {"type": "string"},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    ]
+
+
+def _atomic_write_staged_text(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".stage_tmp_{uuid.uuid4().hex[:12]}"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _index_file_lines(file_text: str) -> list[tuple[int, int, int]]:
+    """Return 1-based line span table `[(line_start, body_end, full_end), ...]`."""
+    spans: list[tuple[int, int, int]] = []
+    pos = 0
+    for raw_line in file_text.splitlines(keepends=True):
+        start = pos
+        full_end = pos + len(raw_line)
+        if raw_line.endswith("\r\n"):
+            body_end = full_end - 2
+        elif raw_line.endswith(("\n", "\r")):
+            body_end = full_end - 1
+        else:
+            body_end = full_end
+        spans.append((start, body_end, full_end))
+        pos = full_end
+    return spans
+
+
+def _resolve_single_edit_block(
+    file_text: str,
+    line_spans: Sequence[tuple[int, int, int]],
+    edit: dict,
+    *,
+    window: int,
+    index: int,
+) -> dict:
+    """Resolve one `{start_line, end_line, old_text, new_text}` block strictly and uniquely."""
+    if not isinstance(edit, dict):
+        raise ValueError(f"edits[{index}] must be an object")
+    if "expected_range_hash" in edit:
+        raise ValueError(
+            f"edits[{index}] contains forbidden key 'expected_range_hash'; "
+            "stage_edit_blocks validates full-file base_file_hash only"
+        )
+    expected_keys = {"start_line", "end_line", "old_text", "new_text"}
+    if set(edit.keys()) != expected_keys:
+        extra = sorted(set(edit.keys()) - expected_keys)
+        missing = sorted(expected_keys - set(edit.keys()))
+        raise ValueError(f"edits[{index}] invalid keys (extra={extra}, missing={missing})")
+
+    start_line = edit["start_line"]
+    end_line = edit["end_line"]
+    old_text = edit["old_text"]
+    new_text = edit["new_text"]
+
+    if type(start_line) is not int or type(end_line) is not int:
+        raise ValueError(f"edits[{index}] start_line and end_line must be integers")
+    if start_line < 1 or end_line < start_line:
+        raise ValueError(
+            f"edits[{index}] invalid line range [{start_line}, {end_line}]; require 1 <= start_line <= end_line"
+        )
+    _validate_plain_text_content(old_text, label=f"edits[{index}].old_text")
+    _validate_plain_text_content(new_text, label=f"edits[{index}].new_text")
+    if not old_text:
+        raise ValueError(f"edits[{index}].old_text must be nonempty")
+
+    n_lines = len(line_spans)
+    if n_lines == 0:
+        raise ValueError(f"edits[{index}] cannot match old_text in an empty file (0 matches)")
+
+    min_k = max(1, start_line - window)
+    max_k = min(n_lines, start_line + window)
+    min_m = max(1, end_line - window)
+    max_m = min(n_lines, end_line + window)
+
+    use_full_end = old_text.endswith(("\n", "\r"))
+    matches: list[tuple[int, int, int, int]] = []
+    if min_k <= max_k and min_m <= max_m:
+        for k in range(min_k, max_k + 1):
+            c_start = line_spans[k - 1][0]
+            m_low = max(k, min_m)
+            for m in range(m_low, max_m + 1):
+                c_end = line_spans[m - 1][2] if use_full_end else line_spans[m - 1][1]
+                if file_text[c_start:c_end] == old_text:
+                    matches.append((k, m, c_start, c_end))
+
+    if len(matches) == 0:
+        raise ValueError(
+            f"edits[{index}].old_text found 0 exact whole-line matches within ±{window} lines "
+            f"of [{start_line}, {end_line}] (fuzzy matching and whitespace normalization are disabled)"
+        )
+    if len(matches) > 1:
+        locs = [f"{k}-{m}" for k, m, _, _ in matches]
+        raise ValueError(
+            f"edits[{index}].old_text is ambiguous: found {len(matches)} exact matches at lines {locs} "
+            f"within ±{window} lines of [{start_line}, {end_line}]"
+        )
+
+    matched_start, matched_end, char_start, char_end = matches[0]
+    return {
+        "index": index,
+        "matched_start": matched_start,
+        "matched_end": matched_end,
+        "char_start": char_start,
+        "char_end": char_end,
+        "new_text": new_text,
+    }
+
+
+class ExecutorToolGateway:
+    """Capability-bounded host tool dispatcher for a single `TaskLease`.
+
+    Exposes ONLY the 5 MVP tools and optional `BeadsReadOnlyView`. Physically rejects
+    attaching a writable `HostBeadsStore` or invoking `.beads`/`bd`/`sqlite3`/shell tools.
+    """
+
+    def __init__(
+        self,
+        lease: TaskLease,
+        *,
+        assets: Mapping[str, Path | str] | None = None,
+        plan: Mapping[str, object] | None = None,
+        beads_view: BeadsReadOnlyView | None = None,
+        max_read_lines: int = DEFAULT_MAX_READ_LINES,
+        max_read_chars: int = DEFAULT_MAX_READ_CHARS,
+        max_input_text_bytes: int = DEFAULT_MAX_INPUT_TEXT_BYTES,
+        post_stage_validator: Callable[[TaskLease, dict[str, str], str], dict] | None = None,
+    ) -> None:
+        if not isinstance(lease, TaskLease):
+            raise LeaseViolationError("ExecutorToolGateway requires a host-minted TaskLease")
+        lease.verify_integrity()
+
+        if isinstance(beads_view, HostBeadsStore):
+            raise BeadsPermissionError(
+                "Model execution gateway must receive BeadsReadOnlyView, never writable HostBeadsStore"
+            )
+        if beads_view is not None and not isinstance(beads_view, BeadsReadOnlyView):
+            raise TypeError("beads_view must be a BeadsReadOnlyView or None")
+
+        self._lease = lease
+        self._expected_lease_spec = copy.deepcopy(lease.to_spec_dict())
+        self._beads_view = beads_view
+        self._assets: dict[str, Path] = {}
+        for name, raw_p in (assets or {}).items():
+            p = Path(raw_p)
+            if p.is_symlink():
+                raise LeaseViolationError(f"Mounted asset {name!r} cannot be a symlink: {p}")
+            self._assets[name] = p.resolve()
+
+        if plan is not None:
+            self._plan: Mapping[str, object] = copy.deepcopy(dict(plan))
+        else:
+            self._plan = read_json(lease.run_root / "plan.locked.json")
+
+        self._max_read_lines = max_read_lines
+        self._max_read_chars = max_read_chars
+        self._max_input_text_bytes = max_input_text_bytes
+        self._post_stage_validator = post_stage_validator
+
+    @property
+    def lease(self) -> TaskLease:
+        return self._lease
+
+    @property
+    def beads_view(self) -> BeadsReadOnlyView | None:
+        return self._beads_view
+
+    def tool_schemas(self) -> list[dict]:
+        return mvp_tool_schemas()
+
+    def _verify_lease_untampered(self) -> None:
+        self._lease.verify_integrity()
+        if self._lease.to_spec_dict() != self._expected_lease_spec:
+            raise LeaseViolationError("TaskLease state diverged from initial host specification")
+
+    def dispatch(self, tool_name: str, arguments: dict | None = None, *, role: str = "executor") -> dict:
+        """Validate model role/tool guardrails and execute one of the 5 MVP tools."""
+        self._verify_lease_untampered()
+        guard_model_tool_call(role, tool_name, arguments)
+
+        if tool_name not in MVP_TOOL_NAMES:
+            raise LeaseViolationError(
+                f"Tool {tool_name!r} is not available in MVP executor; allowed tools: {list(MVP_TOOL_NAMES)}"
+            )
+        if arguments is None:
+            args: dict = {}
+        elif isinstance(arguments, dict):
+            args = arguments
+        else:
+            raise ValueError("Tool arguments must be a JSON object")
+
+        if tool_name == "read_file":
+            return self._tool_read_file(args)
+        if tool_name == "search_code":
+            return self._tool_search_code(args)
+        if tool_name == "stage_write_file":
+            return self._tool_stage_write_file(args)
+        if tool_name == "stage_edit_blocks":
+            return self._tool_stage_edit_blocks(args)
+        return self._tool_submit_stage_patch(args)
+
+    def _resolve_authorized_input_file(self, raw_path: str) -> tuple[str, Path]:
+        canonical_in, asset_name, rel, _ = normalize_inputs_path(raw_path, allow_dir_prefix=False)
+        if not self._lease.is_input_readable(canonical_in):
+            raise LeaseViolationError(f"Path {canonical_in!r} is outside task Read Set")
+        if asset_name not in self._assets:
+            raise LeaseViolationError(f"Unknown or unmounted input asset: {asset_name!r}")
+        _check_plan_data_access_file(self._plan, asset_name, rel)
+
+        asset_root = self._assets[asset_name]
+        if not rel:
+            if asset_root.is_dir():
+                raise ValueError(f"Input asset {canonical_in!r} is a directory; specify a file subpath")
+            _assert_no_symlink_chain(asset_root.parent, asset_root)
+            return canonical_in, asset_root
+        if asset_root.is_file():
+            raise ValueError(f"Asset {asset_name!r} is a single file; unexpected subpath {rel!r}")
+        target = asset_root / rel
+        _assert_no_symlink_chain(asset_root, target)
+        return canonical_in, target
+
+    def _resolve_authorized_candidate_read(self, raw_path: str) -> tuple[str, Path]:
+        norm_p, _ = normalize_candidate_path(raw_path, allow_dir_prefix=False)
+        if not self._lease.is_candidate_readable(norm_p):
+            raise LeaseViolationError(f"Path {norm_p!r} is outside task Read Set")
+        target = self._lease.staging_dir / norm_p
+        _assert_no_symlink_chain(self._lease.staging_dir, target)
+        return norm_p, target
+
+    def _tool_read_file(self, args: dict) -> dict:
+        allowed_keys = {"path", "start_line", "end_line"}
+        extra = sorted(set(args.keys()) - allowed_keys)
+        if extra or "path" not in args:
+            raise ValueError(f"read_file requires 'path' and optional start_line/end_line; extra={extra}")
+
+        raw_path = args["path"]
+        start_line = args.get("start_line", 1)
+        if type(start_line) is not int or start_line < 1:
+            raise ValueError("start_line must be an integer >= 1")
+        end_line = args.get("end_line", start_line + self._max_read_lines - 1)
+        if type(end_line) is not int or not (start_line <= end_line <= start_line + self._max_read_lines - 1):
+            raise ValueError(
+                f"Supply an inclusive 1-based range of at most {self._max_read_lines} lines"
+            )
+
+        if is_inputs_path(raw_path):
+            norm_label, target = self._resolve_authorized_input_file(raw_path)
+            max_bytes = self._max_input_text_bytes
+            source_space = "inputs"
+        else:
+            norm_label, target = self._resolve_authorized_candidate_read(raw_path)
+            max_bytes = max(self._lease.max_write_bytes, self._max_input_text_bytes)
+            source_space = "staging"
+
+        full_text = _read_verified_plain_text_file(target, max_bytes=max_bytes, label=norm_label)
+        all_lines = full_text.splitlines(keepends=True)
+        total_lines = len(all_lines)
+        selected = all_lines[start_line - 1:end_line]
+        raw_block = "".join(selected)
+        if raw_block.endswith("\r\n"):
+            raw_block = raw_block[:-2]
+        elif raw_block.endswith(("\n", "\r")):
+            raw_block = raw_block[:-1]
+        truncated = len(raw_block) > self._max_read_chars
+        shown_end = start_line + len(selected) - 1 if selected else start_line - 1
+
+        return {
+            "path": norm_label,
+            "source": source_space,
+            "file_hash": sha256_file(target),
+            "total_lines": total_lines,
+            "start_line": start_line,
+            "end_line": shown_end,
+            "text": raw_block[:self._max_read_chars],
+            "truncated": truncated,
+        }
+
+    def _tool_search_code(self, args: dict) -> dict:
+        allowed_keys = {"query", "path", "max_results"}
+        extra = sorted(set(args.keys()) - allowed_keys)
+        if extra or "query" not in args:
+            raise ValueError(f"search_code requires 'query' and optional path/max_results; extra={extra}")
+
+        query = args["query"]
+        if not isinstance(query, str) or not query or "\x00" in query:
+            raise ValueError("query must be a nonempty plain-text string")
+
+        max_results = args.get("max_results", DEFAULT_MAX_SEARCH_RESULTS)
+        if type(max_results) is not int or not (1 <= max_results <= MAX_SEARCH_RESULTS_CAP):
+            raise ValueError(f"max_results must be an integer in [1, {MAX_SEARCH_RESULTS_CAP}]")
+
+        scope_arg = args.get("path")
+        candidates_to_scan: list[tuple[str, Path, int]] = []
+
+        if scope_arg is not None and is_inputs_path(scope_arg):
+            canonical_in, asset_name, rel, is_pref = normalize_inputs_path(scope_arg, allow_dir_prefix=True)
+            if asset_name not in self._assets:
+                raise LeaseViolationError(f"Unknown or unmounted input asset: {asset_name!r}")
+            asset_root = self._assets[asset_name]
+            if not is_pref:
+                _, target = self._resolve_authorized_input_file(scope_arg)
+                candidates_to_scan.append((canonical_in, target, self._max_input_text_bytes))
+            else:
+                prefix_no_slash = canonical_in.rstrip("/")
+                has_any_grant = (
+                    self._lease.is_input_readable(canonical_in)
+                    or any(f.startswith(prefix_no_slash + "/") for f in self._lease.input_read_files)
+                    or any(p.startswith(prefix_no_slash + "/") for p in self._lease.input_read_prefixes)
+                )
+                if not has_any_grant:
+                    raise LeaseViolationError(f"Search scope {canonical_in!r} is outside task Read Set")
+                scan_base = (asset_root / rel) if rel else asset_root
+                _assert_no_symlink_chain(asset_root, scan_base)
+                if scan_base.is_dir():
+                    for p in sorted(scan_base.rglob("*")):
+                        if p.is_symlink() or not p.is_file():
+                            continue
+                        sub_rel = p.relative_to(asset_root).as_posix()
+                        if any(_is_forbidden_segment(seg) for seg in sub_rel.split("/")):
+                            continue
+                        can_file = f"inputs/{asset_name}/{sub_rel}"
+                        if not self._lease.is_input_readable(can_file):
+                            continue
+                        if _has_binary_extension(can_file):
+                            continue
+                        try:
+                            _check_plan_data_access_file(self._plan, asset_name, sub_rel)
+                        except LeaseViolationError:
+                            continue
+                        candidates_to_scan.append((can_file, p, self._max_input_text_bytes))
+        else:
+            filter_prefix: str | None = None
+            if scope_arg is not None:
+                norm_scope, is_pref = normalize_candidate_path(scope_arg, allow_dir_prefix=True)
+                if not is_pref:
+                    norm_label, target = self._resolve_authorized_candidate_read(norm_scope)
+                    if target.exists():
+                        candidates_to_scan.append((norm_label, target, self._max_input_text_bytes))
+                    filter_prefix = "__SINGLE_FILE_HANDLED__"
+                else:
+                    has_any_grant = (
+                        self._lease.is_candidate_readable(norm_scope)
+                        or any(f.startswith(norm_scope) for f in self._lease.read_files)
+                        or any(p.startswith(norm_scope) for p in self._lease.read_prefixes)
+                    )
+                    if not has_any_grant:
+                        raise LeaseViolationError(f"Search scope {norm_scope!r} is outside task Read Set")
+                    filter_prefix = norm_scope
+
+            if filter_prefix != "__SINGLE_FILE_HANDLED__":
+                for path in sorted(self._lease.staging_dir.rglob("*")):
+                    if path.is_symlink():
+                        raise LeaseViolationError(f"Unexpected symlink in staging_dir: {path.name}")
+                    if not path.is_file():
+                        continue
+                    rel = path.relative_to(self._lease.staging_dir).as_posix()
+                    if filter_prefix is not None and not rel.startswith(filter_prefix):
+                        continue
+                    if not self._lease.is_candidate_readable(rel) or _has_binary_extension(rel):
+                        continue
+                    candidates_to_scan.append((rel, path, self._max_input_text_bytes))
+
+        matches: list[dict] = []
+        truncated = False
+        for rel_label, file_path, byte_cap in candidates_to_scan:
+            try:
+                text = _read_verified_plain_text_file(file_path, max_bytes=byte_cap, label=rel_label)
+            except ValueError:
+                continue
+            f_hash = sha256_file(file_path)
+            for line_no, raw_line in enumerate(text.splitlines(), start=1):
+                if query in raw_line:
+                    if len(matches) >= max_results:
+                        truncated = True
+                        break
+                    matches.append({
+                        "path": rel_label,
+                        "line": line_no,
+                        "text": raw_line[:240],
+                        "file_hash": f_hash,
+                    })
+            if truncated:
+                break
+
+        return {"query": query, "matches": matches, "truncated": truncated}
+
+    def _tool_stage_write_file(self, args: dict) -> dict:
+        # Strict argument check: block model attempts to self-declare `is_new` or `allow_overwrite`.
+        forbidden_self_decl = {"is_new", "create", "overwrite", "allow_overwrite", "write_set"} & set(args.keys())
+        if forbidden_self_decl:
+            raise LeaseViolationError(
+                f"Model cannot self-declare creation/overwrite authority ({sorted(forbidden_self_decl)}); "
+                "host determines new-vs-existing strictly from base_tree"
+            )
+        if set(args.keys()) != {"path", "content"}:
+            extra = sorted(set(args.keys()) - {"path", "content"})
+            missing = sorted({"path", "content"} - set(args.keys()))
+            raise ValueError(f"stage_write_file invalid keys (extra={extra}, missing={missing})")
+
+        norm_path, _ = normalize_candidate_path(args["path"], allow_dir_prefix=False)
+        if norm_path not in self._lease.write_set:
+            raise LeaseViolationError(f"Path {norm_path!r} is outside task Write Set")
+        if _has_binary_extension(norm_path):
+            raise ValueError(f"Binary file extension is forbidden in MVP staging: {norm_path!r}")
+
+        encoded = _validate_plain_text_content(args["content"], label=norm_path)
+        if len(encoded) > self._lease.max_write_bytes:
+            raise ValueError(
+                f"Content size ({len(encoded)} bytes) exceeds single-write cap "
+                f"({self._lease.max_write_bytes} bytes); split into smaller modules"
+            )
+
+        target = self._lease.staging_dir / norm_path
+        _assert_no_symlink_chain(self._lease.staging_dir, target)
+        if target.exists() and target.is_dir():
+            raise ValueError(f"Cannot overwrite directory with file: {norm_path!r}")
+
+        in_base_tree = norm_path in self._lease.base_file_map
+        if in_base_tree and norm_path not in self._lease.allow_overwrite:
+            raise LeaseViolationError(
+                f"Upstream file {norm_path!r} already exists in base_tree; whole-file overwrite is "
+                "forbidden unless host lease sets allow_overwrite (use stage_edit_blocks instead)"
+            )
+
+        _atomic_write_staged_text(target, args["content"])
+        return {
+            "path": norm_path,
+            "created_in_lease": not in_base_tree,
+            "bytes_written": len(encoded),
+            "staged_file_hash": sha256_file(target),
+        }
+
+    def _tool_stage_edit_blocks(self, args: dict) -> dict:
+        if "expected_range_hash" in args:
+            raise ValueError("stage_edit_blocks does not use expected_range_hash; pass base_file_hash")
+        if set(args.keys()) != {"path", "base_file_hash", "edits"}:
+            extra = sorted(set(args.keys()) - {"path", "base_file_hash", "edits"})
+            missing = sorted({"path", "base_file_hash", "edits"} - set(args.keys()))
+            raise ValueError(f"stage_edit_blocks invalid keys (extra={extra}, missing={missing})")
+
+        norm_path, _ = normalize_candidate_path(args["path"], allow_dir_prefix=False)
+        if norm_path not in self._lease.write_set:
+            raise LeaseViolationError(f"Path {norm_path!r} is outside task Write Set")
+        if _has_binary_extension(norm_path):
+            raise ValueError(f"Binary file extension is forbidden in MVP staging: {norm_path!r}")
+
+        base_file_hash = args["base_file_hash"]
+        if not isinstance(base_file_hash, str) or not base_file_hash.strip():
+            raise ValueError("base_file_hash must be a nonempty SHA256 hex string")
+
+        edits = args["edits"]
+        if not isinstance(edits, list) or not edits:
+            raise ValueError("edits must be a nonempty list of edit blocks")
+
+        target = self._lease.staging_dir / norm_path
+        _assert_no_symlink_chain(self._lease.staging_dir, target)
+        if not target.is_file():
+            raise FileNotFoundError(
+                f"Staged file {norm_path!r} does not exist; use stage_write_file to create new files"
+            )
+
+        current_hash = sha256_file(target)
+        if base_file_hash != current_hash:
+            raise StaleBaseHashError(
+                f"base_file_hash mismatch for {norm_path!r}: expected {current_hash}, got {base_file_hash}"
+            )
+
+        file_text = _read_verified_plain_text_file(
+            target,
+            max_bytes=max(self._lease.max_write_bytes, self._max_input_text_bytes),
+            label=norm_path,
+        )
+        line_spans = _index_file_lines(file_text)
+
+        resolved: list[dict] = []
+        total_new_bytes = 0
+        for idx, edit in enumerate(edits):
+            item = _resolve_single_edit_block(
+                file_text,
+                line_spans,
+                edit,
+                window=self._lease.match_window_lines,
+                index=idx,
+            )
+            total_new_bytes += len(item["new_text"].encode("utf-8"))
+            resolved.append(item)
+
+        if total_new_bytes > self._lease.max_write_bytes:
+            raise ValueError(
+                f"Batch new_text payload ({total_new_bytes} bytes) exceeds cap ({self._lease.max_write_bytes} bytes)"
+            )
+
+        # Verify non-overlapping resolved line intervals AND character spans on the same base snapshot.
+        ordered_asc = sorted(resolved, key=lambda r: (r["matched_start"], r["matched_end"], r["index"]))
+        for prev, cur in itertools.pairwise(ordered_asc):
+            if cur["matched_start"] <= prev["matched_end"] or cur["char_start"] < prev["char_end"]:
+                raise ValueError(
+                    f"Overlapping edit blocks on {norm_path!r}: edits[{prev['index']}] "
+                    f"(lines {prev['matched_start']}-{prev['matched_end']}) overlaps edits[{cur['index']}] "
+                    f"(lines {cur['matched_start']}-{cur['matched_end']})"
+                )
+
+        # Apply strictly bottom-up in a single pass against `file_text`.
+        updated_text = file_text
+        for item in reversed(ordered_asc):
+            updated_text = (
+                updated_text[:item["char_start"]]
+                + item["new_text"]
+                + updated_text[item["char_end"]:]
+            )
+
+        updated_bytes = _validate_plain_text_content(updated_text, label=norm_path)
+        if len(updated_bytes) > self._lease.max_write_bytes:
+            raise ValueError(
+                f"Updated file {norm_path!r} ({len(updated_bytes)} bytes) exceeds module cap "
+                f"({self._lease.max_write_bytes} bytes); split into smaller modules"
+            )
+
+        _atomic_write_staged_text(target, updated_text)
+        return {
+            "path": norm_path,
+            "edits_applied": len(resolved),
+            "staged_file_hash": sha256_file(target),
+        }
+
+    def _fail_patch_submission(self, error_code: str, detail: str) -> dict:
+        summary = _truncate_failure_summary(
+            f"[{error_code}] {detail}",
+            max_chars=self._lease.max_failure_summary_chars,
+        )
+        return {
+            "ok": False,
+            "stage_status": "REJECTED",
+            "promoted": False,
+            "frozen": False,
+            "error_code": error_code,
+            "failure_summary": summary,
+        }
+
+    def _tool_submit_stage_patch(self, args: dict) -> dict:
+        extra = sorted(set(args.keys()) - {"note"})
+        if extra:
+            raise ValueError(f"submit_stage_patch received unexpected arguments: {extra}")
+        if "note" in args and not isinstance(args["note"], str):
+            raise ValueError("note must be a string when provided")
+
+        try:
+            # 1) Verify locked contracts and stable `candidate/` baseline did not drift.
+            _, live_contract_hash = compute_locked_contract_hashes(self._lease.run_root)
+            if live_contract_hash != self._lease.contract_hash:
+                return self._fail_patch_submission(
+                    "CONTRACT_DRIFT",
+                    f"Locked contract hash changed ({self._lease.contract_hash[:16]} -> {live_contract_hash[:16]})",
+                )
+
+            live_cand_map = file_map(self._lease.candidate_dir)
+            if live_cand_map != dict(self._lease.base_file_map) or canonical_sha256(live_cand_map) != self._lease.base_tree_hash:
+                return self._fail_patch_submission(
+                    "BASE_TREE_DRIFT",
+                    "Stable candidate/ directory changed since lease creation; rebase/new lease required",
+                )
+
+            # 2) Inspect complete staging tree (catching symlinks, deletions, renames, unauthorized writes).
+            staged_map = file_map(self._lease.staging_dir)
+        except (LeaseViolationError, ValueError, OSError) as exc:
+            return self._fail_patch_submission("STAGING_INTEGRITY_ERROR", str(exc))
+
+        base_keys = set(self._lease.base_file_map.keys())
+        staged_keys = set(staged_map.keys())
+
+        deleted = sorted(base_keys - staged_keys)
+        added = sorted(staged_keys - base_keys)
+        if deleted:
+            base_hashes_deleted = {self._lease.base_file_map[d]: d for d in deleted}
+            renamed = [
+                f"{base_hashes_deleted[staged_map[a]]} -> {a}"
+                for a in added
+                if staged_map[a] in base_hashes_deleted
+            ]
+            if renamed:
+                return self._fail_patch_submission(
+                    "UNAUTHORIZED_RENAME",
+                    f"Unauthorized file rename(s) in staging: {renamed}",
+                )
+            return self._fail_patch_submission(
+                "UNAUTHORIZED_DELETION",
+                f"Unauthorized deletion of base_tree file(s): {deleted}",
+            )
+
+        modified = sorted(
+            p for p in (base_keys & staged_keys)
+            if staged_map[p] != self._lease.base_file_map[p]
+        )
+        touched = sorted(set(added) | set(modified))
+        if not touched:
+            return self._fail_patch_submission(
+                "EMPTY_PATCH",
+                "No staged additions or modifications found relative to base_tree",
+            )
+
+        outside_write_set = sorted(set(touched) - set(self._lease.write_set))
+        if outside_write_set:
+            return self._fail_patch_submission(
+                "WRITE_SET_VIOLATION",
+                f"Staged modifications outside lease Write Set: {outside_write_set}",
+            )
+
+        # 3) Validate plain-text UTF-8, non-binary, no-symlink, and <= max_write_bytes on all touched files,
+        #    and generate host Unified Diff via `difflib` (audit/review evidence ONLY; never replayed).
+        diff_chunks: list[str] = []
+        for rel_p in touched:
+            try:
+                normalize_candidate_path(rel_p, allow_dir_prefix=False)
+                staged_file = self._lease.staging_dir / rel_p
+                _assert_no_symlink_chain(self._lease.staging_dir, staged_file)
+                if _has_binary_extension(rel_p):
+                    raise ValueError(f"Binary file extension is forbidden: {rel_p}")
+                new_text = _read_verified_plain_text_file(
+                    staged_file,
+                    max_bytes=self._lease.max_write_bytes,
+                    label=rel_p,
+                )
+            except (LeaseViolationError, ValueError, OSError) as exc:
+                return self._fail_patch_submission("TEXT_OR_SIZE_VIOLATION", str(exc))
+
+            if rel_p in self._lease.base_file_map:
+                base_file = self._lease.candidate_dir / rel_p
+                old_raw = base_file.read_text(encoding="utf-8")
+                old_lines = [
+                    ln if ln.endswith("\n") else ln + "\n"
+                    for ln in old_raw.splitlines(keepends=True)
+                ]
+                fromfile = f"a/{rel_p}"
+            else:
+                old_lines = []
+                fromfile = "/dev/null"
+            new_lines = [
+                ln if ln.endswith("\n") else ln + "\n"
+                for ln in new_text.splitlines(keepends=True)
+            ]
+            udiff = "".join(
+                difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=f"b/{rel_p}")
+            )
+            diff_chunks.append(udiff)
+
+        full_diff = "\n".join(chunk.rstrip("\n") for chunk in diff_chunks if chunk).rstrip("\n") + "\n"
+        diff_sha256 = sha256_text(full_diff)
+        staged_tree_hash = canonical_sha256(staged_map)
+
+        # Optional hook reserved for T04-B/T04-C; explicitly NOT invoked/faked when None.
+        if self._post_stage_validator is not None:
+            try:
+                hook_result = self._post_stage_validator(self._lease, staged_map, full_diff)
+            except Exception as exc:  # noqa: BLE001
+                return self._fail_patch_submission("POST_STAGE_HOOK_FAILED", str(exc))
+            if isinstance(hook_result, dict) and not hook_result.get("ok", False):
+                return self._fail_patch_submission(
+                    str(hook_result.get("error_code") or "POST_STAGE_REJECTED"),
+                    str(hook_result.get("detail") or "Post-stage hook rejected patch"),
+                )
+
+        leases_dir = self._lease.lease_record_path.parent
+        diff_artifact = leases_dir / f"{self._lease.lease_id}.diff"
+        submission_artifact = leases_dir / f"{self._lease.lease_id}.submission.json"
+        _atomic_write_staged_text(diff_artifact, full_diff)
+        submission_record = {
+            "lease_id": self._lease.lease_id,
+            "task_id": self._lease.task_id,
+            "stage_status": "STAGED_DIFF_READY",
+            "promoted": False,
+            "frozen": False,
+            "pending_gates": ["T04-B:validation_and_tests", "T04-C:review_and_promotion"],
+            "base_tree_hash": self._lease.base_tree_hash,
+            "staged_tree_hash": staged_tree_hash,
+            "contract_hash": self._lease.contract_hash,
+            "diff_sha256": diff_sha256,
+            "diff_artifact": diff_artifact.name,
+            "added_files": added,
+            "modified_files": modified,
+            "touched_file_hashes": {p: staged_map[p] for p in touched},
+        }
+        atomic_json(submission_artifact, submission_record)
+
+        return {
+            "ok": True,
+            "stage_status": "STAGED_DIFF_READY",
+            "promoted": False,
+            "frozen": False,
+            "pending_gates": ["T04-B:validation_and_tests", "T04-C:review_and_promotion"],
+            "base_tree_hash": self._lease.base_tree_hash,
+            "staged_tree_hash": staged_tree_hash,
+            "contract_hash": self._lease.contract_hash,
+            "diff_sha256": diff_sha256,
+            "added_files": added,
+            "modified_files": modified,
+            "touched_file_hashes": {p: staged_map[p] for p in touched},
+        }
+
+
+def prepare_scheduled_task_session(
+    run_root: Path | str,
+    *,
+    beads_store: HostBeadsStore,
+    task_id: str,
+    objective: str,
+    dynamic_instruction: str,
+    read_set: Sequence[str] = (),
+    allow_overwrite: Sequence[str] = (),
+    slice_specs: Sequence[dict | tuple[str, str]] | None = None,
+    assets: Mapping[str, Path | str] | None = None,
+    max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
+    primitives_path: Path | str | None = None,
+    spec_path: Path | str | None = None,
+) -> dict:
+    """Host orchestration entry point wiring T03 (`beads_host` + `prompt_assembler`) to T04-A.
+
+    - Verifies `task_id` is ready in Beads and transitions it to `in_progress` on the host
+      (never exposes `HostBeadsStore` to the returned executor gateway; only `BeadsReadOnlyView`).
+    - Mints an immutable `TaskLease` from `task.metadata.owned_files` (`Write Set`) + `read_set`.
+    - Assembles `[Stage Header + Verbatim Contract Slices + Tail Instruction]` using narrow
+      selectors and returns `{lease, gateway, prompt, tools, beads_view}` without starting
+      any container or reproduction run.
+    """
+    if not isinstance(beads_store, HostBeadsStore):
+        raise LeaseViolationError("prepare_scheduled_task_session is a host-only coordinator")
+
+    ro_view = beads_store.read_only_view()
+    ready_ids = {t["id"] for t in ro_view.ready_tasks()}
+    current = ro_view.get_task(task_id)
+    if current["status"] == "open":
+        if task_id not in ready_ids:
+            raise ValueError(f"Task {task_id!r} is not ready in Beads (unmet prerequisites)")
+        beads_store.transition_task(task_id, "in_progress", actor="host")
+    elif current["status"] != "in_progress":
+        raise ValueError(f"Task {task_id!r} has status {current['status']!r}; cannot start session")
+
+    meta = current.get("metadata") or {}
+    owned_files = list(meta.get("owned_files") or [])
+    raw_slices = list(slice_specs if slice_specs is not None else (meta.get("contract_slices") or []))
+    # Beads stores metadata as JSON, so `(source, selector)` tuples come back as 2-element lists.
+    # Restore the tuple shape here (host-side, before assembly) instead of loosening T03's
+    # accepted `_normalize_slice_spec` shape check. Anything else passes through unchanged
+    # and is still validated by the assembler.
+    effective_slices = [
+        tuple(item)
+        if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item)
+        else item
+        for item in raw_slices
+    ]
+    if not effective_slices:
+        raise ValueError(f"Task {task_id!r} requires at least one narrow contract slice specification")
+
+    lease = create_task_lease(
+        run_root,
+        task_id=task_id,
+        write_set=owned_files,
+        read_set=read_set,
+        allow_overwrite=allow_overwrite,
+        max_write_bytes=max_write_bytes,
+        actor="host",
+    )
+    gateway = ExecutorToolGateway(
+        lease,
+        assets=assets,
+        beads_view=ro_view,
+    )
+    assembled = assemble_prompt(
+        lease.run_root,
+        stage="execute",
+        task_id=task_id,
+        objective=objective,
+        slice_specs=effective_slices,
+        dynamic_instruction=dynamic_instruction,
+        primitives_path=primitives_path,
+        spec_path=spec_path,
+    )
+    return {
+        "lease": lease,
+        "gateway": gateway,
+        "prompt": assembled,
+        "tools": gateway.tool_schemas(),
+        "beads_view": ro_view,
+    }
