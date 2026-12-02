@@ -1146,6 +1146,57 @@ class ReviewPromotionTests(unittest.TestCase):
             "promoted_frozen",
         )
 
+    def _confirm_objective_boundary(self, endpoint, messages):
+        packet = json.loads(messages[-1]["content"])
+        item = dict(packet["not_testable_evidence"][0])
+        item["decision"] = "objective_data_boundary"
+        return self._accept(
+            endpoint, messages, grade="partially",
+            summary="Objective boundary confirmed.", confirmations=[item],
+        )
+
+    def test_drift_after_accepted_review_restores_candidate_before_freeze(self):
+        import stage_review as sr
+
+        lease = self._arm(not_testable=True)
+        baseline = _local_file_map(lease.candidate_dir)
+        with self.assertRaises(PromotionInterrupted):
+            self._review(lease, self._confirm_objective_boundary, fault_at="after_installed")
+
+        packet_path = sr._packet_path(self.run_root, lease.lease_id)
+        packet = read_json(packet_path)
+        packet["not_testable_evidence"][0]["target"] = "other_asset.npz"
+        atomic_json(packet_path, packet)
+
+        with patch.object(self, "_confirm_objective_boundary") as reviewer:
+            result = self._review(lease, reviewer)
+        reviewer.assert_not_called()
+        self.assertEqual(result["error_code"], "DELTA7_UNBOUND_CLAIM")
+        self.assertFalse(result["promoted"])
+        self.assertFalse(result["frozen"])
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+        self.assertEqual(_local_file_map(lease.candidate_dir), baseline)
+        self.assertEqual(sr._load_journal(self.run_root, lease.lease_id)["state"], "aborted")
+        self.assertFalse((self.run_root / "execution" / "delta7_confirmations.json").exists())
+
+    def test_delta7_publication_uses_evidence_validated_before_beads_freeze(self):
+        lease = self._arm(not_testable=True)
+        claim_id = "C2_cross_roi_consistency"
+        evidence_path = self.run_root / "execution" / "outputs" / lease.lease_id / "not_testable_evidence.json"
+        original = read_json(evidence_path)
+        transition = self.beads.transition_task
+
+        def freeze_and_change_evidence(*args, **kwargs):
+            result = transition(*args, **kwargs)
+            atomic_json(evidence_path, {"claims": {}})
+            return result
+
+        with patch.object(self.beads, "transition_task", side_effect=freeze_and_change_evidence):
+            result = self._review(lease, self._confirm_objective_boundary)
+        self.assertTrue(result["ok"], msg=result.get("failure_summary"))
+        delta7 = read_json(self.run_root / "execution" / "delta7_confirmations.json")
+        self.assertEqual(delta7["claims"][claim_id]["evidence_sha256"], canonical_sha256(original["claims"][claim_id]))
+
     def test_crash_before_beads_freeze_preserves_prior_delta7_claim(self):
         lease = self._arm(not_testable=True)
         delta7_path = self.run_root / "execution" / "delta7_confirmations.json"
@@ -1155,22 +1206,13 @@ class ReviewPromotionTests(unittest.TestCase):
         })
         before = delta7_path.read_bytes()
 
-        def confirm(endpoint, messages):
-            packet = json.loads(messages[-1]["content"])
-            item = dict(packet["not_testable_evidence"][0])
-            item["decision"] = "objective_data_boundary"
-            return self._accept(
-                endpoint, messages, grade="partially",
-                summary="Objective boundary confirmed.", confirmations=[item],
-            )
-
         with patch.object(self.beads, "transition_task", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
-                self._review(lease, confirm)
+                self._review(lease, self._confirm_objective_boundary)
         self.assertEqual(delta7_path.read_bytes(), before)
         self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
 
-        resumed = self._review(lease, confirm)
+        resumed = self._review(lease, self._confirm_objective_boundary)
         self.assertTrue(resumed["ok"], msg=resumed.get("failure_summary"))
         self.assertEqual(read_json(delta7_path)["claims"]["C2_cross_roi_consistency"]["lease_id"], lease.lease_id)
 
