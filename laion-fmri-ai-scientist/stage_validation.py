@@ -1357,6 +1357,7 @@ def evaluate_ready_for_full(
     static_report: dict | None = None,
     assets: Mapping[str, Path] | None = None,
     run_root: Path | None = None,
+    verified_delta7_claims: Sequence[str] | None = None,
 ) -> dict:
     """Evaluate the pre-full-experiment execution gate (`ReadyForFull`).
 
@@ -1450,6 +1451,8 @@ def evaluate_ready_for_full(
             covered = _verified_delta7_claim_ids(
                 run_root, out_dir, nt_audit["claims"], code_dir,
             )
+            if nt_audit["objective_evidence_verified"] and verified_delta7_claims:
+                covered |= set(verified_delta7_claims) & set(nt_audit["claims"])
             pending = [claim_id for claim_id in nt_audit["claims"] if claim_id not in covered]
             if pending:
                 blocking.append(

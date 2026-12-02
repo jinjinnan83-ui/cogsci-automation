@@ -614,6 +614,8 @@ class ReviewPromotionTests(unittest.TestCase):
         self.assertFalse(still["frozen"])
         self.assertIn("paired_inference", still["failure_summary"])
         self.assertNotIn("awaiting T04-C", still["failure_summary"])
+        self.assertFalse((self.run_root / "execution" / "delta7_confirmations.json").exists())
+        self.assertFalse((confirmed.lease_record_path.parent / f"{confirmed.lease_id}.review.json").exists())
         report = read_json(confirmed.lease_record_path.parent / f"{confirmed.lease_id}.test_report.json")
         live = evaluate_ready_for_full(
             code_dir=confirmed.staging_dir,
@@ -623,8 +625,164 @@ class ReviewPromotionTests(unittest.TestCase):
             run_root=self.run_root,
         )
         self.assertFalse(live["ready"])
-        self.assertNotIn("awaiting T04-C", " ".join(live["blocking_reasons"]))
+        self.assertIn("awaiting T04-C", " ".join(live["blocking_reasons"]))
         self.assertIn("paired_inference", " ".join(live["blocking_reasons"]))
+        live_in_memory = evaluate_ready_for_full(
+            code_dir=confirmed.staging_dir,
+            out_dir=self.run_root / report["execution"]["out_dir"],
+            plan=self.plan,
+            assets=self.assets,
+            run_root=self.run_root,
+            verified_delta7_claims=["C2_cross_roi_consistency"],
+        )
+        self.assertFalse(live_in_memory["ready"])
+        self.assertNotIn("awaiting T04-C", " ".join(live_in_memory["blocking_reasons"]))
+        self.assertIn("paired_inference", " ".join(live_in_memory["blocking_reasons"]))
+
+    def test_rejected_not_ready_review_does_not_clobber_promoted_delta7_confirmation(self):
+        from stage_validation import evaluate_ready_for_full
+
+        run_root = self.tmp / "two_task_run"
+        run_root, bundle, plan = _seed_t04b_bundle_and_run(run_root)
+        two_tasks = {
+            "tasks": [
+                {
+                    "id": "task-1",
+                    "title": "Main pipeline",
+                    "claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+                    "primary_claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+                    "checks": list(plan["checks"]),
+                    "depends_on": [],
+                    "owned_files": ["config.py", "analysis.py"],
+                },
+                {
+                    "id": "task-2",
+                    "title": "Followup",
+                    "claims": ["C2_cross_roi_consistency"],
+                    "primary_claims": [],
+                    "checks": list(plan["checks"]),
+                    "depends_on": ["task-1"],
+                    "owned_files": ["config.py", "analysis.py"],
+                },
+            ]
+        }
+        beads = open_host_beads(run_root, actor="host", backend="sqlite")
+        beads.import_initial_code_plan(plan, two_tasks, actor="host")
+        beads.transition_task("task-1", "in_progress", actor="host")
+
+        def arm_for(task_id: str, *, smoke_only: bool, config_extra: str):
+            lease = create_task_lease(
+                run_root,
+                task_id=task_id,
+                write_set=["config.py", "analysis.py"],
+                allow_overwrite=["config.py", "analysis.py"],
+                read_set=["config.py"],
+            )
+            cfg = lease.staging_dir / "config.py"
+            cfg.write_text(cfg.read_text(encoding="utf-8") + config_extra, encoding="utf-8")
+            (lease.staging_dir / "analysis.py").write_text(
+                _SMOKE_ONLY_ANALYSIS if smoke_only else _READY_ANALYSIS,
+                encoding="utf-8",
+            )
+            added = ["analysis.py"] if not (lease.candidate_dir / "analysis.py").exists() else []
+            modified = ["config.py"] + (["analysis.py"] if (lease.candidate_dir / "analysis.py").exists() else [])
+            touched = sorted(set(added) | set(modified))
+            leases = lease.lease_record_path.parent
+            diff_path = leases / f"{lease.lease_id}.diff"
+            diff_path.write_text(render_host_unified_diff(lease.candidate_dir, lease.staging_dir, touched), encoding="utf-8")
+            out_dir = run_root / "execution" / "outputs" / lease.lease_id
+            out_dir.mkdir(parents=True)
+            atomic_json(out_dir / "guards.json", {
+                "protocols_used": ["main"],
+                "events": {"analysis_check": [{"check": check} for check in plan["checks"]]},
+            })
+            with (out_dir / "smoke.csv").open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["claim_id", "metric", "value"])
+                writer.writerow(["C1_high_level_encoding", "ffa1_mean_r", "0.100000"])
+                writer.writerow(["C1_high_level_encoding", "v1v_mean_r", "0.050000"])
+                writer.writerow(["C2_cross_roi_consistency", "not_testable", "Objective asset boundary"])
+            atomic_json(out_dir / "not_testable_evidence.json", {
+                "claims": {
+                    "C2_cross_roi_consistency": {
+                        "kind": "missing_asset_path",
+                        "asset": "laion",
+                        "target": "missing_7t_submillimeter/rois.npz",
+                    }
+                }
+            })
+            out_map = _local_file_map(out_dir)
+            report_path = leases / f"{lease.lease_id}.test_report.json"
+            atomic_json(report_path, {
+                "execution": {
+                    "mode": "check",
+                    "out_dir": out_dir.relative_to(run_root).as_posix(),
+                    "out_artifacts": out_map,
+                    "out_tree_hash": canonical_sha256(out_map),
+                }
+            })
+            _rows, slices_hash = compute_task_contract_slices_hash(run_root, task_id, lease.contract_hashes)
+            staged_map = _local_file_map(lease.staging_dir)
+            atomic_json(leases / f"{lease.lease_id}.submission.json", {
+                "lease_id": lease.lease_id,
+                "task_id": task_id,
+                "stage_status": "VALIDATED_AWAITING_REVIEW",
+                "promoted": False,
+                "frozen": False,
+                "pending_gates": ["T04-C:review_and_promotion"],
+                "base_tree_hash": lease.base_tree_hash,
+                "staged_tree_hash": canonical_sha256(staged_map),
+                "contract_hash": lease.contract_hash,
+                "contract_slices_sha256": slices_hash,
+                "diff_sha256": sha256_file(diff_path),
+                "diff_artifact": diff_path.name,
+                "test_report_sha256": sha256_file(report_path),
+                "test_report_artifact": report_path.name,
+                "ready_for_full": {"ready": True, "blocking_reasons": []},
+                "added_files": added,
+                "modified_files": modified,
+                "touched_file_hashes": {name: staged_map[name] for name in touched},
+            })
+            return lease, out_dir
+
+        def confirm(endpoint, messages):
+            packet = json.loads(messages[-1]["content"])
+            item = dict(packet["not_testable_evidence"][0])
+            item["decision"] = "objective_data_boundary"
+            return self._accept(
+                endpoint, messages, grade="partially",
+                summary="Objective boundary confirmed.",
+                confirmations=[item],
+            )
+
+        lease1, out1 = arm_for("task-1", smoke_only=False, config_extra="DEFAULT_ALPHA = 0.05\n")
+        res1 = review_promote_and_freeze(
+            run_root, lease1.lease_id, executor=EXECUTOR, reviewer=REVIEWER,
+            complete_fn=confirm, beads_store=beads, assets={"laion": bundle}, actor="host",
+        )
+        self.assertTrue(res1["ok"], msg=res1.get("failure_summary"))
+        self.assertTrue(res1["promoted"])
+        self.assertTrue(res1["frozen"])
+        promoted_tree_hash = canonical_sha256(_local_file_map(run_root / "candidate"))
+
+        beads.transition_task("task-2", "in_progress", actor="host")
+        lease2, _out2 = arm_for("task-2", smoke_only=True, config_extra="SECOND = 1\n")
+        res2 = review_promote_and_freeze(
+            run_root, lease2.lease_id, executor=EXECUTOR, reviewer=REVIEWER,
+            complete_fn=confirm, beads_store=beads, assets={"laion": bundle}, actor="host",
+        )
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["error_code"], "NOT_READY_FOR_FULL")
+        self.assertFalse(res2["promoted"])
+        self.assertFalse(res2["frozen"])
+
+        ready_after = evaluate_ready_for_full(
+            code_dir=run_root / "candidate", out_dir=out1, plan=plan, assets={"laion": bundle}, run_root=run_root,
+        )
+        self.assertTrue(ready_after["ready"], msg=ready_after["blocking_reasons"])
+        d7 = read_json(run_root / "execution" / "delta7_confirmations.json")
+        self.assertEqual(d7["claims"]["C2_cross_roi_consistency"]["lease_id"], lease1.lease_id)
+        self.assertEqual(d7["claims"]["C2_cross_roi_consistency"]["candidate_tree_sha256"], promoted_tree_hash)
 
     def test_delta7_confirmation_must_bind_the_asset_evidence(self):
         lease = self._arm(not_testable=True)
@@ -799,6 +957,110 @@ class ReviewPromotionTests(unittest.TestCase):
         self.assertTrue((self.run_root / "candidate" / "analysis.py").is_file())
         self.assertIn("DEFAULT_ALPHA", (self.run_root / "candidate" / "config.py").read_text(encoding="utf-8"))
         self.assertEqual(list(self.run_root.glob(".candidate-backup-*")), [])
+
+    def test_promotion_io_error_after_install_or_during_rename_rolls_back_cleanly(self):
+        import stage_review as sr
+
+        def accept(endpoint, messages):
+            return self._accept(endpoint, messages)
+
+        # Subtest A: transient OSError when writing journal state="installed" after os.replace
+        with self.subTest("error_after_os_replace_before_installed_journal"):
+            lease_a = self._arm()
+            before_cfg = (self.run_root / "candidate" / "config.py").read_text(encoding="utf-8")
+            orig_save = sr._save_journal
+            hit = {"done": False}
+
+            def flaky_save(root, journal):
+                if journal.get("state") == "installed" and not hit["done"]:
+                    hit["done"] = True
+                    raise OSError("disk journal error after os.replace")
+                return orig_save(root, journal)
+
+            with patch.object(sr, "_save_journal", side_effect=flaky_save):
+                res_a = self._review(lease_a, accept)
+            self.assertFalse(res_a["ok"])
+            self.assertEqual(res_a["error_code"], "PROMOTION_IO_ERROR")
+            self.assertFalse(res_a["promoted"])
+            self.assertFalse(res_a["frozen"])
+            self.assertFalse((self.run_root / "candidate" / "analysis.py").exists())
+            self.assertEqual((self.run_root / "candidate" / "config.py").read_text(encoding="utf-8"), before_cfg)
+            self.assertEqual(
+                read_json(self.run_root / "execution" / "promotion" / f"{lease_a.lease_id}.txn.json")["state"],
+                "aborted",
+            )
+            self.assertEqual(list(self.run_root.glob(".candidate-backup-*")), [])
+            self.assertEqual(list(self.run_root.glob(".candidate-incoming-*")), [])
+            self.assertFalse((self.run_root / "execution" / "freeze_manifest.json").exists())
+            self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+
+            other = self.tmp / "staging_after_a"
+            other.mkdir()
+            (other / "ok.txt").write_text("ok\n", encoding="utf-8")
+            promoted_other = promote_candidate_directory(
+                run_root=self.run_root,
+                candidate_dir=self.tmp / "other_candidate",
+                staging_dir=other,
+                lease_id="lease-other-a",
+                task_id="task-other",
+                expected_tree_hash=canonical_sha256(_local_file_map(other)),
+            )
+            self.assertEqual(promoted_other["state"], "committed")
+
+        # Subtest B: transient OSError during _rename_onto_absent(incoming, candidate_dir)
+        with self.subTest("error_during_candidate_rename_in_backed_up"):
+            lease_b = self._arm()
+            before_cfg = (self.run_root / "candidate" / "config.py").read_text(encoding="utf-8")
+            orig_rename = sr._rename_onto_absent
+            hit = {"done": False}
+
+            def flaky_rename(src, dst):
+                if Path(dst).resolve() == (self.run_root / "candidate").resolve() and not hit["done"]:
+                    hit["done"] = True
+                    raise OSError("transient rename failure")
+                return orig_rename(src, dst)
+
+            with patch.object(sr, "_rename_onto_absent", side_effect=flaky_rename):
+                res_b = self._review(lease_b, accept)
+            self.assertFalse(res_b["ok"])
+            self.assertEqual(res_b["error_code"], "PROMOTION_IO_ERROR")
+            self.assertFalse(res_b["promoted"])
+            self.assertFalse(res_b["frozen"])
+            self.assertFalse((self.run_root / "candidate" / "analysis.py").exists())
+            self.assertEqual((self.run_root / "candidate" / "config.py").read_text(encoding="utf-8"), before_cfg)
+            self.assertEqual(
+                read_json(self.run_root / "execution" / "promotion" / f"{lease_b.lease_id}.txn.json")["state"],
+                "aborted",
+            )
+            self.assertEqual(list(self.run_root.glob(".candidate-backup-*")), [])
+            self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+
+        # Subtest C: Beads failure after write_freeze & publish_verified_delta7 restores delta7_confirmations.json
+        with self.subTest("beads_failure_rolls_back_delta7_confirmations"):
+            lease_c = self._arm(not_testable=True)
+
+            def confirm(endpoint, messages):
+                packet = json.loads(messages[-1]["content"])
+                item = dict(packet["not_testable_evidence"][0])
+                item["decision"] = "objective_data_boundary"
+                return self._accept(
+                    endpoint, messages, grade="partially",
+                    summary="Objective boundary confirmed.",
+                    confirmations=[item],
+                )
+
+            with patch.object(self.beads, "transition_task", side_effect=OSError("sqlite locked")):
+                res_c = self._review(lease_c, confirm)
+            self.assertFalse(res_c["ok"])
+            self.assertEqual(res_c["error_code"], "PROMOTION_IO_ERROR")
+            self.assertFalse(res_c["promoted"])
+            self.assertFalse(res_c["frozen"])
+            self.assertFalse((self.run_root / "candidate" / "analysis.py").exists())
+            self.assertFalse((self.run_root / "execution" / "delta7_confirmations.json").exists())
+            self.assertEqual(
+                read_json(self.run_root / "execution" / "promotion" / f"{lease_c.lease_id}.txn.json")["state"],
+                "aborted",
+            )
 
 
 class CleanVerifyIntegrationTests(unittest.TestCase):

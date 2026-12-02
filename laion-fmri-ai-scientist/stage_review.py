@@ -237,7 +237,10 @@ def _four_from_verified(verified: Mapping[str, str]) -> dict[str, str]:
 
 
 def _verify_four_before_promotion(run_root: Path, lease_id: str) -> dict[str, str]:
-    verified = verify_submission_evidence_hashes(_submission_path(run_root, lease_id))
+    try:
+        verified = verify_submission_evidence_hashes(_submission_path(run_root, lease_id))
+    except (OSError, ValueError, KeyError) as exc:
+        raise ReviewRejected("HASH_BINDING_REJECTED", str(exc)) from exc
     if not verified.get("verified"):
         raise ReviewRejected("HASH_BINDING_REJECTED", "Host could not recompute the submission hashes")
     return _four_from_verified(verified)
@@ -642,7 +645,7 @@ def _rollback_journal(run_root: Path, journal: dict) -> dict:
         if candidate.exists() or candidate.is_symlink():
             _remove_tree(candidate)
         _rename_onto_absent(backup, candidate)
-    elif not had_previous and candidate.exists() and _tree_hash(candidate) != previous:
+    elif not had_previous and (candidate.exists() or candidate.is_symlink()):
         _remove_tree(candidate)
     elif had_previous and (not candidate.exists() or _tree_hash(candidate) != previous):
         raise PromotionError(
@@ -814,7 +817,7 @@ def _promote_unlocked(
     except Exception:
         current = _load_journal(run_root, lease_id)
         if current and current.get("state") not in {"committed", "aborted"}:
-            _recover_journal(run_root, current)
+            _rollback_journal(run_root, current)
         raise
     return {"state": "installed", "candidate_tree_sha256": expected_tree_hash, "resumed": False}
 
@@ -931,6 +934,37 @@ def _delta7_confirmation_path(run_root: Path) -> Path:
     return run_root / "execution" / "delta7_confirmations.json"
 
 
+def _report_out_dir(root: Path, sub: Mapping[str, object]) -> Path:
+    report = read_json(_leases_dir(root) / str(sub["test_report_artifact"]))
+    return root / report["execution"]["out_dir"]
+
+
+def _snapshot_delta7(run_root: Path) -> bytes | None:
+    path = _delta7_confirmation_path(run_root)
+    if path.is_symlink():
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked delta7_confirmations.json")
+    if path.is_file():
+        return path.read_bytes()
+    return None
+
+
+def _restore_delta7(run_root: Path, snapshot: bytes | None) -> None:
+    path = _delta7_confirmation_path(run_root)
+    if snapshot is None:
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        return
+    if path.is_symlink():
+        path.unlink()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    with tmp_path.open("wb") as handle:
+        handle.write(snapshot)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, path)
+
+
 def publish_verified_delta7(
     run_root: Path,
     *,
@@ -977,26 +1011,24 @@ def _require_ready_for_full(
     code_dir: Path,
     assets: Mapping[str, Path],
     delta7: Mapping[str, object],
-    candidate_tree_sha256: str,
-    lease_id: str,
+    candidate_tree_sha256: str = "",
+    lease_id: str = "",
 ) -> dict:
-    """Review PASS does not promote a smoke-only tree. Re-read the T04-B full gate after Δ7 publication."""
-    report = read_json(_leases_dir(root) / str(sub["test_report_artifact"]))
-    out_dir = root / report["execution"]["out_dir"]
-    if delta7.get("accepted") and delta7.get("confirmed_claims"):
-        publish_verified_delta7(
-            root,
-            out_dir=out_dir,
-            claim_ids=list(delta7["confirmed_claims"]),
-            candidate_tree_sha256=candidate_tree_sha256,
-            lease_id=lease_id,
-        )
+    """Review PASS does not promote a smoke-only tree. Evaluate the T04-B gate before committing."""
+    del candidate_tree_sha256, lease_id
+    out_dir = _report_out_dir(root, sub)
+    confirmed_claims = (
+        list(delta7["confirmed_claims"])
+        if delta7.get("accepted") and delta7.get("confirmed_claims")
+        else []
+    )
     ready = evaluate_ready_for_full(
         code_dir=code_dir,
         out_dir=out_dir,
         plan=read_json(root / "plan.locked.json"),
         assets=assets,
         run_root=root,
+        verified_delta7_claims=confirmed_claims,
     )
     if not ready["ready"]:
         raise ReviewRejected(
@@ -1096,6 +1128,19 @@ def review_promote_and_freeze(
                 and prior.get("bound_hashes") == four
                 and reviewed_tree_installed
             ):
+                delta7_prior = prior.get("delta7")
+                if (
+                    isinstance(delta7_prior, dict)
+                    and delta7_prior.get("accepted")
+                    and delta7_prior.get("confirmed_claims")
+                ):
+                    publish_verified_delta7(
+                        root,
+                        out_dir=_report_out_dir(root, sub),
+                        claim_ids=list(delta7_prior["confirmed_claims"]),
+                        candidate_tree_sha256=four["candidate_tree_sha256"],
+                        lease_id=lease_id,
+                    )
                 if journal and journal.get("state") == "installed":
                     _finalize_unlocked(root, lease_id)
                 _mark_submission(root, sub_path, sub, promoted=True, frozen=True)
@@ -1108,6 +1153,11 @@ def review_promote_and_freeze(
             if task["status"] != "in_progress":
                 raise ReviewRejected("NOT_IN_PROGRESS", f"Task status {task['status']!r} cannot be frozen")
 
+            code_for_ready = (
+                staging_dir
+                if _tree_hash(staging_dir) == four["candidate_tree_sha256"]
+                else candidate_dir
+            )
             accepted_replay = (
                 isinstance(prior, dict)
                 and prior.get("accepted") is True
@@ -1141,7 +1191,7 @@ def review_promote_and_freeze(
                 if reply.get("verdict") != "PASS":
                     raise ReviewRejected("REVIEW_CONTRACT_REJECTED", "Final-review verdict must be PASS or REVISE")
                 _require_bound_hashes(reply, recomputed)
-                out_dir = root / read_json(_leases_dir(root) / sub["test_report_artifact"])["execution"]["out_dir"]
+                out_dir = _report_out_dir(root, sub)
                 delta7 = adjudicate_not_testable(
                     rows=packet["rows"],
                     out_dir=out_dir,
@@ -1169,25 +1219,26 @@ def review_promote_and_freeze(
                     "frozen": False,
                     "packet_sha256": sha256_file(_packet_path(root, lease_id)),
                 }
+                ready = _require_ready_for_full(
+                    root,
+                    sub,
+                    code_for_ready,
+                    norm_assets,
+                    delta7 if isinstance(delta7, dict) else {},
+                )
                 _write_review_record(root, lease_id, prior)
             else:
                 delta7 = prior.get("delta7") or {}
+                out_dir = _report_out_dir(root, sub)
+                ready = _require_ready_for_full(
+                    root,
+                    sub,
+                    code_for_ready,
+                    norm_assets,
+                    delta7 if isinstance(delta7, dict) else {},
+                )
 
-            code_for_ready = (
-                staging_dir
-                if _tree_hash(staging_dir) == four["candidate_tree_sha256"]
-                else candidate_dir
-            )
-            ready = _require_ready_for_full(
-                root,
-                sub,
-                code_for_ready,
-                norm_assets,
-                delta7 if isinstance(delta7, dict) else {},
-                four["candidate_tree_sha256"],
-                lease_id,
-            )
-
+            delta7_before = _snapshot_delta7(root)
             promoted = _promote_unlocked(
                 run_root=root,
                 candidate_dir=candidate_dir,
@@ -1203,6 +1254,14 @@ def review_promote_and_freeze(
                     root, task_id=task_id, lease_id=lease_id,
                     file_hashes=file_hashes, bound_hashes=four,
                 )
+                if isinstance(delta7, dict) and delta7.get("accepted") and delta7.get("confirmed_claims"):
+                    publish_verified_delta7(
+                        root,
+                        out_dir=out_dir,
+                        claim_ids=list(delta7["confirmed_claims"]),
+                        candidate_tree_sha256=four["candidate_tree_sha256"],
+                        lease_id=lease_id,
+                    )
                 note = "T04-C host freeze " + " ".join(f"{key}={four[key]}" for key in FOUR_HASH_KEYS)
                 beads_store.transition_task(task_id, "frozen", note=note, actor="host")
                 _finalize_unlocked(root, lease_id)
@@ -1212,6 +1271,7 @@ def review_promote_and_freeze(
                 if not frozen_now and current and current.get("state") == "installed":
                     _rollback_journal(root, current)
                     _drop_freeze_lease(root, lease_id)
+                    _restore_delta7(root, delta7_before)
                 raise
             if isinstance(prior, dict):
                 prior["promoted"] = True
@@ -1261,7 +1321,12 @@ def review_promote_and_freeze(
             )
         except BeadsPermissionError:
             raise
-        except (OSError, ValueError, KeyError) as exc:
+        except OSError as exc:
+            return _result(
+                False, promoted=False, frozen=False, status="rejected",
+                error_code="PROMOTION_IO_ERROR", summary=str(exc),
+            )
+        except (ValueError, KeyError) as exc:
             return _result(
                 False, promoted=False, frozen=False, status="rejected",
                 error_code="HASH_BINDING_REJECTED", summary=str(exc),
