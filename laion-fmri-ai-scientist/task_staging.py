@@ -22,11 +22,10 @@ Implements ONLY the T04-A gate:
      (zero or multiple matches rejected; no fuzzy matching or whitespace normalization),
      verifies non-overlapping edits on the same base snapshot, applies bottom-up in one
      atomic pass, and returns `staged_file_hash`.
-   - `submit_stage_patch`: in T04-A ONLY generates host `difflib` Unified Diff as audit
-     evidence (never replayed) and validates lease/Write Set/no-deletion/no-rename/plain
-     text/64KB size invariants, returning an inline `failure_summary` (<= 800 chars) on
-     failure and leaving T04-B (AST/IO/Primitives Guard/test suite) and T04-C (review
-     packet/promotion/freeze) explicitly unexecuted and unpromoted.
+   - `submit_stage_patch`: generates host `difflib` Unified Diff as audit evidence (never
+     replayed), validates lease/Write Set/no-deletion/no-rename/plain text/64KB invariants,
+     then runs T04-B validation. It still does not promote or freeze. Paths frozen by T04-C
+     are rejected. Failure returns an inline `failure_summary` (<= 800 chars).
 """
 from __future__ import annotations
 
@@ -107,6 +106,13 @@ class StaleBaseHashError(ValueError):
 def _is_forbidden_segment(name: str) -> bool:
     low = name.lower()
     return name in FORBIDDEN_NAMES or low.startswith("paper_source")
+
+
+def _reject_frozen_mutation(run_root: Path, rel_path: str) -> None:
+    """Host freeze manifest from T04-C. Missing manifest means nothing is frozen yet."""
+    from stage_review import assert_path_mutable
+
+    assert_path_mutable(run_root, rel_path)
 
 
 def _check_no_beads_component(raw_path: str) -> None:
@@ -1195,6 +1201,7 @@ class ExecutorToolGateway:
         norm_path, _ = normalize_candidate_path(args["path"], allow_dir_prefix=False)
         if norm_path not in self._lease.write_set:
             raise LeaseViolationError(f"Path {norm_path!r} is outside task Write Set")
+        _reject_frozen_mutation(self._lease.run_root, norm_path)
         if _has_binary_extension(norm_path):
             raise ValueError(f"Binary file extension is forbidden in MVP staging: {norm_path!r}")
 
@@ -1236,6 +1243,7 @@ class ExecutorToolGateway:
         norm_path, _ = normalize_candidate_path(args["path"], allow_dir_prefix=False)
         if norm_path not in self._lease.write_set:
             raise LeaseViolationError(f"Path {norm_path!r} is outside task Write Set")
+        _reject_frozen_mutation(self._lease.run_root, norm_path)
         if _has_binary_extension(norm_path):
             raise ValueError(f"Binary file extension is forbidden in MVP staging: {norm_path!r}")
 
@@ -1405,6 +1413,14 @@ class ExecutorToolGateway:
                 "WRITE_SET_VIOLATION",
                 f"Staged modifications outside lease Write Set: {outside_write_set}",
             )
+
+        from stage_review import FreezeViolation
+
+        try:
+            for rel_p in touched:
+                _reject_frozen_mutation(self._lease.run_root, rel_p)
+        except FreezeViolation as exc:
+            return self._fail_patch_submission("FROZEN_PATH", str(exc))
 
         # 3) Validate plain-text UTF-8, non-binary, no-symlink, and <= max_write_bytes on all touched files,
         #    and generate host Unified Diff via `difflib` (audit/review evidence ONLY; never replayed).

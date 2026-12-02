@@ -1,0 +1,807 @@
+"""T04-C: review packet, heterogeneous review, directory promotion, and freeze."""
+from __future__ import annotations
+
+import csv
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from beads_host import BeadsPermissionError, BeadsReadOnlyView, open_host_beads
+from repo_contract import atomic_json, canonical_sha256, read_json, sha256_file
+from stage_review import (
+    FreezeViolation,
+    ModelEndpoint,
+    PromotionError,
+    PromotionInterrupted,
+    _rename_onto_absent,
+    adjudicate_not_testable,
+    deepseek_complete,
+    finalize_promotion,
+    promote_candidate_directory,
+    recover_incomplete_promotions,
+    render_host_unified_diff,
+    review_promote_and_freeze,
+)
+from stage_validation import _local_file_map, compute_task_contract_slices_hash
+from task_staging import (
+    MVP_TOOL_NAMES,
+    ExecutorToolGateway,
+    create_task_lease,
+    prepare_scheduled_task_session,
+)
+from test_t04b_validation_and_guards import _compliant_full_analysis_py, _seed_t04b_bundle_and_run
+
+EXECUTOR = ModelEndpoint(role="executor", hostname="api.moonshot.cn", model="kimi-k3.1-pro")
+REVIEWER = ModelEndpoint(role="reviewer", hostname="api.deepseek.com", model="deepseek-reasoner")
+
+
+def _task_plan() -> dict:
+    return {
+        "tasks": [{
+            "id": "task-all",
+            "title": "Implement full encoding and ROI consistency pipeline",
+            "claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+            "primary_claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+            "checks": [
+                "asset_inventory_and_feature_provenance",
+                "metadata_and_feature_alignment",
+                "outer_split_disjoint_paired",
+            ],
+            "depends_on": [],
+            "owned_files": ["config.py", "analysis.py", "reproduce.sh"],
+        }]
+    }
+
+
+class DirectoryPromotionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "run"
+        self.candidate = self.root / "candidate"
+        self.staging = self.root / "staging"
+        self.candidate.mkdir(parents=True)
+        self.staging.mkdir()
+        (self.candidate / "old_only.txt").write_text("old-only\n", encoding="utf-8")
+        (self.candidate / "shared.txt").write_text("old\n", encoding="utf-8")
+        (self.staging / "shared.txt").write_text("new\n", encoding="utf-8")
+        (self.staging / "new_only.txt").write_text("new-only\n", encoding="utf-8")
+        self.expected = canonical_sha256(_local_file_map(self.staging))
+
+    def _promote(self, **kwargs):
+        return promote_candidate_directory(
+            run_root=self.root,
+            candidate_dir=self.candidate,
+            staging_dir=self.staging,
+            lease_id=kwargs.pop("lease_id", "lease-dir"),
+            task_id="task-dir",
+            expected_tree_hash=self.expected,
+            **kwargs,
+        )
+
+    def test_directory_swap_replaces_nonempty_candidate_without_merging_files(self):
+        result = self._promote()
+        self.assertEqual(result["state"], "committed")
+        self.assertFalse((self.candidate / "old_only.txt").exists())
+        self.assertEqual((self.candidate / "shared.txt").read_text(encoding="utf-8"), "new\n")
+        self.assertEqual((self.candidate / "new_only.txt").read_text(encoding="utf-8"), "new-only\n")
+        self.assertEqual(_local_file_map(self.candidate), _local_file_map(self.staging))
+        self.assertEqual(list(self.root.glob(".candidate-backup-*")), [])
+        self.assertEqual(read_json(self.root / "execution" / "promotion" / "lease-dir.txn.json")["state"], "committed")
+
+    def test_rename_refuses_existing_directory(self):
+        src = self.root / "src"
+        dst = self.root / "dst"
+        src.mkdir()
+        dst.mkdir()
+        (dst / "kept.txt").write_text("kept\n", encoding="utf-8")
+        with self.assertRaises(PromotionError) as ctx:
+            _rename_onto_absent(src, dst)
+        self.assertEqual(ctx.exception.error_code, "DIRECTORY_REPLACE_REFUSED")
+        self.assertEqual((dst / "kept.txt").read_text(encoding="utf-8"), "kept\n")
+
+    def test_copy_failure_rolls_back_before_the_candidate_moves(self):
+        with patch("stage_review.shutil.copytree", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self._promote()
+        self.assertEqual((self.candidate / "shared.txt").read_text(encoding="utf-8"), "old\n")
+        self.assertTrue((self.candidate / "old_only.txt").is_file())
+        journal = read_json(self.root / "execution" / "promotion" / "lease-dir.txn.json")
+        self.assertEqual(journal["state"], "aborted")
+        self.assertEqual(list(self.root.glob(".candidate-incoming-*")), [])
+        self.assertEqual(list(self.root.glob(".candidate-backup-*")), [])
+
+    def test_crash_after_prepare_recovers_the_old_candidate(self):
+        with self.assertRaises(PromotionInterrupted):
+            self._promote(fault_at="after_prepared")
+        self.assertEqual((self.candidate / "shared.txt").read_text(encoding="utf-8"), "old\n")
+        self.assertNotEqual(list(self.root.glob(".candidate-incoming-*")), [])
+        recovered = recover_incomplete_promotions(self.root)
+        self.assertEqual(recovered[0]["state"], "aborted")
+        self.assertEqual(list(self.root.glob(".candidate-incoming-*")), [])
+        self.assertEqual((self.candidate / "old_only.txt").read_text(encoding="utf-8"), "old-only\n")
+
+    def test_crash_after_backup_is_redone_on_restart_and_backup_stays_until_commit(self):
+        with self.assertRaises(PromotionInterrupted):
+            self._promote(fault_at="after_backed_up")
+        self.assertFalse(self.candidate.exists())
+        backup = next(self.root.glob(".candidate-backup-*"))
+        self.assertEqual((backup / "old_only.txt").read_text(encoding="utf-8"), "old-only\n")
+        recover_incomplete_promotions(self.root)
+        self.assertEqual((self.candidate / "new_only.txt").read_text(encoding="utf-8"), "new-only\n")
+        self.assertTrue(backup.exists())
+        self.assertEqual(
+            read_json(self.root / "execution" / "promotion" / "lease-dir.txn.json")["state"],
+            "installed",
+        )
+        finalize_promotion(self.root, "lease-dir")
+        self.assertFalse(backup.exists())
+        self.assertEqual(
+            read_json(self.root / "execution" / "promotion" / "lease-dir.txn.json")["state"],
+            "committed",
+        )
+
+    def test_open_journal_blocks_a_second_promotion(self):
+        with self.assertRaises(PromotionInterrupted):
+            self._promote(lease_id="lease-a", fault_at="after_installed")
+        other = self.root / "staging-b"
+        other.mkdir()
+        (other / "marker.txt").write_text("b\n", encoding="utf-8")
+        with self.assertRaises(PromotionError) as ctx:
+            promote_candidate_directory(
+                run_root=self.root,
+                candidate_dir=self.candidate,
+                staging_dir=other,
+                lease_id="lease-b",
+                task_id="task-b",
+                expected_tree_hash=canonical_sha256(_local_file_map(other)),
+            )
+        self.assertEqual(ctx.exception.error_code, "PROMOTION_BUSY")
+        self.assertFalse((self.candidate / "marker.txt").exists())
+        finalize_promotion(self.root, "lease-a")
+        promote_candidate_directory(
+            run_root=self.root,
+            candidate_dir=self.candidate,
+            staging_dir=other,
+            lease_id="lease-b",
+            task_id="task-b",
+            expected_tree_hash=canonical_sha256(_local_file_map(other)),
+        )
+        self.assertEqual((self.candidate / "marker.txt").read_text(encoding="utf-8"), "b\n")
+
+
+class ReviewIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.beads = open_host_beads(self.root, actor="host", backend="sqlite")
+
+    def _review(self, **kwargs):
+        calls = kwargs.pop("calls")
+        return review_promote_and_freeze(
+            self.root,
+            "lease-missing",
+            executor=kwargs.pop("executor", EXECUTOR),
+            reviewer=kwargs.pop("reviewer", REVIEWER),
+            complete_fn=kwargs.pop("complete_fn", None),
+            beads_store=kwargs.pop("beads_store", self.beads),
+            actor=kwargs.pop("actor", "host"),
+        )
+
+    def test_models_cannot_write_beads_or_self_approve(self):
+        calls: list[str] = []
+
+        def complete(endpoint, _messages):
+            calls.append(endpoint.role)
+            raise AssertionError("review was not allowed to start")
+
+        for actor in ("kimi", "deepseek", "executor", "reviewer"):
+            with self.subTest(actor=actor):
+                with self.assertRaises(BeadsPermissionError):
+                    review_promote_and_freeze(
+                        self.root, "lease-missing", executor=EXECUTOR, reviewer=REVIEWER,
+                        complete_fn=complete, beads_store=self.beads, actor=actor,
+                    )
+        with self.assertRaises(BeadsPermissionError):
+            review_promote_and_freeze(
+                self.root, "lease-missing", executor=EXECUTOR, reviewer=REVIEWER,
+                complete_fn=complete, beads_store=self.beads.read_only_view(), actor="host",
+            )
+
+        missing = review_promote_and_freeze(
+            self.root, "lease-missing", executor=EXECUTOR, reviewer=None,
+            complete_fn=complete, beads_store=self.beads, actor="host",
+        )
+        self.assertEqual(missing["error_code"], "REVIEWER_UNAVAILABLE")
+        self.assertFalse(missing["promoted"])
+        self.assertEqual(calls, [])
+
+        same_host = ModelEndpoint(role="reviewer", hostname="api.moonshot.cn", model="deepseek-reasoner")
+        rejected = review_promote_and_freeze(
+            self.root, "lease-missing", executor=EXECUTOR, reviewer=same_host,
+            complete_fn=complete, beads_store=self.beads, actor="host",
+        )
+        self.assertEqual(rejected["error_code"], "SELF_REVIEW_FORBIDDEN")
+        self.assertEqual(calls, [])
+
+        executor_role = ModelEndpoint(role="executor", hostname="api.deepseek.com", model="deepseek-reasoner")
+        posed = review_promote_and_freeze(
+            self.root, "lease-missing", executor=EXECUTOR, reviewer=executor_role,
+            complete_fn=complete, beads_store=self.beads, actor="host",
+        )
+        self.assertEqual(posed["error_code"], "SELF_REVIEW_FORBIDDEN")
+        self.assertEqual(calls, [])
+
+    def test_deepseek_adapter_refuses_the_executor_role(self):
+        class Client:
+            def complete(self, _messages, **_kwargs):
+                raise AssertionError("executor client was invoked")
+
+        with self.assertRaisesRegex(Exception, "executor"):
+            deepseek_complete(Client())(EXECUTOR, [])
+
+        class Reply:
+            def complete(self, _messages, **_kwargs):
+                return {"content": json.dumps({"verdict": "REVISE", "issues": ["bound the hashes"]})}
+
+        parsed = deepseek_complete(Reply())(REVIEWER, [])
+        self.assertEqual(parsed["verdict"], "REVISE")
+
+
+class ReviewPromotionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.run_root, self.bundle, self.plan = _seed_t04b_bundle_and_run(self.tmp)
+        self.assets = {"laion": self.bundle}
+        self.beads = open_host_beads(self.run_root, actor="host", backend="sqlite")
+        self.beads.import_initial_code_plan(self.plan, _task_plan(), actor="host")
+        self.beads.transition_task("task-all", "in_progress", actor="host")
+
+    def _arm(self, *, not_testable: bool = False, lie: bool = False):
+        lease = create_task_lease(
+            self.run_root,
+            task_id="task-all",
+            write_set=["config.py", "analysis.py"],
+            allow_overwrite=["config.py"],
+            read_set=["config.py"],
+        )
+        config = lease.staging_dir / "config.py"
+        config.write_text(config.read_text(encoding="utf-8") + "DEFAULT_ALPHA = 0.05\n", encoding="utf-8")
+        (lease.staging_dir / "analysis.py").write_text('"""Reviewed analysis."""\n', encoding="utf-8")
+        added = ["analysis.py"]
+        modified = ["config.py"]
+        touched = sorted(set(added) | set(modified))
+        diff = render_host_unified_diff(lease.candidate_dir, lease.staging_dir, touched)
+        leases = lease.lease_record_path.parent
+        diff_path = leases / f"{lease.lease_id}.diff"
+        diff_path.write_text(diff, encoding="utf-8")
+
+        out_dir = self.run_root / "execution" / "outputs" / lease.lease_id
+        out_dir.mkdir(parents=True)
+        atomic_json(out_dir / "guards.json", {
+            "protocols_used": ["main"],
+            "events": {"analysis_check": [{"check": check} for check in self.plan["checks"]]},
+        })
+        with (out_dir / "smoke.csv").open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["claim_id", "metric", "value"])
+            writer.writerow(["C1_high_level_encoding", "ffa1_mean_r", "0.100000"])
+            writer.writerow(["C1_high_level_encoding", "v1v_mean_r", "0.050000"])
+            if not_testable:
+                writer.writerow(["C2_cross_roi_consistency", "not_testable", "Objective asset boundary"])
+        if not_testable:
+            target = (
+                "stimuli/task-images_metadata.csv"
+                if lie else "missing_7t_submillimeter/rois.npz"
+            )
+            atomic_json(out_dir / "not_testable_evidence.json", {
+                "claims": {
+                    "C2_cross_roi_consistency": {
+                        "kind": "missing_asset_path",
+                        "asset": "laion",
+                        "target": target,
+                    }
+                }
+            })
+        out_map = _local_file_map(out_dir)
+        report_path = leases / f"{lease.lease_id}.test_report.json"
+        atomic_json(report_path, {
+            "execution": {
+                "mode": "check",
+                "out_dir": out_dir.relative_to(self.run_root).as_posix(),
+                "out_artifacts": out_map,
+                "out_tree_hash": canonical_sha256(out_map),
+            }
+        })
+        _rows, slices_hash = compute_task_contract_slices_hash(
+            self.run_root, "task-all", lease.contract_hashes,
+        )
+        staged_map = _local_file_map(lease.staging_dir)
+        submission = {
+            "lease_id": lease.lease_id,
+            "task_id": "task-all",
+            "stage_status": "VALIDATED_AWAITING_REVIEW",
+            "promoted": False,
+            "frozen": False,
+            "pending_gates": ["T04-C:review_and_promotion"],
+            "base_tree_hash": lease.base_tree_hash,
+            "staged_tree_hash": canonical_sha256(staged_map),
+            "contract_hash": lease.contract_hash,
+            "contract_slices_sha256": slices_hash,
+            "diff_sha256": sha256_file(diff_path),
+            "diff_artifact": diff_path.name,
+            "test_report_sha256": sha256_file(report_path),
+            "test_report_artifact": report_path.name,
+            "ready_for_full": {"ready": True, "blocking_reasons": []},
+            "added_files": added,
+            "modified_files": modified,
+            "touched_file_hashes": {name: staged_map[name] for name in touched},
+        }
+        sub_path = leases / f"{lease.lease_id}.submission.json"
+        atomic_json(sub_path, submission)
+        from stage_validation import verify_submission_evidence_hashes
+
+        verified = verify_submission_evidence_hashes(sub_path)
+        self.assertTrue(verified["verified"])
+        return lease
+
+    def _review(self, lease, complete, *, reviewer=REVIEWER, fault_at=None):
+        return review_promote_and_freeze(
+            self.run_root,
+            lease.lease_id,
+            executor=EXECUTOR,
+            reviewer=reviewer,
+            complete_fn=complete,
+            beads_store=self.beads,
+            assets=self.assets,
+            actor="host",
+            fault_at=fault_at,
+        )
+
+    def _accept(self, endpoint, messages, **overrides):
+        packet = json.loads(messages[-1]["content"])
+        bound = dict(packet["bound_hashes"])
+        bound.update(overrides.get("hashes") or {})
+        for key in overrides.get("drop") or []:
+            bound.pop(key, None)
+        reply = {
+            "verdict": overrides.get("verdict", "PASS"),
+            "grade": overrides.get("grade", "fully"),
+            "summary": overrides.get("summary", "Planned encoding and control metrics were reproduced."),
+            "reviewer_host": overrides.get("reviewer_host", endpoint.hostname),
+            "reviewer_model": overrides.get("reviewer_model", endpoint.model),
+            "bound_hashes": bound,
+            "issues": overrides.get("issues", []),
+        }
+        if "confirmations" in overrides:
+            reply["not_testable_confirmations"] = overrides["confirmations"]
+        return reply
+
+    def test_pass_requires_four_host_hashes_and_promotes_only_then(self):
+        lease = self._arm()
+        before = (self.run_root / "candidate" / "config.py").read_text(encoding="utf-8")
+        calls: list[str] = []
+
+        def unbound(endpoint, messages):
+            calls.append(endpoint.role)
+            self.assertIn("终审评级", messages[0]["content"])
+            self.assertIn("bound_hashes", messages[0]["content"])
+            packet = json.loads(messages[-1]["content"])
+            for key in ("plan", "design_resolution", "rows", "guards", "frozen_source", "diff_text", "bound_hashes"):
+                self.assertIn(key, packet)
+            self.assertNotIn(".beads", messages[1]["content"])
+            self.assertEqual(packet["candidate_tree_role"], "staged_tree_pending_promotion")
+            reply = self._accept(endpoint, messages)
+            reply.pop("bound_hashes")
+            return reply
+
+        missing = self._review(lease, unbound)
+        self.assertEqual(missing["error_code"], "HASH_BINDING_REJECTED")
+        self.assertFalse(missing["promoted"])
+        self.assertFalse(missing["frozen"])
+        self.assertEqual(calls, ["reviewer"])
+        self.assertEqual((self.run_root / "candidate" / "config.py").read_text(encoding="utf-8"), before)
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+
+        def wrong(endpoint, messages):
+            calls.append(endpoint.role)
+            return self._accept(endpoint, messages, hashes={"diff_sha256": "0" * 64})
+
+        mismatched = self._review(lease, wrong)
+        self.assertEqual(mismatched["error_code"], "HASH_BINDING_REJECTED")
+        self.assertEqual((self.run_root / "candidate" / "config.py").read_text(encoding="utf-8"), before)
+
+        def dropped(endpoint, messages):
+            calls.append(endpoint.role)
+            return self._accept(endpoint, messages, drop=["contract_slices_sha256"])
+
+        partial = self._review(lease, dropped)
+        self.assertEqual(partial["error_code"], "HASH_BINDING_REJECTED")
+
+        diff_path = lease.lease_record_path.parent / f"{lease.lease_id}.diff"
+        original = diff_path.read_text(encoding="utf-8")
+        diff_path.write_text(original + "\n# forged\n", encoding="utf-8")
+
+        def forged(endpoint, messages):
+            calls.append("should-not-run")
+            return self._accept(endpoint, messages)
+
+        forged_result = self._review(lease, forged)
+        self.assertEqual(forged_result["error_code"], "HASH_BINDING_REJECTED")
+        self.assertEqual(calls, ["reviewer", "reviewer", "reviewer"])
+        diff_path.write_text(original, encoding="utf-8")
+
+        def down(endpoint, messages):
+            calls.append(endpoint.role)
+            from stage_review import ReviewerUnavailable
+            raise ReviewerUnavailable("deepseek down")
+
+        unavailable = self._review(lease, down)
+        self.assertEqual(unavailable["error_code"], "REVIEWER_UNAVAILABLE")
+        self.assertNotIn("executor", calls)
+        self.assertFalse(unavailable["promoted"])
+
+        def spoof(endpoint, messages):
+            calls.append(endpoint.role)
+            return self._accept(endpoint, messages, reviewer_model=EXECUTOR.model, reviewer_host=EXECUTOR.hostname)
+
+        spoofed = self._review(lease, spoof)
+        self.assertEqual(spoofed["error_code"], "REVIEW_IDENTITY_UNBOUND")
+        self.assertFalse(spoofed["promoted"])
+
+        def accept(endpoint, messages):
+            calls.append(endpoint.role)
+            return self._accept(endpoint, messages)
+
+        promoted = self._review(lease, accept)
+        self.assertTrue(promoted["ok"], msg=promoted.get("failure_summary"))
+        self.assertTrue(promoted["promoted"])
+        self.assertTrue(promoted["frozen"])
+        self.assertEqual(set(promoted["bound_hashes"]), {
+            "candidate_tree_sha256", "diff_sha256", "test_report_sha256", "contract_slices_sha256",
+        })
+        self.assertEqual(_local_file_map(self.run_root / "candidate"), _local_file_map(lease.staging_dir))
+        self.assertNotEqual((self.run_root / "candidate" / "config.py").read_text(encoding="utf-8"), before)
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "frozen")
+        record = read_json(lease.lease_record_path.parent / f"{lease.lease_id}.review.json")
+        self.assertEqual(record["reviewer"]["model"], "deepseek-reasoner")
+        self.assertEqual(record["executor"]["model"], "kimi-k3.1-pro")
+        submission = read_json(lease.lease_record_path.parent / f"{lease.lease_id}.submission.json")
+        self.assertEqual(submission["stage_status"], "PROMOTED_FROZEN")
+        self.assertEqual(submission["pending_gates"], [])
+
+        follow = create_task_lease(
+            self.run_root,
+            task_id="task-all",
+            write_set=["config.py", "analysis.py", "extra.py"],
+            allow_overwrite=["config.py", "analysis.py"],
+            read_set=["config.py", "analysis.py"],
+        )
+        gateway = ExecutorToolGateway(follow, assets=self.assets, plan=self.plan)
+        with self.assertRaisesRegex(FreezeViolation, "Frozen path 'config.py'"):
+            gateway.dispatch("stage_write_file", {"path": "config.py", "content": "SUBJECTS = ()\n"})
+        current = gateway.dispatch("read_file", {"path": "analysis.py"})
+        with self.assertRaisesRegex(FreezeViolation, "Frozen path 'analysis.py'"):
+            gateway.dispatch("stage_edit_blocks", {
+                "path": "analysis.py",
+                "base_file_hash": current["file_hash"],
+                "edits": [{
+                    "start_line": 1,
+                    "end_line": 1,
+                    "old_text": '"""Reviewed analysis."""',
+                    "new_text": '"""Changed after freeze."""',
+                }],
+            })
+        created = gateway.dispatch("stage_write_file", {"path": "extra.py", "content": "EXTRA = 1\n"})
+        self.assertEqual(created["path"], "extra.py")
+        with self.assertRaisesRegex(FreezeViolation, "Frozen path 'analysis.py'"):
+            gateway.dispatch("stage_write_file", {"path": "analysis.py", "content": "x = 1\n"})
+
+        bypass = create_task_lease(
+            self.run_root,
+            task_id="task-follow",
+            write_set=["analysis.py"],
+            allow_overwrite=["analysis.py"],
+            read_set=["analysis.py"],
+        )
+        (bypass.staging_dir / "analysis.py").write_text("x = 1\n", encoding="utf-8")
+        rejected = ExecutorToolGateway(bypass, assets=self.assets, plan=self.plan).dispatch("submit_stage_patch", {})
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["error_code"], "FROZEN_PATH")
+        self.assertFalse(rejected["promoted"])
+
+    def test_delta7_confirmation_must_bind_the_asset_evidence(self):
+        lease = self._arm(not_testable=True)
+        calls = {"n": 0}
+
+        def blanket(endpoint, messages):
+            calls["n"] += 1
+            packet = json.loads(messages[-1]["content"])
+            self.assertEqual(
+                packet["not_testable_evidence"][0]["claim_id"],
+                "C2_cross_roi_consistency",
+            )
+            return self._accept(endpoint, messages, grade="partially", summary="One claim remains an objective boundary.")
+
+        blanket_result = self._review(lease, blanket)
+        self.assertEqual(blanket_result["error_code"], "DELTA7_UNBOUND_CLAIM")
+        self.assertFalse(blanket_result["promoted"])
+
+        def wrong_hash(endpoint, messages):
+            calls["n"] += 1
+            packet = json.loads(messages[-1]["content"])
+            confirmation = dict(packet["not_testable_evidence"][0])
+            confirmation["decision"] = "objective_data_boundary"
+            confirmation["evidence_sha256"] = "f" * 64
+            return self._accept(
+                endpoint, messages, grade="partially",
+                summary="Boundary noted without a matching asset hash.",
+                confirmations=[confirmation],
+            )
+
+        unbound = self._review(lease, wrong_hash)
+        self.assertEqual(unbound["error_code"], "DELTA7_UNBOUND_CLAIM")
+        self.assertFalse(unbound["promoted"])
+
+        def graded_fully(endpoint, messages):
+            calls["n"] += 1
+            packet = json.loads(messages[-1]["content"])
+            confirmation = dict(packet["not_testable_evidence"][0])
+            confirmation["decision"] = "objective_data_boundary"
+            return self._accept(
+                endpoint, messages, grade="fully",
+                summary="All claims were fully reproduced.",
+                confirmations=[confirmation],
+            )
+
+        fully = self._review(lease, graded_fully)
+        self.assertEqual(fully["error_code"], "REVIEW_CONTRACT_REJECTED")
+        self.assertFalse(fully["promoted"])
+
+        def technical(endpoint, messages):
+            calls["n"] += 1
+            packet = json.loads(messages[-1]["content"])
+            confirmation = dict(packet["not_testable_evidence"][0])
+            confirmation["decision"] = "implementation_error"
+            return self._accept(
+                endpoint, messages, grade="unclear",
+                summary="The staged code mishandles the response interface.",
+                confirmations=[confirmation],
+            )
+
+        failed = self._review(lease, technical)
+        self.assertEqual(failed["status"], "technical_failure")
+        self.assertFalse(failed["promoted"])
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+
+        def would_pass(endpoint, messages):
+            calls["n"] += 1
+            packet = json.loads(messages[-1]["content"])
+            confirmation = dict(packet["not_testable_evidence"][0])
+            confirmation["decision"] = "objective_data_boundary"
+            return self._accept(
+                endpoint, messages, grade="partially",
+                summary="Objective boundary confirmed.",
+                confirmations=[confirmation],
+            )
+
+        stuck = self._review(lease, would_pass)
+        self.assertEqual(stuck["status"], "technical_failure")
+        self.assertEqual(calls["n"], 4)
+        self.assertFalse((self.run_root / "candidate" / "analysis.py").exists())
+
+        lying = self._arm(not_testable=True, lie=True)
+
+        def agree(endpoint, messages):
+            packet = json.loads(messages[-1]["content"])
+            confirmation = dict(packet["not_testable_evidence"][0])
+            confirmation["decision"] = "objective_data_boundary"
+            return self._accept(
+                endpoint, messages, grade="partially",
+                summary="Reviewer agrees the asset is absent.",
+                confirmations=[confirmation],
+            )
+
+        lied = self._review(lying, agree)
+        self.assertEqual(lied["error_code"], "DELTA7_OBJECTIVE_EVIDENCE_FAILED")
+        self.assertFalse(lied["promoted"])
+
+        honest = self._arm(not_testable=True)
+
+        def confirm(endpoint, messages):
+            packet = json.loads(messages[-1]["content"])
+            confirmation = dict(packet["not_testable_evidence"][0])
+            confirmation["decision"] = "objective_data_boundary"
+            return self._accept(
+                endpoint, messages, grade="partially",
+                summary="The missing submillimeter asset is an objective boundary.",
+                confirmations=[confirmation],
+            )
+
+        accepted = self._review(honest, confirm)
+        self.assertTrue(accepted["ok"], msg=accepted.get("failure_summary"))
+        self.assertEqual(accepted["delta7"]["confirmed_claims"], ["C2_cross_roi_consistency"])
+        self.assertTrue(accepted["promoted"])
+        self.assertTrue(accepted["frozen"])
+
+    def test_technical_decision_classes_do_not_become_not_testable(self):
+        out = self.tmp / "out"
+        out.mkdir()
+        atomic_json(out / "not_testable_evidence.json", {
+            "claims": {
+                "C2_cross_roi_consistency": {
+                    "kind": "missing_asset_path",
+                    "asset": "laion",
+                    "target": "missing_7t_submillimeter/rois.npz",
+                }
+            }
+        })
+        rows = [
+            {"claim_id": "C1_high_level_encoding", "metric": "ffa1_mean_r", "value": "0.1"},
+            {"claim_id": "C2_cross_roi_consistency", "metric": "not_testable", "value": "boundary"},
+        ]
+        spec = read_json(out / "not_testable_evidence.json")["claims"]["C2_cross_roi_consistency"]
+        base = {
+            "claim_id": "C2_cross_roi_consistency",
+            "kind": spec["kind"],
+            "asset": spec["asset"],
+            "target": spec["target"],
+            "evidence_sha256": canonical_sha256(spec),
+        }
+        for decision in ("interface_error", "parse_failure", "contract_misread", "timeout", "guess"):
+            with self.subTest(decision=decision):
+                item = dict(base)
+                item["decision"] = decision
+                with self.assertRaises(Exception) as ctx:
+                    adjudicate_not_testable(
+                        rows=rows, out_dir=out, plan=self.plan, assets=self.assets,
+                        run_root=self.run_root, confirmations=[item],
+                    )
+                self.assertEqual(ctx.exception.error_code, "TECHNICAL_FAILURE")
+                self.assertEqual(ctx.exception.status, "technical_failure")
+
+    def test_crash_during_promotion_resumes_without_a_second_review(self):
+        lease = self._arm()
+        calls = {"n": 0}
+
+        def accept(endpoint, messages):
+            calls["n"] += 1
+            self.assertEqual(endpoint.role, "reviewer")
+            return self._accept(endpoint, messages)
+
+        with self.assertRaises(PromotionInterrupted):
+            self._review(lease, accept, fault_at="after_backed_up")
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+        self.assertFalse((self.run_root / "candidate").exists())
+
+        resumed = self._review(lease, accept)
+        self.assertTrue(resumed["ok"], msg=resumed.get("failure_summary"))
+        self.assertEqual(calls["n"], 1)
+        self.assertTrue(resumed["resumed"] or resumed["promoted"])
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "frozen")
+        self.assertTrue((self.run_root / "candidate" / "analysis.py").is_file())
+        self.assertIn("DEFAULT_ALPHA", (self.run_root / "candidate" / "config.py").read_text(encoding="utf-8"))
+        self.assertEqual(list(self.run_root.glob(".candidate-backup-*")), [])
+
+
+class CleanVerifyIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.run_root, self.bundle, self.plan = _seed_t04b_bundle_and_run(self.tmp)
+        self.assets = {"laion": self.bundle}
+
+    def test_promoted_tree_passes_existing_clean_verify_contract(self):
+        from stage_validation import (
+            LocalSubprocessRunner,
+            _load_reproduce_agent_module,
+            run_staged_full_experiment,
+        )
+
+        beads = open_host_beads(self.run_root, actor="host", backend="sqlite")
+        beads.import_initial_code_plan(self.plan, _task_plan(), actor="host")
+        session = prepare_scheduled_task_session(
+            self.run_root,
+            beads_store=beads,
+            task_id="task-all",
+            objective="Implement the encoding pipeline.",
+            dynamic_instruction="Stage analysis.py and reproduce.sh.",
+            read_set=["config.py", "inputs/laion/bundle_manifest.json"],
+            slice_specs=[
+                ("repo_contract", "symbol:load_metadata"),
+                ("plan", "claim:C1_high_level_encoding"),
+            ],
+            assets=self.assets,
+        )
+        gateway: ExecutorToolGateway = session["gateway"]
+        names = tuple(item["function"]["name"] for item in session["tools"])
+        self.assertEqual(names, MVP_TOOL_NAMES)
+        self.assertNotIn("read_validation_report", names)
+        self.assertIsInstance(session["beads_view"], BeadsReadOnlyView)
+        gateway.dispatch("stage_write_file", {"path": "analysis.py", "content": _compliant_full_analysis_py()})
+        gateway.dispatch(
+            "stage_write_file",
+            {"path": "reproduce.sh", "content": "#!/bin/bash\nset -euo pipefail\npython3 analysis.py \"$1\"\n"},
+        )
+        submitted = gateway.dispatch("submit_stage_patch", {})
+        self.assertTrue(submitted["ok"], msg=submitted.get("failure_summary"))
+        self.assertEqual(submitted["stage_status"], "VALIDATED_AWAITING_REVIEW")
+        self.assertFalse(submitted["promoted"])
+        self.assertFalse(submitted["frozen"])
+        self.assertTrue(submitted["ready_for_full"]["ready"])
+        self.assertEqual(beads.read_only_view().get_task("task-all")["status"], "in_progress")
+
+        seen = {}
+
+        def complete(endpoint, messages):
+            seen["endpoint"] = endpoint
+            seen["system"] = messages[0]["content"]
+            packet = json.loads(messages[-1]["content"])
+            seen["packet"] = packet
+            return {
+                "verdict": "PASS",
+                "grade": "fully",
+                "summary": "Planned encoding and control metrics were reproduced.",
+                "reviewer_host": endpoint.hostname,
+                "reviewer_model": endpoint.model,
+                "bound_hashes": packet["bound_hashes"],
+                "not_testable_confirmations": [],
+            }
+
+        reviewed = review_promote_and_freeze(
+            self.run_root,
+            session["lease"].lease_id,
+            executor=EXECUTOR,
+            reviewer=REVIEWER,
+            complete_fn=complete,
+            beads_store=beads,
+            assets=self.assets,
+            actor="host",
+        )
+        self.assertTrue(reviewed["ok"], msg=reviewed.get("failure_summary"))
+        self.assertEqual(seen["endpoint"].role, "reviewer")
+        self.assertIn("终审评级", seen["system"])
+        self.assertIn("analysis.py", seen["packet"]["diff_text"])
+        self.assertEqual(
+            (self.run_root / "candidate" / "analysis.py").read_text(encoding="utf-8"),
+            (session["lease"].staging_dir / "analysis.py").read_text(encoding="utf-8"),
+        )
+        report = read_json(session["lease"].lease_record_path.parent / f"{session['lease'].lease_id}.test_report.json")
+        full = run_staged_full_experiment(
+            run_root=self.run_root,
+            code_dir=self.run_root / "candidate",
+            check_out_dir=self.run_root / report["execution"]["out_dir"],
+            plan=self.plan,
+            assets=self.assets,
+        )
+        self.assertTrue(full["ok"])
+        self.assertGreaterEqual(len(full["rows"]), 4)
+
+        ra = _load_reproduce_agent_module()
+        run_obj = ra.Reproduction.__new__(ra.Reproduction)
+        run_obj.root = self.run_root
+        run_obj.code = self.run_root / "candidate"
+        run_obj.work = self.run_root / "execution"
+        run_obj.kimi = object()
+        run_obj.reviewer = object()
+        run_obj.final_checklist = ""
+        run_obj.retry_count = 0
+        run_obj.run_container = LocalSubprocessRunner(run_root=self.run_root, assets=self.assets)
+        run_obj.model = lambda _client, _msgs, **_kw: {
+            "content": json.dumps({
+                "verdict": "PASS",
+                "grade": "fully",
+                "summary": "All planned claims and controls reproduced cleanly.",
+            })
+        }
+        run_obj.clean_verify(self.plan, {"tests": []})
+        self.assertTrue((self.run_root / "completion.done.json").is_file())
+        self.assertEqual(read_json(self.run_root / "final_audit.json")["audit_scope"], ra.FINAL_AUDIT_SCOPE)
+        self.assertEqual(beads.read_only_view().get_task("task-all")["status"], "frozen")
