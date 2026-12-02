@@ -1298,6 +1298,57 @@ def verify_objective_not_testable_evidence(
     }
 
 
+def _verified_delta7_claim_ids(
+    run_root: Path | None,
+    out_dir: Path,
+    claim_ids: Sequence[str],
+    code_dir: Path,
+) -> set[str]:
+    """Claims whose host-verified Δ7 record still matches this tree and the on-disk asset evidence.
+
+    No record means nothing is confirmed, which is the T04-B behavior. A record counts only when
+    its decision, evidence hash, asset fields, and candidate-tree hash all still match.
+    """
+    if run_root is None or not claim_ids:
+        return set()
+    path = Path(run_root) / "execution" / "delta7_confirmations.json"
+    if not path.is_file():
+        return set()
+    try:
+        document = read_json(path)
+    except (OSError, ValueError):
+        return set()
+    stored = document.get("claims") if isinstance(document, dict) else None
+    if not isinstance(stored, dict):
+        return set()
+    evidence: dict = {}
+    evidence_path = Path(out_dir) / "not_testable_evidence.json"
+    if evidence_path.is_file():
+        try:
+            raw = read_json(evidence_path)
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict) and isinstance(raw.get("claims"), dict):
+            evidence = raw["claims"]
+    tree_hash = canonical_sha256(_local_file_map(Path(code_dir)))
+    covered: set[str] = set()
+    for claim_id in claim_ids:
+        item = stored.get(claim_id)
+        spec = evidence.get(claim_id)
+        if not isinstance(item, dict) or not isinstance(spec, dict):
+            continue
+        if item.get("decision") != "objective_data_boundary":
+            continue
+        if item.get("candidate_tree_sha256") != tree_hash:
+            continue
+        if item.get("evidence_sha256") != canonical_sha256(spec):
+            continue
+        if any(item.get(field) != spec.get(field) for field in ("kind", "asset", "target")):
+            continue
+        covered.add(claim_id)
+    return covered
+
+
 def evaluate_ready_for_full(
     *,
     code_dir: Path,
@@ -1396,10 +1447,15 @@ def evaluate_ready_for_full(
         if not nt_audit["objective_evidence_verified"]:
             blocking.extend(nt_audit["issues"])
         if nt_audit["requires_t04c_deepseek_review"]:
-            blocking.append(
-                f"Claims {nt_audit['claims']} use not_testable; objective evidence checked, "
-                "awaiting T04-C DeepSeek independent review confirmation (Δ7)"
+            covered = _verified_delta7_claim_ids(
+                run_root, out_dir, nt_audit["claims"], code_dir,
             )
+            pending = [claim_id for claim_id in nt_audit["claims"] if claim_id not in covered]
+            if pending:
+                blocking.append(
+                    f"Claims {pending} use not_testable; objective evidence checked, "
+                    "awaiting T04-C DeepSeek independent review confirmation (Δ7)"
+                )
 
     return {
         "ready": len(blocking) == 0,

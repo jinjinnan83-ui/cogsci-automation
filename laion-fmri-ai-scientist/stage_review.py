@@ -30,6 +30,7 @@ from stage_validation import (
     _load_reproduce_agent_module,
     _local_file_map,
     compute_task_contract_slices_hash,
+    evaluate_ready_for_full,
     verify_objective_not_testable_evidence,
     verify_submission_evidence_hashes,
 )
@@ -926,6 +927,86 @@ def _task_checks(beads_store: HostBeadsStore, task_id: str) -> list[str]:
     return list((task.get("metadata") or {}).get("checks") or [])
 
 
+def _delta7_confirmation_path(run_root: Path) -> Path:
+    return run_root / "execution" / "delta7_confirmations.json"
+
+
+def publish_verified_delta7(
+    run_root: Path,
+    *,
+    out_dir: Path,
+    claim_ids: Sequence[str],
+    candidate_tree_sha256: str,
+    lease_id: str,
+) -> None:
+    """Persist claim-bound Δ7 confirmations for `evaluate_ready_for_full` to read.
+
+    Only claims that already passed `adjudicate_not_testable` are written. The record repeats
+    the evidence hash and the reviewed tree hash so a later full-experiment check can reject
+    a stale or rewritten file.
+    """
+    if not claim_ids:
+        return
+    records = {item["claim_id"]: item for item in _evidence_records(out_dir, claim_ids)}
+    path = _delta7_confirmation_path(run_root)
+    document = {"version": 1, "claims": {}}
+    if path.is_file():
+        current = read_json(path)
+        if isinstance(current, dict) and isinstance(current.get("claims"), dict):
+            document["claims"] = dict(current["claims"])
+    for claim_id in claim_ids:
+        record = records.get(claim_id)
+        if record is None:
+            raise ReviewRejected("DELTA7_UNBOUND_CLAIM", f"Claim {claim_id} has no evidence record to publish")
+        document["claims"][claim_id] = {
+            "claim_id": claim_id,
+            "decision": "objective_data_boundary",
+            "kind": record.get("kind"),
+            "asset": record.get("asset"),
+            "target": record.get("target"),
+            "evidence_sha256": record.get("evidence_sha256"),
+            "candidate_tree_sha256": candidate_tree_sha256,
+            "lease_id": lease_id,
+        }
+    atomic_json(path, document)
+
+
+def _require_ready_for_full(
+    root: Path,
+    sub: Mapping[str, object],
+    code_dir: Path,
+    assets: Mapping[str, Path],
+    delta7: Mapping[str, object],
+    candidate_tree_sha256: str,
+    lease_id: str,
+) -> dict:
+    """Review PASS does not promote a smoke-only tree. Re-read the T04-B full gate after Δ7 publication."""
+    report = read_json(_leases_dir(root) / str(sub["test_report_artifact"]))
+    out_dir = root / report["execution"]["out_dir"]
+    if delta7.get("accepted") and delta7.get("confirmed_claims"):
+        publish_verified_delta7(
+            root,
+            out_dir=out_dir,
+            claim_ids=list(delta7["confirmed_claims"]),
+            candidate_tree_sha256=candidate_tree_sha256,
+            lease_id=lease_id,
+        )
+    ready = evaluate_ready_for_full(
+        code_dir=code_dir,
+        out_dir=out_dir,
+        plan=read_json(root / "plan.locked.json"),
+        assets=assets,
+        run_root=root,
+    )
+    if not ready["ready"]:
+        raise ReviewRejected(
+            "NOT_READY_FOR_FULL",
+            "Review PASS is not acceptance; ready_for_full is false: "
+            + "; ".join(ready["blocking_reasons"]),
+        )
+    return ready
+
+
 def _touched_hashes(candidate_dir: Path, sub: Mapping[str, object]) -> dict[str, str]:
     live = _local_file_map(candidate_dir)
     names = sorted(set(sub.get("added_files") or []) | set(sub.get("modified_files") or []))
@@ -1092,6 +1173,21 @@ def review_promote_and_freeze(
             else:
                 delta7 = prior.get("delta7") or {}
 
+            code_for_ready = (
+                staging_dir
+                if _tree_hash(staging_dir) == four["candidate_tree_sha256"]
+                else candidate_dir
+            )
+            ready = _require_ready_for_full(
+                root,
+                sub,
+                code_for_ready,
+                norm_assets,
+                delta7 if isinstance(delta7, dict) else {},
+                four["candidate_tree_sha256"],
+                lease_id,
+            )
+
             promoted = _promote_unlocked(
                 run_root=root,
                 candidate_dir=candidate_dir,
@@ -1129,6 +1225,7 @@ def review_promote_and_freeze(
                     "bound_hashes": four,
                     "task_id": task_id,
                     "delta7": delta7,
+                    "ready_for_full": ready,
                     "promotion_state": "committed",
                     "resumed": promoted.get("resumed", False),
                 },

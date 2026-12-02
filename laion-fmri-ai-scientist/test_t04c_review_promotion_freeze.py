@@ -37,6 +37,25 @@ from test_t04b_validation_and_guards import _compliant_full_analysis_py, _seed_t
 EXECUTOR = ModelEndpoint(role="executor", hostname="api.moonshot.cn", model="kimi-k3.1-pro")
 REVIEWER = ModelEndpoint(role="reviewer", hostname="api.deepseek.com", model="deepseek-reasoner")
 
+_READY_ANALYSIS = """from primitives import holm_adjust, paired_inference, record_analysis_check, structured_permutation
+
+marker = "image-count"
+record_analysis_check("asset_inventory_and_feature_provenance", len(marker) == 11)
+record_analysis_check("metadata_and_feature_alignment", len(marker) > 0)
+record_analysis_check("outer_split_disjoint_paired", len(marker) != 1)
+paired_inference([0.2, 0.3], [0.1, 0.05])
+structured_permutation([[0.1, 0.2]], [[0.05, 0.1]])
+holm_adjust([0.2, 0.4])
+"""
+
+_SMOKE_ONLY_ANALYSIS = """from primitives import record_analysis_check
+
+marker = "image-count"
+record_analysis_check("asset_inventory_and_feature_provenance", len(marker) == 11)
+record_analysis_check("metadata_and_feature_alignment", len(marker) > 0)
+record_analysis_check("outer_split_disjoint_paired", len(marker) != 1)
+"""
+
 
 def _task_plan() -> dict:
     return {
@@ -300,7 +319,7 @@ class ReviewPromotionTests(unittest.TestCase):
         self.beads.import_initial_code_plan(self.plan, _task_plan(), actor="host")
         self.beads.transition_task("task-all", "in_progress", actor="host")
 
-    def _arm(self, *, not_testable: bool = False, lie: bool = False):
+    def _arm(self, *, not_testable: bool = False, lie: bool = False, smoke_only: bool = False):
         lease = create_task_lease(
             self.run_root,
             task_id="task-all",
@@ -310,7 +329,8 @@ class ReviewPromotionTests(unittest.TestCase):
         )
         config = lease.staging_dir / "config.py"
         config.write_text(config.read_text(encoding="utf-8") + "DEFAULT_ALPHA = 0.05\n", encoding="utf-8")
-        (lease.staging_dir / "analysis.py").write_text('"""Reviewed analysis."""\n', encoding="utf-8")
+        source = _SMOKE_ONLY_ANALYSIS if smoke_only else _READY_ANALYSIS
+        (lease.staging_dir / "analysis.py").write_text(source, encoding="utf-8")
         added = ["analysis.py"]
         modified = ["config.py"]
         touched = sorted(set(added) | set(modified))
@@ -332,6 +352,9 @@ class ReviewPromotionTests(unittest.TestCase):
             writer.writerow(["C1_high_level_encoding", "v1v_mean_r", "0.050000"])
             if not_testable:
                 writer.writerow(["C2_cross_roi_consistency", "not_testable", "Objective asset boundary"])
+            else:
+                writer.writerow(["C2_cross_roi_consistency", "profile_perm_r", "0.200000"])
+                writer.writerow(["C2_cross_roi_consistency", "eba_mean_r", "0.150000"])
         if not_testable:
             target = (
                 "stimuli/task-images_metadata.csv"
@@ -552,6 +575,56 @@ class ReviewPromotionTests(unittest.TestCase):
         self.assertFalse(rejected["ok"])
         self.assertEqual(rejected["error_code"], "FROZEN_PATH")
         self.assertFalse(rejected["promoted"])
+
+    def test_smoke_only_pass_does_not_promote_or_freeze(self):
+        from stage_validation import evaluate_ready_for_full
+
+        lease = self._arm(smoke_only=True)
+        before = (self.run_root / "candidate" / "config.py").read_text(encoding="utf-8")
+
+        def accept(endpoint, messages):
+            return self._accept(endpoint, messages)
+
+        refused = self._review(lease, accept)
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["error_code"], "NOT_READY_FOR_FULL")
+        self.assertFalse(refused["promoted"])
+        self.assertFalse(refused["frozen"])
+        for name in ("paired_inference", "holm_adjust", "structured_permutation"):
+            self.assertIn(name, refused["failure_summary"])
+        self.assertEqual((self.run_root / "candidate" / "config.py").read_text(encoding="utf-8"), before)
+        self.assertFalse((self.run_root / "candidate" / "analysis.py").exists())
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+
+        confirmed = self._arm(smoke_only=True, not_testable=True)
+
+        def confirm(endpoint, messages):
+            packet = json.loads(messages[-1]["content"])
+            item = dict(packet["not_testable_evidence"][0])
+            item["decision"] = "objective_data_boundary"
+            return self._accept(
+                endpoint, messages, grade="partially",
+                summary="Objective boundary confirmed, but the statistics are still missing.",
+                confirmations=[item],
+            )
+
+        still = self._review(confirmed, confirm)
+        self.assertEqual(still["error_code"], "NOT_READY_FOR_FULL")
+        self.assertFalse(still["promoted"])
+        self.assertFalse(still["frozen"])
+        self.assertIn("paired_inference", still["failure_summary"])
+        self.assertNotIn("awaiting T04-C", still["failure_summary"])
+        report = read_json(confirmed.lease_record_path.parent / f"{confirmed.lease_id}.test_report.json")
+        live = evaluate_ready_for_full(
+            code_dir=confirmed.staging_dir,
+            out_dir=self.run_root / report["execution"]["out_dir"],
+            plan=self.plan,
+            assets=self.assets,
+            run_root=self.run_root,
+        )
+        self.assertFalse(live["ready"])
+        self.assertNotIn("awaiting T04-C", " ".join(live["blocking_reasons"]))
+        self.assertIn("paired_inference", " ".join(live["blocking_reasons"]))
 
     def test_delta7_confirmation_must_bind_the_asset_evidence(self):
         lease = self._arm(not_testable=True)
@@ -842,4 +915,90 @@ class CleanVerifyIntegrationTests(unittest.TestCase):
         run_obj.clean_verify(self.plan, {"tests": []})
         self.assertTrue((self.run_root / "completion.done.json").is_file())
         self.assertEqual(read_json(self.run_root / "final_audit.json")["audit_scope"], ra.FINAL_AUDIT_SCOPE)
+        self.assertEqual(beads.read_only_view().get_task("task-all")["status"], "frozen")
+
+    def test_confirmed_not_testable_clears_the_existing_full_gate(self):
+        from stage_validation import evaluate_ready_for_full, run_staged_full_experiment
+
+        beads = open_host_beads(self.run_root, actor="host", backend="sqlite")
+        beads.import_initial_code_plan(self.plan, _task_plan(), actor="host")
+        session = prepare_scheduled_task_session(
+            self.run_root,
+            beads_store=beads,
+            task_id="task-all",
+            objective="Report the missing asset honestly.",
+            dynamic_instruction="Stage the not_testable boundary.",
+            read_set=["config.py", "inputs/laion/bundle_manifest.json"],
+            slice_specs=[("plan", "claim:C2_cross_roi_consistency")],
+            assets=self.assets,
+        )
+        gateway: ExecutorToolGateway = session["gateway"]
+        honest = _compliant_full_analysis_py(include_c2=False, include_stats=True).replace(
+            "    w.writerows(rows)",
+            "    rows.append(('C2_cross_roi_consistency', 'not_testable', 'Objective asset boundary'))\n"
+            "    w.writerows(rows)",
+        )
+        honest += (
+            "import json\n"
+            "(out_dir / 'not_testable_evidence.json').write_text(json.dumps({"
+            "'claims': {'C2_cross_roi_consistency': {'kind': 'missing_asset_path', "
+            "'asset': 'laion', 'target': 'missing_7t_submillimeter/rois.npz'}}}), encoding='utf-8')\n"
+        )
+        gateway.dispatch("stage_write_file", {"path": "analysis.py", "content": honest})
+        gateway.dispatch(
+            "stage_write_file",
+            {"path": "reproduce.sh", "content": "#!/bin/bash\nset -euo pipefail\npython3 analysis.py \"$1\"\n"},
+        )
+        submitted = gateway.dispatch("submit_stage_patch", {})
+        self.assertTrue(submitted["ok"], msg=submitted.get("failure_summary"))
+        self.assertFalse(submitted["ready_for_full"]["ready"])
+        self.assertIn("awaiting T04-C", " ".join(submitted["ready_for_full"]["blocking_reasons"]))
+
+        def complete(endpoint, messages):
+            packet = json.loads(messages[-1]["content"])
+            item = dict(packet["not_testable_evidence"][0])
+            item["decision"] = "objective_data_boundary"
+            return {
+                "verdict": "PASS",
+                "grade": "partially",
+                "summary": "One claim is an objective data boundary.",
+                "reviewer_host": endpoint.hostname,
+                "reviewer_model": endpoint.model,
+                "bound_hashes": packet["bound_hashes"],
+                "not_testable_confirmations": [item],
+            }
+
+        reviewed = review_promote_and_freeze(
+            self.run_root,
+            session["lease"].lease_id,
+            executor=EXECUTOR,
+            reviewer=REVIEWER,
+            complete_fn=complete,
+            beads_store=beads,
+            assets=self.assets,
+            actor="host",
+        )
+        self.assertTrue(reviewed["ok"], msg=reviewed.get("failure_summary"))
+        self.assertTrue(reviewed["promoted"])
+        self.assertTrue(reviewed["frozen"])
+        self.assertTrue(reviewed["ready_for_full"]["ready"])
+        self.assertNotIn("awaiting T04-C", " ".join(reviewed["ready_for_full"]["blocking_reasons"]))
+        report = read_json(session["lease"].lease_record_path.parent / f"{session['lease'].lease_id}.test_report.json")
+        check_out = self.run_root / report["execution"]["out_dir"]
+        live = evaluate_ready_for_full(
+            code_dir=self.run_root / "candidate",
+            out_dir=check_out,
+            plan=self.plan,
+            assets=self.assets,
+            run_root=self.run_root,
+        )
+        self.assertTrue(live["ready"], msg=live["blocking_reasons"])
+        full = run_staged_full_experiment(
+            run_root=self.run_root,
+            code_dir=self.run_root / "candidate",
+            check_out_dir=check_out,
+            plan=self.plan,
+            assets=self.assets,
+        )
+        self.assertTrue(full["ok"], msg=full)
         self.assertEqual(beads.read_only_view().get_task("task-all")["status"], "frozen")
