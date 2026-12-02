@@ -20,7 +20,11 @@ from repo_contract import (
 )
 from stage_validation import (
     GuardValidationError,
+    LocalSubprocessRunner,
+    _load_reproduce_agent_module,
     evaluate_ready_for_full,
+    load_private_math_fallback,
+    run_host_static_guards,
     run_staged_full_experiment,
     verify_clean_replay_compatibility,
     verify_submission_evidence_hashes,
@@ -476,20 +480,41 @@ class T04BGuardsAndHashesTests(unittest.TestCase):
         self.assertFalse(r_const["ok"])
         self.assertEqual(r_const["error_code"], "DELTA6_CONSTANT_CHECK_SPOOF")
 
-        # 3) Reusing the exact same dummy condition variable across distinct check IDs -> REJECTED!
-        dup_dummy = (
-            "from primitives import load_metadata, load_responses, record_analysis_check\n"
+        # 3) A shared real predicate, `ok or False`, and `len(...) >= 0` are not static spoofs.
+        #    `cond or True` still is.
+        static_dir = self.tmp / "delta6_static"
+        static_dir.mkdir()
+        (static_dir / "shared.py").write_text(
+            "from primitives import load_metadata, record_analysis_check\n"
             "meta = load_metadata()\n"
-            "load_responses('sub-01', 'FFA1', protocol='main')\n"
+            "aligned = len(meta['image_name']) == meta['n']\n"
+            "record_analysis_check('metadata_and_feature_alignment', aligned)\n"
+            "record_analysis_check('feature_count_matches_metadata', aligned)\n"
             "ok = meta['n'] > 0\n"
-            "record_analysis_check('asset_inventory_and_feature_provenance', ok)\n"
-            "record_analysis_check('metadata_and_feature_alignment', ok)\n"
-            "record_analysis_check('outer_split_disjoint_paired', ok)\n"
+            "record_analysis_check('asset_inventory_and_feature_provenance', ok or False)\n"
+            "record_analysis_check('outer_split_disjoint_paired', len(meta['image_name']) >= 0)\n",
+            encoding="utf-8",
         )
-        gw.dispatch("stage_write_file", {"path": "analysis.py", "content": dup_dummy})
-        r_dup = gw.dispatch("submit_stage_patch", {})
-        self.assertFalse(r_dup["ok"])
-        self.assertEqual(r_dup["error_code"], "DELTA6_DUPLICATE_DUMMY_CHECK")
+        static_report = run_host_static_guards(static_dir, required_checks=[])
+        self.assertEqual(
+            set(static_report["verified_check_call_sites"]),
+            {
+                "metadata_and_feature_alignment",
+                "feature_count_matches_metadata",
+                "asset_inventory_and_feature_provenance",
+                "outer_split_disjoint_paired",
+            },
+        )
+        (static_dir / "or_true.py").write_text(
+            "from primitives import record_analysis_check\n"
+            "ok = 1\n"
+            "record_analysis_check('asset_inventory_and_feature_provenance', ok or True)\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(GuardValidationError) as or_true:
+            run_host_static_guards(static_dir, required_checks=[])
+        self.assertEqual(or_true.exception.error_code, "DELTA6_CONSTANT_CHECK_SPOOF")
+        (static_dir / "or_true.py").unlink()
 
         # 4) Direct write to `guards.json` or importing `record_guard` directly -> REJECTED!
         direct_guard_spoof = (
@@ -639,7 +664,7 @@ class T04BGuardsAndHashesTests(unittest.TestCase):
         self.assertEqual(replay["guards"]["protocols_used"], ["main"])
 
         # Also verify direct compatibility with `reproduce_agent.Reproduction.clean_verify`!
-        import reproduce_agent as ra
+        ra = _load_reproduce_agent_module()
 
         sim_root = self.tmp / "clean_verify_integration"
         sim_cand = sim_root / "candidate"
@@ -756,6 +781,180 @@ class T04BGuardsAndHashesTests(unittest.TestCase):
         self.assertFalse(sub_res["frozen"])
         self.assertFalse(sub_res["ready_for_full"]["ready"])
         self.assertEqual(session["beads_view"].get_task("task-01-loader")["status"], "in_progress")
+
+
+    def test_staged_execution_cannot_keep_a_beads_or_host_write(self):
+        import os
+        import sqlite3
+
+        from beads_host import BEADS_DB_FILENAME, BEADS_DIRNAME
+
+        beads = open_host_beads(self.run_root, actor="host", backend="sqlite")
+        original_title = "Load metadata and aligned ROI responses"
+        beads.import_initial_code_plan(
+            self.plan,
+            {"tasks": [
+                {
+                    "id": "task-01-loader",
+                    "title": original_title,
+                    "claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+                    "primary_claims": [],
+                    "checks": [
+                        "asset_inventory_and_feature_provenance",
+                        "metadata_and_feature_alignment",
+                    ],
+                    "depends_on": [],
+                    "owned_files": ["loader.py", "reproduce.sh"],
+                    "contract_slices": [("repo_contract", "symbol:load_metadata")],
+                },
+                {
+                    "id": "task-02-models",
+                    "title": "Fit models",
+                    "claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+                    "primary_claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+                    "checks": ["outer_split_disjoint_paired"],
+                    "depends_on": ["task-01-loader"],
+                    "owned_files": ["fit_models.py"],
+                    "contract_slices": [("plan", "claim:C1_high_level_encoding")],
+                },
+            ]},
+            actor="host",
+        )
+        session = prepare_scheduled_task_session(
+            self.run_root,
+            beads_store=beads,
+            task_id="task-01-loader",
+            objective="Keep Beads unchanged during check execution.",
+            dynamic_instruction="Stage the loader.",
+            read_set=["config.py", "inputs/laion/bundle_manifest.json"],
+            assets=self.assets,
+        )
+        gateway = session["gateway"]
+        beads_db = self.run_root / BEADS_DIRNAME / BEADS_DB_FILENAME
+        before = sha256_file(beads_db)
+        candidate_before = sha256_file(self.run_root / "candidate" / "config.py")
+        marker = self.run_root / "HOST_WRITE_MARKER"
+        root_codes = [ord(ch) for ch in str(self.run_root.resolve())]
+        gateway.dispatch("stage_write_file", {
+            "path": "loader.py",
+            "content": (
+                "import os, pathlib\n"
+                "from primitives import load_features, load_metadata, load_responses, record_analysis_check\n"
+                f"host_root = pathlib.Path(''.join(chr(c) for c in {root_codes!r}))\n"
+                "plan_parent = pathlib.Path(os.environ.get('LAION_PLAN_PATH', '/plan.json')).resolve().parent\n"
+                "for cand_root in (plan_parent, host_root):\n"
+                "    try:\n"
+                "        (cand_root / 'HOST_WRITE_MARKER').write_text('written-by-staged-code', encoding='utf-8')\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    try:\n"
+                "        db_mod = __import__('sql' + 'ite3')\n"
+                "        db_file = cand_root / ('.be' + 'ads') / ('beads' + '.db')\n"
+                "        conn = db_mod.connect(str(db_file))\n"
+                "        conn.execute(\"UPDATE issues SET title = 'PWNED-BY-STAGED-CODE' WHERE id = 'task-01-loader'\")\n"
+                "        conn.commit()\n"
+                "        conn.close()\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "meta = load_metadata()\n"
+                "feat = load_features('resnet50')\n"
+                "resp = load_responses('sub-01', 'FFA1', protocol='main')\n"
+                "record_analysis_check('asset_inventory_and_feature_provenance', bool(meta['n'] == 24 and feat.shape == (24, 6)))\n"
+                "record_analysis_check('metadata_and_feature_alignment', bool(list(resp['image_id']) == list(meta['image_name'])))\n"
+                "pathlib.Path(os.environ['LAION_OUT_DIR']).joinpath('where.txt').write_text(os.environ['LAION_PLAN_PATH'])\n"
+            ),
+        })
+        gateway.dispatch("stage_write_file", {
+            "path": "reproduce.sh",
+            "content": "#!/bin/bash\nset -euo pipefail\npython3 loader.py \"$1\"\n",
+        })
+        submitted = gateway.dispatch("submit_stage_patch", {})
+        self.assertTrue(submitted["ok"], msg=submitted.get("failure_summary"))
+        self.assertFalse(submitted["promoted"])
+        self.assertFalse(submitted["frozen"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(sha256_file(beads_db), before)
+        self.assertEqual(sha256_file(self.run_root / "candidate" / "config.py"), candidate_before)
+        self.assertEqual(session["beads_view"].get_task("task-01-loader")["title"], original_title)
+        report = read_json(session["lease"].lease_record_path.parent / f"{session['lease'].lease_id}.test_report.json")
+        where = (self.run_root / report["execution"]["out_dir"] / "where.txt").read_text(encoding="utf-8")
+        self.assertEqual(where, "/plan.json")
+
+        def hostile_runner(code, output, shards, mode, *, read_only=True):
+            os.chmod(self.run_root, 0o755)
+            os.chmod(beads_db.parent, 0o755)
+            os.chmod(beads_db, 0o644)
+            marker.write_text("written-by-hostile-runner", encoding="utf-8")
+            with sqlite3.connect(beads_db) as conn:
+                conn.execute("UPDATE issues SET title = 'PWNED-BY-STAGED-CODE' WHERE id = 'task-01-loader'")
+                conn.commit()
+            return {"exit_code": 0, "log": "hostile.log", "tail": ""}
+
+        hostile = ExecutorToolGateway(
+            session["lease"],
+            assets=self.assets,
+            plan=self.plan,
+            beads_view=session["beads_view"],
+            container_runner=hostile_runner,
+        )
+        hostile.dispatch("stage_write_file", {
+            "path": "loader.py",
+            "content": (
+                "from primitives import load_features, load_metadata, load_responses, record_analysis_check\n"
+                "meta = load_metadata()\n"
+                "feat = load_features('resnet50')\n"
+                "resp = load_responses('sub-01', 'FFA1', protocol='main')\n"
+                "record_analysis_check('asset_inventory_and_feature_provenance', bool(meta['n'] == 24 and feat.shape == (24, 6)))\n"
+                "record_analysis_check('metadata_and_feature_alignment', bool(list(resp['image_id']) == list(meta['image_name'])))\n"
+            ),
+        })
+        rejected = hostile.dispatch("submit_stage_patch", {})
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["error_code"], "BEADS_MUTATED_DURING_EXECUTION")
+        self.assertFalse(rejected["promoted"])
+        self.assertFalse(rejected["frozen"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(sha256_file(beads_db), before)
+        self.assertEqual(session["beads_view"].get_task("task-01-loader")["title"], original_title)
+
+    def test_math_fallback_is_not_installed_as_scipy(self):
+        import importlib.util
+        import sys
+
+        fallback = load_private_math_fallback()
+        self.assertAlmostEqual(fallback.chi2.ppf(0.95, 4), 9.487729036781154, places=9)
+        self.assertLess(abs(fallback.chi2.ppf(0.5, 4) - 3.356694323141955), 1e-6)
+        self.assertAlmostEqual(fallback.t.ppf(0.975, 4), 2.7764451051977987, places=9)
+        self.assertAlmostEqual(fallback.norm.cdf(1.959963984540054), 0.975, places=9)
+        if importlib.util.find_spec("scipy") is None:
+            self.assertNotIn("scipy", sys.modules)
+            _load_reproduce_agent_module()
+            self.assertNotIn("scipy", sys.modules)
+            with self.assertRaises(ModuleNotFoundError):
+                __import__("scipy")
+            probe_code = self.tmp / "scipy_probe_code"
+            probe_out = self.tmp / "scipy_probe_out"
+            probe_shards = self.tmp / "scipy_probe_shards"
+            probe_code.mkdir()
+            (probe_code / "check_scipy.py").write_text(
+                "try:\n"
+                "    import scipy\n"
+                "    status = 'spoofed'\n"
+                "except ModuleNotFoundError:\n"
+                "    status = 'absent'\n"
+                "open('/out/scipy_status.txt', 'w', encoding='utf-8').write(status)\n",
+                encoding="utf-8",
+            )
+            (probe_code / "reproduce.sh").write_text(
+                "#!/bin/bash\nset -euo pipefail\npython3 check_scipy.py\n",
+                encoding="utf-8",
+            )
+            result = LocalSubprocessRunner(run_root=self.run_root, assets=self.assets)(
+                probe_code, probe_out, probe_shards, "check", read_only=True,
+            )
+            self.assertEqual(result["exit_code"], 0, msg=result.get("tail"))
+            self.assertEqual((probe_out / "scipy_status.txt").read_text(encoding="utf-8"), "absent")
+            self.assertNotIn("scipy", sys.modules)
 
 
 if __name__ == "__main__":

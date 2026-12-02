@@ -8,11 +8,13 @@ Implements ONLY the T04-B gate:
    - `ast.parse` on all `.py` files and `bash -n` on all `.sh` files,
    - `reproduce_agent.check_no_raw_data_io` + supplemental anti-bypass checks,
    - `beads_host.check_no_beads_access`,
-   - Δ6 anti-batch `record_analysis_check` source audit (requiring literal check IDs and
-     distinct, non-constant runtime boolean predicates; blocking loops over `plan["checks"]`,
-     constant `True` / tautologies, direct `record_guard` calls, and direct `guards.json` writes).
-3. Real test execution reusing `reproduce_agent.verify_guards` and `reproduce_agent.load_results`
-   (compatible with `Reproduction.run_container` and `Reproduction.clean_verify`):
+   - Δ6 anti-batch `record_analysis_check` source audit (literal check IDs; blocking loops
+     over `plan["checks"]`, literal `True`, tautologies such as `cond or True` / `1 == 1` /
+     `x == x`, direct `record_guard` calls, and direct `guards.json` writes). Shared real
+     predicates and `ok or False` stay allowed.
+3. Real test execution inside the same mount view as `Reproduction.run_container`
+   (`/code`, `/out`, `/shards`, `/support/primitives.py`, `/inputs/<asset>`, `/plan.json`),
+   reusing `reproduce_agent.verify_guards` and `reproduce_agent.load_results`:
    - `run_check(full=False)` success is NEVER treated as proof of full-experiment completeness;
    - `evaluate_ready_for_full` and `run_staged_full_experiment` enforce full claim/metric
      coverage (or objectively host-verified `not_testable` asset absence, marked as still
@@ -26,14 +28,11 @@ from __future__ import annotations
 import ast
 import copy
 import difflib
-import importlib.machinery
 import importlib.util
-import math
 import os
 import re
+import shlex
 import shutil
-import site
-import stat
 import subprocess
 import sys
 import tempfile
@@ -42,7 +41,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
-from beads_host import check_no_beads_access, sanitize_model_env
+from beads_host import BEADS_DIRNAME, check_no_beads_access
 from repo_contract import (
     PROMPT_MANIFEST_FILENAME,
     REPO_CONTRACT_FILENAME,
@@ -56,7 +55,18 @@ from repo_contract import (
 
 DEFAULT_TEST_TIMEOUT_SECONDS = 60
 
-_SCIPY_SHIM_SOURCE = '''"""Minimal stdlib Student-t/normal fallback used ONLY when host Python lacks scipy."""
+_SCIPY_IMPORT_BLOCK = (
+    "from scipy.integrate import quad\n"
+    "from scipy.optimize import brentq\n"
+    "from scipy.stats import chi2, norm, t"
+)
+_PRIVATE_MATH_IMPORT = "from _primitives_math_fallback import brentq, chi2, norm, quad, t"
+
+# Private helper. Never registered as sys.modules["scipy"] and never written as a scipy package.
+_PRIVATE_MATH_SOURCE = '''"""Student-t, normal, chi-square, Simpson quad, and bisection root finder.
+
+Used only when the target interpreter has no real scipy. Not a scipy module.
+"""
 import math
 
 def _t_cdf_scalar(x: float, df: int) -> float:
@@ -122,6 +132,48 @@ class _Norm:
     def sf(x):
         return 0.5 * math.erfc(float(x) / math.sqrt(2.0))
 
+def _reg_gamma_p(a, z):
+    """Regularized lower incomplete gamma P(a, z)."""
+    if a <= 0.0:
+        raise ValueError("shape a must be positive")
+    if z <= 0.0:
+        return 0.0
+    log_pre = -z + a * math.log(z) - math.lgamma(a)
+    if z < a + 1.0:
+        term = 1.0 / a
+        acc = term
+        k = 1.0
+        for _ in range(2000):
+            term *= z / (a + k)
+            acc += term
+            if abs(term) <= abs(acc) * 1e-16:
+                break
+            k += 1.0
+        p = acc * math.exp(log_pre) if log_pre > -745.0 else 0.0
+        return min(1.0, max(0.0, p))
+    tiny = 1e-300
+    b = z + 1.0 - a
+    c = 1.0 / tiny
+    d = 1.0 / b
+    h = d
+    for i in range(1, 2000):
+        an = -i * (i - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < tiny:
+            d = tiny
+        c = b + an / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) <= 1e-15:
+            break
+    q = h * math.exp(log_pre) if log_pre > -745.0 else 0.0
+    q = min(1.0, max(0.0, q))
+    return min(1.0, max(0.0, 1.0 - q))
+
 class _Chi2:
     @staticmethod
     def pdf(x, df):
@@ -132,12 +184,32 @@ class _Chi2:
         return math.exp((k2 - 1.0) * math.log(xv) - 0.5 * xv - k2 * math.log(2.0) - math.lgamma(k2))
 
     @staticmethod
+    def cdf(x, df):
+        xv = float(x)
+        if xv <= 0.0:
+            return 0.0
+        return _reg_gamma_p(0.5 * float(df), 0.5 * xv)
+
+    @staticmethod
     def ppf(q, df):
         p = float(q)
-        lo, hi = 0.0, max(float(df) * 4.0, 16.0)
-        while hi < 1e6 and _Chi2.pdf(hi, df) > 1e-16:
+        k = float(df)
+        if p <= 0.0:
+            return 0.0
+        if p >= 1.0:
+            return float("inf")
+        lo, hi = 0.0, max(k, 1.0)
+        while _Chi2.cdf(hi, k) < p:
             hi *= 2.0
-        return hi * p
+            if hi > 1e12:
+                break
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            if _Chi2.cdf(mid, k) < p:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
 
 def quad(func, a, b):
     n = 256
@@ -167,54 +239,75 @@ chi2 = _Chi2()
 '''
 
 
-_HOST_HAS_REAL_SCIPY = importlib.util.find_spec("scipy") is not None
+_CACHED_RA_MODULE: object | None = None
 
 
-def _install_inprocess_scipy_fallback_if_missing() -> None:
-    if _HOST_HAS_REAL_SCIPY or "scipy" in sys.modules:
-        return
-    ns: dict[str, object] = {}
-    exec(_SCIPY_SHIM_SOURCE, ns)  # noqa: S102
-    scipy_mod = types.ModuleType("scipy")
-    scipy_mod.__spec__ = importlib.machinery.ModuleSpec("scipy", loader=None, is_package=True)
-    scipy_mod.__path__ = []  # type: ignore[attr-defined]
-    integrate_mod = types.ModuleType("scipy.integrate")
-    integrate_mod.__spec__ = importlib.machinery.ModuleSpec("scipy.integrate", loader=None)
-    optimize_mod = types.ModuleType("scipy.optimize")
-    optimize_mod.__spec__ = importlib.machinery.ModuleSpec("scipy.optimize", loader=None)
-    stats_mod = types.ModuleType("scipy.stats")
-    stats_mod.__spec__ = importlib.machinery.ModuleSpec("scipy.stats", loader=None)
-    integrate_mod.quad = ns["quad"]  # type: ignore[attr-defined]
-    optimize_mod.brentq = ns["brentq"]  # type: ignore[attr-defined]
-    stats_mod.t = ns["t"]  # type: ignore[attr-defined]
-    stats_mod.norm = ns["norm"]  # type: ignore[attr-defined]
-    stats_mod.chi2 = ns["chi2"]  # type: ignore[attr-defined]
-    scipy_mod.integrate = integrate_mod  # type: ignore[attr-defined]
-    scipy_mod.optimize = optimize_mod  # type: ignore[attr-defined]
-    scipy_mod.stats = stats_mod  # type: ignore[attr-defined]
-    sys.modules["scipy"] = scipy_mod
-    sys.modules["scipy.integrate"] = integrate_mod
-    sys.modules["scipy.optimize"] = optimize_mod
-    sys.modules["scipy.stats"] = stats_mod
+def load_private_math_fallback() -> types.ModuleType:
+    """Load the math helper as a private module. Does not touch sys.modules['scipy']."""
+    module = types.ModuleType("_primitives_math_fallback")
+    exec(compile(_PRIVATE_MATH_SOURCE, "<_primitives_math_fallback>", "exec"), module.__dict__)  # noqa: S102
+    return module
+
+
+def _patch_primitives_source(source: str, replacement: str) -> str:
+    if _SCIPY_IMPORT_BLOCK not in source:
+        raise RuntimeError("primitives.py no longer has the expected scipy import block")
+    return source.replace(_SCIPY_IMPORT_BLOCK, replacement, 1)
 
 
 def _load_reproduce_agent_module():
-    """Import existing `reproduce_agent` validators without rewriting a second guard/result system."""
+    """Load reproduce_agent validators.
+
+    Real scipy is imported normally when it is installed. Otherwise primitives and
+    reproduce_agent are compiled into private modules backed by load_private_math_fallback().
+    sys.modules['scipy'] is never inserted or replaced.
+    """
+    global _CACHED_RA_MODULE
+    if _CACHED_RA_MODULE is not None:
+        return _CACHED_RA_MODULE
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    _install_inprocess_scipy_fallback_if_missing()
-    import reproduce_agent as ra
-    return ra
+    if importlib.util.find_spec("scipy") is not None:
+        import reproduce_agent as ra
+        _CACHED_RA_MODULE = ra
+        return ra
 
+    fallback = load_private_math_fallback()
+    prim_path = ROOT / "primitives.py"
+    prim_src = _patch_primitives_source(
+        prim_path.read_text(encoding="utf-8"),
+        "quad, brentq, chi2, norm, t = _HOST_FALLBACK.quad, _HOST_FALLBACK.brentq, "
+        "_HOST_FALLBACK.chi2, _HOST_FALLBACK.norm, _HOST_FALLBACK.t",
+    )
+    prim_mod = types.ModuleType("_private_primitives")
+    prim_mod.__file__ = str(prim_path)
+    prim_mod.__dict__["_HOST_FALLBACK"] = fallback
+    exec(compile(prim_src, str(prim_path), "exec"), prim_mod.__dict__)  # noqa: S102
 
-def _write_scipy_shim_tree(shim_root: Path) -> None:
-    pkg = shim_root / "scipy"
-    pkg.mkdir(parents=True, exist_ok=True)
-    (pkg / "_shim.py").write_text(_SCIPY_SHIM_SOURCE, encoding="utf-8")
-    (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "integrate.py").write_text("from ._shim import quad\n", encoding="utf-8")
-    (pkg / "optimize.py").write_text("from ._shim import brentq\n", encoding="utf-8")
-    (pkg / "stats.py").write_text("from ._shim import chi2, norm, t\n", encoding="utf-8")
+    ra_path = ROOT / "reproduce_agent.py"
+    ra_tree = ast.parse(ra_path.read_text(encoding="utf-8"), filename=str(ra_path))
+    new_body: list[ast.stmt] = []
+    for stmt in ra_tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "primitives":
+            for alias in stmt.names:
+                new_body.append(ast.Assign(
+                    targets=[ast.Name(id=alias.asname or alias.name, ctx=ast.Store())],
+                    value=ast.Attribute(
+                        value=ast.Name(id="_PRIVATE_PRIMITIVES", ctx=ast.Load()),
+                        attr=alias.name,
+                        ctx=ast.Load(),
+                    ),
+                ))
+        else:
+            new_body.append(stmt)
+    ra_tree.body = new_body
+    ast.fix_missing_locations(ra_tree)
+    ra_mod = types.ModuleType("_private_reproduce_agent")
+    ra_mod.__file__ = str(ra_path)
+    ra_mod.__dict__["_PRIVATE_PRIMITIVES"] = prim_mod
+    exec(compile(ra_tree, str(ra_path), "exec"), ra_mod.__dict__)  # noqa: S102
+    _CACHED_RA_MODULE = ra_mod
+    return ra_mod
 
 
 def _local_file_map(root: Path) -> dict[str, str]:
@@ -264,42 +357,94 @@ def validate_python_and_shell_syntax(code_dir: Path | str) -> dict:
     return {"py_files": py_files, "sh_files": sh_files}
 
 
-def _is_constant_or_tautological_expr(
-    node: ast.AST,
-    const_vars: Mapping[str, bool],
-) -> bool:
-    """Return True if `node` is a constant, trivial tautology (`or True`, `1 == 1`), or constant-only var."""
+def _static_truth(node: ast.AST, const_vars: Mapping[str, bool | None]) -> bool | None:
+    """Return True/False when `node` is a known constant, else None.
+
+    `cond or True` is True. `cond or False` is None when `cond` is dynamic.
+    `len(x) >= 0` stays None: it is not folded here.
+    """
     if isinstance(node, ast.Constant):
-        return True
+        return bool(node.value)
     if isinstance(node, ast.Name):
-        # Unassigned globals like `True` are ast.Constant in Py3.8+, while local `ok = True` is tracked in const_vars.
-        return const_vars.get(node.id, False)
-    if isinstance(node, ast.UnaryOp):
-        return _is_constant_or_tautological_expr(node.operand, const_vars)
+        if node.id in const_vars:
+            return const_vars[node.id]
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _static_truth(node.operand, const_vars)
+        return None if inner is None else (not inner)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _static_truth(node.operand, const_vars)
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id == "bool" and len(node.args) == 1 and not node.keywords:
-            return _is_constant_or_tautological_expr(node.args[0], const_vars)
-        return False
+            return _static_truth(node.args[0], const_vars)
+        return None
     if isinstance(node, ast.BoolOp):
+        parts = [_static_truth(value, const_vars) for value in node.values]
         if isinstance(node.op, ast.Or):
-            # Any constant/tautological operand inside `or` (e.g. `real_cond or True`) can force True!
-            return any(_is_constant_or_tautological_expr(v, const_vars) for v in node.values)
-        return all(_is_constant_or_tautological_expr(v, const_vars) for v in node.values)
-    if isinstance(node, ast.Compare):
-        operands = [node.left, *node.comparators]
-        if all(_is_constant_or_tautological_expr(op, const_vars) for op in operands):
+            if any(part is True for part in parts):
+                return True
+            if all(part is False for part in parts):
+                return False
+            return None
+        if any(part is False for part in parts):
+            return False
+        if all(part is True for part in parts):
             return True
-        dumps = [ast.dump(op) for op in operands]
-        if len(set(dumps)) < len(dumps):
-            # e.g. `x == x` or `a <= a`
-            return True
-        return False
+        return None
+    if isinstance(node, ast.Compare) and len(node.ops) == len(node.comparators):
+        if len(node.ops) == 1 and ast.dump(node.left) == ast.dump(node.comparators[0]):
+            op = node.ops[0]
+            if isinstance(op, (ast.Eq, ast.LtE, ast.GtE, ast.Is)):
+                return True
+            if isinstance(op, (ast.NotEq, ast.Lt, ast.Gt, ast.IsNot)):
+                return False
+        literals: list[object] = []
+        for item in (node.left, *node.comparators):
+            if isinstance(item, ast.Constant) and not isinstance(item.value, (dict, list, set)):
+                literals.append(item.value)
+            else:
+                return None
+        held = True
+        for op, left, right in zip(node.ops, literals, literals[1:]):
+            if isinstance(op, ast.Eq):
+                held = left == right
+            elif isinstance(op, ast.NotEq):
+                held = left != right
+            elif isinstance(op, ast.Lt):
+                held = left < right  # type: ignore[operator]
+            elif isinstance(op, ast.LtE):
+                held = left <= right  # type: ignore[operator]
+            elif isinstance(op, ast.Gt):
+                held = left > right  # type: ignore[operator]
+            elif isinstance(op, ast.GtE):
+                held = left >= right  # type: ignore[operator]
+            else:
+                return None
+            if not held:
+                return False
+        return True
     if isinstance(node, ast.IfExp):
-        return (
-            _is_constant_or_tautological_expr(node.body, const_vars)
-            and _is_constant_or_tautological_expr(node.orelse, const_vars)
-        )
-    return False
+        test = _static_truth(node.test, const_vars)
+        if test is True:
+            return _static_truth(node.body, const_vars)
+        if test is False:
+            return _static_truth(node.orelse, const_vars)
+        body = _static_truth(node.body, const_vars)
+        other = _static_truth(node.orelse, const_vars)
+        if body is True and other is True:
+            return True
+        if body is False and other is False:
+            return False
+        return None
+    return None
+
+
+def _is_constant_or_tautological_expr(
+    node: ast.AST,
+    const_vars: Mapping[str, bool | None],
+) -> bool:
+    """Return True when `node` is a constant or a tautology such as `cond or True` or `x == x`."""
+    return _static_truth(node, const_vars) is not None
 
 
 def _audit_scope_statements(
@@ -309,12 +454,10 @@ def _audit_scope_statements(
     rac_names: set[str],
     prim_aliases: set[str],
     recorded_sites: dict[str, list[str]],
-    inherited_const_vars: Mapping[str, bool] | None = None,
+    inherited_const_vars: Mapping[str, bool | None] | None = None,
 ) -> None:
-    """Walk statements in order, tracking variable constancy/assignments and auditing `record_analysis_check`."""
-    const_vars: dict[str, bool] = dict(inherited_const_vars or {})
-    var_expr_sig: dict[str, str] = {}
-    seen_predicates_in_scope: dict[str, str] = {}
+    """Walk statements in order, tracking constant assignments and auditing `record_analysis_check`."""
+    const_vars: dict[str, bool | None] = dict(inherited_const_vars or {})
 
     def _is_rac_call(call: ast.Call) -> bool:
         if isinstance(call.func, ast.Name) and call.func.id in rac_names:
@@ -365,19 +508,6 @@ def _audit_scope_statements(
             )
 
         check_id = check_node.value.strip()
-        if isinstance(passed_node, ast.Name) and passed_node.id in var_expr_sig:
-            pred_sig = f"var:{passed_node.id}={var_expr_sig[passed_node.id]}"
-        else:
-            pred_sig = f"expr:{ast.dump(passed_node)}"
-
-        prev_check = seen_predicates_in_scope.get(pred_sig)
-        if prev_check is not None and prev_check != check_id:
-            raise GuardValidationError(
-                "DELTA6_DUPLICATE_DUMMY_CHECK",
-                f"{rel_file}:{call.lineno} check {check_id!r} reuses the exact same predicate as {prev_check!r}; "
-                "each planned check must verify its own condition",
-            )
-        seen_predicates_in_scope[pred_sig] = check_id
         recorded_sites.setdefault(check_id, []).append(f"{rel_file}:{call.lineno}")
 
     for stmt in stmts:
@@ -414,8 +544,7 @@ def _audit_scope_statements(
                         )
 
         if isinstance(stmt, ast.Assign):
-            is_const = _is_constant_or_tautological_expr(stmt.value, const_vars)
-            val_sig = ast.dump(stmt.value)
+            truth = _static_truth(stmt.value, const_vars)
             for tgt in stmt.targets:
                 if isinstance(tgt, ast.Name):
                     if tgt.id in rac_names:
@@ -423,20 +552,15 @@ def _audit_scope_statements(
                             "DELTA6_BATCH_CHECK_SPOOF",
                             f"{rel_file}:{stmt.lineno} aliasing record_analysis_check to {tgt.id!r} is forbidden",
                         )
-                    const_vars[tgt.id] = is_const
-                    var_expr_sig[tgt.id] = f"{stmt.lineno}:{val_sig}"
+                    const_vars[tgt.id] = truth
                 elif isinstance(tgt, (ast.Tuple, ast.List)):
                     for elt in tgt.elts:
                         if isinstance(elt, ast.Name):
-                            const_vars[elt.id] = is_const
-                            var_expr_sig[elt.id] = f"{stmt.lineno}:{val_sig}"
+                            const_vars[elt.id] = truth
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-            const_vars[stmt.target.id] = _is_constant_or_tautological_expr(stmt.value, const_vars)
-            var_expr_sig[stmt.target.id] = f"{stmt.lineno}:{ast.dump(stmt.value)}"
+            const_vars[stmt.target.id] = _static_truth(stmt.value, const_vars)
         elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
-            if not _is_constant_or_tautological_expr(stmt.value, const_vars):
-                const_vars[stmt.target.id] = False
-            var_expr_sig[stmt.target.id] = f"{stmt.lineno}:aug:{ast.dump(stmt.value)}"
+            const_vars[stmt.target.id] = None
 
         # Check calls at current statement level (excluding nested FunctionDef/ClassDef already handled,
         # and recursing into If/For/While/With/Try blocks conservatively).
@@ -469,14 +593,12 @@ def _audit_scope_statements(
                         recorded_sites=recorded_sites,
                         inherited_const_vars=const_vars,
                     )
-                    # Any variable assigned non-constant inside a branch/loop is no longer guaranteed constant.
                     for inner_node in ast.walk(ast.Module(body=list(block), type_ignores=[])):
                         if isinstance(inner_node, ast.Assign):
-                            if not _is_constant_or_tautological_expr(inner_node.value, const_vars):
+                            if _static_truth(inner_node.value, const_vars) is None:
                                 for t in inner_node.targets:
                                     if isinstance(t, ast.Name):
-                                        const_vars[t.id] = False
-                                        var_expr_sig[t.id] = f"branch:{inner_node.lineno}:{ast.dump(inner_node.value)}"
+                                        const_vars[t.id] = None
         else:
             for node in ast.walk(stmt):
                 if isinstance(node, ast.Call) and _is_rac_call(node):
@@ -715,8 +837,229 @@ def compute_task_contract_slices_hash(
     return matched, canonical_sha256(matched)
 
 
+class _RunRootWriteGuard:
+    """Restore run_root files outside the execution output dirs if a runner mutates them.
+
+    The default mount namespace cannot see this tree. A custom runner still runs on the
+    host, so submit records a digest and puts the bytes back when they change.
+    """
+
+    def __init__(self, run_root: Path, allowed_dirs: Sequence[Path]) -> None:
+        self.run_root = Path(run_root).resolve()
+        self.allowed = tuple(Path(path).resolve() for path in allowed_dirs)
+        self._files: dict[str, bytes] = {}
+        self._dirs: set[str] = set()
+        self._links: dict[str, str] = {}
+
+    def _allowed(self, path: Path) -> bool:
+        resolved = path.resolve() if not path.is_symlink() else path.parent.resolve() / path.name
+        return any(resolved == allowed or resolved.is_relative_to(allowed) for allowed in self.allowed)
+
+    def _capture(self) -> None:
+        self._files.clear()
+        self._dirs.clear()
+        self._links.clear()
+        if not self.run_root.exists():
+            return
+        for path in self.run_root.rglob("*"):
+            if self._allowed(path):
+                continue
+            rel = path.relative_to(self.run_root).as_posix()
+            if path.is_symlink():
+                self._links[rel] = os.readlink(path)
+            elif path.is_file():
+                self._files[rel] = path.read_bytes()
+            elif path.is_dir():
+                self._dirs.add(rel)
+
+    def _dirty(self) -> bool:
+        live_files: dict[str, bytes] = {}
+        live_dirs: set[str] = set()
+        live_links: dict[str, str] = {}
+        if self.run_root.exists():
+            for path in self.run_root.rglob("*"):
+                if self._allowed(path):
+                    continue
+                rel = path.relative_to(self.run_root).as_posix()
+                if path.is_symlink():
+                    live_links[rel] = os.readlink(path)
+                elif path.is_file():
+                    live_files[rel] = path.read_bytes()
+                elif path.is_dir():
+                    live_dirs.add(rel)
+        self._live = (live_files, live_dirs, live_links)
+        return live_files != self._files or live_dirs != self._dirs or live_links != self._links
+
+    def _rollback(self) -> None:
+        live_files, live_dirs, live_links = self._live
+        for rel in sorted(set(live_files) | set(live_links) - set(self._files) - set(self._links), reverse=True):
+            target = self.run_root / rel
+            if target.is_symlink() or target.is_file():
+                target.unlink(missing_ok=True)
+        for rel in sorted(live_dirs - self._dirs, reverse=True):
+            target = self.run_root / rel
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+        for rel in sorted(self._dirs):
+            (self.run_root / rel).mkdir(parents=True, exist_ok=True)
+        for rel, payload in self._files.items():
+            target = self.run_root / rel
+            if target.is_symlink():
+                target.unlink()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.is_file() or target.read_bytes() != payload:
+                target.write_bytes(payload)
+        for rel, dest in self._links.items():
+            target = self.run_root / rel
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            target.symlink_to(dest)
+
+    def __enter__(self) -> "_RunRootWriteGuard":
+        self._capture()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if not self._dirty():
+            return False
+        beads_changed = any(
+            rel == BEADS_DIRNAME or rel.startswith(f"{BEADS_DIRNAME}/")
+            for rel in set(self._live[0]) ^ set(self._files)
+        ) or any(
+            (rel == BEADS_DIRNAME or rel.startswith(f"{BEADS_DIRNAME}/")) and self._live[0].get(rel) != payload
+            for rel, payload in self._files.items()
+        )
+        self._rollback()
+        if exc_type is not None:
+            return False
+        if beads_changed:
+            raise GuardValidationError(
+                "BEADS_MUTATED_DURING_EXECUTION",
+                "Staged execution changed .beads; the bytes were restored and the submission was rejected",
+            )
+        raise GuardValidationError(
+            "HOST_RUN_ROOT_MUTATED",
+            "Staged execution changed host files outside /out and /shards; those writes were removed",
+        )
+
+
+def _guarded_runner_call(
+    run_root: Path,
+    allowed_dirs: Sequence[Path],
+    runner: Callable[..., dict],
+    code: Path,
+    output: Path,
+    shards: Path,
+    mode: str,
+) -> dict:
+    with _RunRootWriteGuard(run_root, allowed_dirs):
+        return runner(code, output, shards, mode, read_only=True)
+
+
+def _target_has_scipy(python_executable: str) -> bool:
+    cached = getattr(_target_has_scipy, "_cache", None)
+    if isinstance(cached, dict) and python_executable in cached:
+        return cached[python_executable]
+    proc = subprocess.run(
+        [python_executable, "-c", "import scipy"],
+        capture_output=True,
+        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=10,
+    )
+    found = proc.returncode == 0
+    cache = cached if isinstance(cached, dict) else {}
+    cache[python_executable] = found
+    _target_has_scipy._cache = cache  # type: ignore[attr-defined]
+    return found
+
+
+def _mount_view_script(
+    *,
+    root: Path,
+    code_copy: Path,
+    output: Path,
+    shards: Path,
+    support: Path,
+    plan_path: Path,
+    mounted: Mapping[str, Path],
+    mode: str,
+    read_only: bool,
+) -> str:
+    """Shell that bind-mounts the run_container view and chroots into it."""
+    q = lambda value: shlex.quote(str(value))
+    lines = ["set -eu", f"root={q(root)}", 'mount --bind "$root" "$root"']
+    for system in ("/usr", "/lib", "/lib64", "/bin", "/etc"):
+        lines.append(
+            f'if [ -e {q(system)} ]; then mkdir -p "$root"{system}; '
+            f'mount --bind {q(system)} "$root"{system}; '
+            f'mount -o remount,bind,ro "$root"{system} || true; fi'
+        )
+    lines.append(
+        'mkdir -p "$root/dev" "$root/tmp" "$root/proc" "$root/code" "$root/out" '
+        '"$root/shards" "$root/support" "$root/inputs"'
+    )
+    lines.append('mount -t tmpfs -o mode=1777 tmpfs "$root/tmp"')
+    lines.append('mkdir -p "$root/tmp/mpl"')
+    lines.append(
+        'for node in null zero urandom; do : > "$root/dev/$node"; '
+        'mount --bind "/dev/$node" "$root/dev/$node"; done'
+    )
+    lines.append('mount -t proc proc "$root/proc"')
+    lines.append(f'mount --bind {q(code_copy)} "$root/code"')
+    if read_only:
+        lines.append('mount -o remount,bind,ro "$root/code"')
+    lines.append(f'mount --bind {q(output)} "$root/out"')
+    lines.append(f'mount --bind {q(shards)} "$root/shards"')
+    for path in sorted(support.iterdir()):
+        if not path.is_file():
+            continue
+        lines.append(f': > "$root/support/{path.name}"')
+        lines.append(f'mount --bind {q(path)} "$root/support/{path.name}"')
+        lines.append(f'mount -o remount,bind,ro "$root/support/{path.name}"')
+    for key, asset in sorted(mounted.items()):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+            raise GuardValidationError("SANDBOX_UNAVAILABLE", f"Asset name {key!r} cannot be mounted")
+        if asset.is_file():
+            lines.append(f': > "$root/inputs/{key}"')
+        else:
+            lines.append(f'mkdir -p "$root/inputs/{key}"')
+        lines.append(f'mount --bind {q(asset)} "$root/inputs/{key}"')
+        lines.append(f'mount -o remount,bind,ro "$root/inputs/{key}"')
+    lines.append(': > "$root/plan.json"')
+    lines.append(f'mount --bind {q(plan_path)} "$root/plan.json"')
+    lines.append('mount -o remount,bind,ro "$root/plan.json"')
+    lines.append('mount -o remount,bind,ro "$root"')
+    lines.extend([
+        "export PATH=/usr/bin:/bin",
+        "export HOME=/tmp",
+        "export TMPDIR=/tmp",
+        "export MPLCONFIGDIR=/tmp/mpl",
+        "export PYTHONDONTWRITEBYTECODE=1",
+        "export PYTHONPATH=/support",
+        "export LAION_GUARDS_PATH=/out/guards.json",
+        "export LAION_SHARDS_DIR=/shards",
+        "export LAION_OUT_DIR=/out",
+        "export OUTPUT=/out",
+        "export LAION_PLAN_PATH=/plan.json",
+    ])
+    for key in ("laion", "laion_main"):
+        if key in mounted:
+            lines.append(f"export LAION_DATA_ROOT=/inputs/{key}")
+            break
+    for key in sorted(mounted):
+        lines.append(f"export LAION_INPUT_{key.upper()}=/inputs/{key}")
+    lines.append(f'/usr/sbin/chroot "$root" /bin/bash -c {q(f"cd /code && exec bash reproduce.sh {mode}")}')
+    return "\n".join(lines) + "\n"
+
+
 class LocalSubprocessRunner:
-    """Host local subprocess runner matching `Reproduction.run_container` signature and contract."""
+    """Run `bash reproduce.sh` inside the mount view used by `Reproduction.run_container`.
+
+    The process is entered with `unshare` (user, mount, pid) and `chroot`. It sees
+    `/code`, `/out`, `/shards`, `/support/primitives.py`, `/inputs/<asset>`, and
+    `/plan.json`, plus a read-only system tree (`/usr`, `/bin`, `/lib`, `/etc`).
+    The host run directory and repository are not mounted. There is no unsandboxed fallback.
+    """
 
     def __init__(
         self,
@@ -753,88 +1096,66 @@ class LocalSubprocessRunner:
             if access.get(name) and (name != "brain" or uses_brain)
         }
 
+        if shutil.which("unshare") is None:
+            raise GuardValidationError(
+                "SANDBOX_UNAVAILABLE",
+                "unshare is required to run staged code in the run_container mount view",
+            )
         logs_dir = self.run_root / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
+        output.mkdir(parents=True, exist_ok=True)
+        shards.mkdir(parents=True, exist_ok=True)
         run_name = f"stage-{mode}-{uuid.uuid4().hex[:12]}"
         log_path = logs_dir / f"{run_name}.log"
 
-        with tempfile.TemporaryDirectory() as tmp_str:
+        with tempfile.TemporaryDirectory(prefix="laion-mount-") as tmp_str:
             tmp_dir = Path(tmp_str)
-            ro_code = tmp_dir / "code"
-            shutil.copytree(code, ro_code, symlinks=False)
-            before_map = _local_file_map(ro_code)
-
-            if read_only:
-                for p in sorted(ro_code.rglob("*"), reverse=True):
-                    os.chmod(p, stat.S_IRUSR | stat.S_IXUSR if p.is_dir() else stat.S_IRUSR)
-                os.chmod(ro_code, stat.S_IRUSR | stat.S_IXUSR)
-
-            py_bin_dir = tmp_dir / "pybin"
-            py_bin_dir.mkdir()
-            for alias_name in ("python", "python3"):
-                wrapper = py_bin_dir / alias_name
-                wrapper.write_text(
-                    f'#!/bin/sh\nexec "{self.python_executable}" "$@"\n',
+            code_copy = tmp_dir / "code"
+            shutil.copytree(code, code_copy, symlinks=False)
+            before_map = _local_file_map(code_copy)
+            support = tmp_dir / "support"
+            support.mkdir()
+            prim_src = (ROOT / "primitives.py").read_text(encoding="utf-8")
+            has_scipy = _target_has_scipy(self.python_executable)
+            if has_scipy:
+                (support / "primitives.py").write_text(prim_src, encoding="utf-8")
+            else:
+                (support / "_primitives_math_fallback.py").write_text(_PRIVATE_MATH_SOURCE, encoding="utf-8")
+                (support / "primitives.py").write_text(
+                    _patch_primitives_source(prim_src, _PRIVATE_MATH_IMPORT),
                     encoding="utf-8",
                 )
-                os.chmod(wrapper, stat.S_IRWXU)
-
-            py_paths = [str(ROOT)]
-            user_site = site.getusersitepackages()
-            if isinstance(user_site, str) and Path(user_site).is_dir():
-                py_paths.append(user_site)
-
-            probe_env = {**sanitize_model_env(), "PYTHONPATH": os.pathsep.join(py_paths)}
-            probe_scipy = subprocess.run(
-                [self.python_executable, "-c", "import scipy"],
-                capture_output=True,
-                env=probe_env,
-                timeout=10,
+            root = tmp_dir / "root"
+            root.mkdir()
+            script = _mount_view_script(
+                root=root,
+                code_copy=code_copy,
+                output=output,
+                shards=shards,
+                support=support,
+                plan_path=plan_path,
+                mounted=mounted,
+                mode=mode,
+                read_only=read_only,
             )
-            if probe_scipy.returncode != 0:
-                shim_dir = tmp_dir / "scipy_shim"
-                _write_scipy_shim_tree(shim_dir)
-                py_paths.append(str(shim_dir))
-
-            base_env = sanitize_model_env()
-            clean_env = {
-                "PATH": f"{py_bin_dir}:{base_env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
-                "HOME": str(tmp_dir / "home"),
-                "MPLCONFIGDIR": str(tmp_dir / "mpl"),
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "PYTHONPATH": os.pathsep.join(py_paths),
-                "LAION_GUARDS_PATH": str(output / "guards.json"),
-                "LAION_SHARDS_DIR": str(shards),
-                "LAION_OUT_DIR": str(output),
-                "OUTPUT": str(output),
-                "LAION_PLAN_PATH": str(plan_path),
-            }
-            (tmp_dir / "home").mkdir()
-            (tmp_dir / "mpl").mkdir()
-
-            laion_key = next((k for k in ("laion", "laion_main") if k in mounted), None)
-            if laion_key is not None:
-                clean_env["LAION_DATA_ROOT"] = str(mounted[laion_key])
-            for key, mpath in mounted.items():
-                clean_env[f"LAION_INPUT_{key.upper()}"] = str(mpath)
-
             try:
                 with log_path.open("wb") as handle:
                     proc = subprocess.run(
-                        ["bash", "reproduce.sh", mode],
-                        cwd=ro_code,
+                        [
+                            "unshare", "--user", "--map-root-user", "--mount",
+                            "--propagation", "private", "--pid", "--fork", "--kill-child",
+                            "bash", "-c", script,
+                        ],
                         stdout=handle,
-                        stderr=handle,
-                        env=clean_env,
+                        stderr=subprocess.STDOUT,
                         timeout=self.timeout_seconds,
                     )
-            finally:
-                if read_only and ro_code.exists():
-                    os.chmod(ro_code, stat.S_IRWXU)
-                    for p in ro_code.rglob("*"):
-                        os.chmod(p, stat.S_IRWXU if p.is_dir() else (stat.S_IRUSR | stat.S_IWUSR))
-
-            after_map = _local_file_map(ro_code)
+            except subprocess.TimeoutExpired as exc:
+                raise GuardValidationError(
+                    "TEST_EXECUTION_FAILED",
+                    f"Staged {mode} execution exceeded {self.timeout_seconds}s",
+                ) from exc
+            after_map = _local_file_map(code_copy)
             if after_map != before_map:
                 raise GuardValidationError(
                     "CODE_TREE_MUTATED_DURING_TEST",
@@ -1140,8 +1461,12 @@ def validate_and_test_staged_tree(
     shards_dir.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / f"check-{code_short}-{uuid.uuid4().hex[:6]}"
     out_dir.mkdir(parents=True, exist_ok=False)
+    logs_dir = Path(run_root).resolve() / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
 
-    exec_result = runner(staging_dir, out_dir, shards_dir, "check", read_only=True)
+    exec_result = _guarded_runner_call(
+        Path(run_root), (out_dir, shards_dir, logs_dir), runner, staging_dir, out_dir, shards_dir, "check",
+    )
 
     # Verify neither staging_dir nor stable candidate_dir changed during test execution.
     if canonical_sha256(_local_file_map(staging_dir)) != staged_tree_hash:
@@ -1336,7 +1661,12 @@ def run_staged_full_experiment(
         assets=norm_assets,
         timeout_seconds=timeout_seconds,
     )
-    result = runner(resolved_code, full_out_dir, shards_dir, "full", read_only=True)
+    logs_dir = resolved_root / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    result = _guarded_runner_call(
+        resolved_root, (full_out_dir, shards_dir, logs_dir), runner,
+        resolved_code, full_out_dir, shards_dir, "full",
+    )
     if canonical_sha256(_local_file_map(resolved_code)) != code_tree_hash:
         raise GuardValidationError("CODE_TREE_MUTATED", "Code tree changed during full experiment")
     if result.get("exit_code") != 0:
@@ -1409,7 +1739,12 @@ def verify_clean_replay_compatibility(
         assets=norm_assets,
         timeout_seconds=timeout_seconds,
     )
-    result = runner(replay_copy, out_dir, clean_shards, "full", read_only=True)
+    logs_dir = resolved_root / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    result = _guarded_runner_call(
+        resolved_root, (out_dir, clean_shards, logs_dir, replay_copy), runner,
+        replay_copy, out_dir, clean_shards, "full",
+    )
     if result.get("exit_code") != 0:
         raise RuntimeError(f"Independent replay failed ({result.get('log')}): {str(result.get('tail', ''))[-600:]}")
 

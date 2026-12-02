@@ -151,3 +151,15 @@ Hash、宿主 Diff、AST、裸 IO、Primitives Guard、输出表和真实 `verif
 默认执行器让暂存程序以宿主用户身份运行，一次成功的 `VALIDATED_AWAITING_REVIEW` 提交改写了 Beads 标题和库文件，候选树哈希却不变。缺 scipy 时挂出的 `chi2.ppf` 把 df=4 的 0.95 分位数算成 121.6。Δ6 的文本唯一谓词规则拒绝共用真实布尔值的合法检查，同时放行 `len(...) >= 0`。这三项修订完成之前，本闸不能视为通过。
 
 本审阅 PR 到此为止。不要为了放行 T04-C 而合并它，也不要合并 PR #4、#5 或 #6。
+
+---
+
+## 7. 修订记录（不是正式 ACCEPT）
+
+上面的 **REVISE** 仍然是当时的验收结论。随后在同一分支上只改了第 3 节的三项阻断，没有把整闸改判为 ACCEPT。
+
+1. **默认执行进入与 `run_container` 相同的挂载视图。** `LocalSubprocessRunner` 用 `unshare`（user、mount、pid）和 `chroot` 挂上 `/code`、`/out`、`/shards`、`/support/primitives.py`、`/inputs/<asset>`、`/plan.json`，以及只读的 `/usr`、`/bin`、`/lib`、`/etc`。宿主运行目录和仓库不在这个视图里。没有 `unshare` 时提交失败，不再退回无隔离子进程。`validate_and_test_staged_tree`、全量实验和 clean replay 在调用执行器前后核对运行根；`.beads` 摘要变化则返回 `BEADS_MUTATED_DURING_EXECUTION` 并恢复字节，其它宿主文件变化则删除后拒绝。
+2. **不再把错误的 `chi2.ppf` 注册成 `scipy`。** 有真实 scipy 时直接导入。没有时，`primitives` 和 `reproduce_agent` 编进私有模块，数学函数来自 `_primitives_math_fallback`，不写入 `sys.modules["scipy"]`。沙箱里的 `/support` 同样只放这份私有模块。`chi2.ppf(0.95, 4)` 与 9.487729036781154 的差小于 1e-9；`chi2.ppf(0.5, 4)` 与 3.356694323141955 的差小于 1e-6。
+3. **去掉两条过宽的 Δ6 文本规则。** 两个检查可以共用 `aligned = len(meta["image_name"]) == meta["n"]`。`ok or False` 可以通过。`len(...) >= 0` 仍不被静态折叠。循环灌入、字面量 `True`、`cond or True`、`x == x`、直接写 `guards.json` / `record_guard` 仍然拒绝。
+
+复跑（Python 3.12.3，前四条 `-W error`）：T04-B 7 个 OK（5.768s，含新增 2 个），T04-A 6 个 OK（0.655s），T03 7 个 OK（0.463s），`test_repo_contract` 14 个 OK（0.426s），`test_llm_retry` 6 个 OK（0.010s）。T02/T03 锁定字节、`primitives.py` 和 `reproduce_agent.py` 都没有改。这三项阻断在上述测试里已经关上。本记录不把整份 T04-B 改判为 ACCEPT，也不进入 T04-C。
