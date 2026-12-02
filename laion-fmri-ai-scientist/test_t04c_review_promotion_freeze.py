@@ -1146,6 +1146,34 @@ class ReviewPromotionTests(unittest.TestCase):
             "promoted_frozen",
         )
 
+    def test_crash_before_beads_freeze_preserves_prior_delta7_claim(self):
+        lease = self._arm(not_testable=True)
+        delta7_path = self.run_root / "execution" / "delta7_confirmations.json"
+        atomic_json(delta7_path, {
+            "version": 1,
+            "claims": {"C2_cross_roi_consistency": {"lease_id": "prior-lease", "evidence_sha256": "prior"}},
+        })
+        before = delta7_path.read_bytes()
+
+        def confirm(endpoint, messages):
+            packet = json.loads(messages[-1]["content"])
+            item = dict(packet["not_testable_evidence"][0])
+            item["decision"] = "objective_data_boundary"
+            return self._accept(
+                endpoint, messages, grade="partially",
+                summary="Objective boundary confirmed.", confirmations=[item],
+            )
+
+        with patch.object(self.beads, "transition_task", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._review(lease, confirm)
+        self.assertEqual(delta7_path.read_bytes(), before)
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+
+        resumed = self._review(lease, confirm)
+        self.assertTrue(resumed["ok"], msg=resumed.get("failure_summary"))
+        self.assertEqual(read_json(delta7_path)["claims"]["C2_cross_roi_consistency"]["lease_id"], lease.lease_id)
+
 
 class CleanVerifyIntegrationTests(unittest.TestCase):
     def setUp(self):

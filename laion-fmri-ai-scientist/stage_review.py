@@ -922,8 +922,28 @@ def _finish_frozen_promotion(
     sub_path: Path,
     sub: dict,
     prior: dict,
+    four: Mapping[str, str],
 ) -> None:
     """Finish idempotent records after Beads has made the freeze irrevocable."""
+    delta7 = prior.get("delta7")
+    if isinstance(delta7, dict) and delta7.get("accepted") and delta7.get("confirmed_claims"):
+        claim_ids = list(delta7["confirmed_claims"])
+        packet_path = _packet_path(root, lease_id)
+        if sha256_file(packet_path) != prior.get("packet_sha256"):
+            raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Review packet changed before Δ7 publication")
+        packet = read_json(packet_path)
+        reviewed = {
+            item["claim_id"]: item
+            for item in packet.get("not_testable_evidence", [])
+        }
+        out_dir = _report_out_dir(root, sub)
+        live = {item["claim_id"]: item for item in _evidence_records(out_dir, claim_ids)}
+        if any(live.get(claim_id) != reviewed.get(claim_id) for claim_id in claim_ids):
+            raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Objective evidence changed after review")
+        publish_verified_delta7(
+            root, out_dir=out_dir, claim_ids=claim_ids,
+            candidate_tree_sha256=four["candidate_tree_sha256"], lease_id=lease_id,
+        )
     updated = dict(prior)
     updated.update(promoted=True, frozen=True, status="promoted_frozen")
     _write_review_record(root, lease_id, updated)
@@ -933,10 +953,12 @@ def _finish_frozen_promotion(
         _finalize_unlocked(root, lease_id)
 
 
-def _pending_frozen_result(exc: OSError, four: Mapping[str, str], task_id: str) -> dict:
+def _pending_frozen_result(exc: Exception, four: Mapping[str, str], task_id: str) -> dict:
     return _result(
         False, promoted=True, frozen=True, status="commit_pending",
-        error_code="PROMOTION_IO_ERROR", summary=str(exc),
+        error_code=("PROMOTION_IO_ERROR" if isinstance(exc, OSError)
+                    else getattr(exc, "error_code", "PROMOTION_COMPLETION_ERROR")),
+        summary=str(exc),
         extra={"bound_hashes": dict(four), "task_id": task_id},
     )
 
@@ -979,7 +1001,7 @@ def _finish_pending_frozen_promotions(
         )
         if live_slices != four["contract_slices_sha256"]:
             raise PromotionError("HASH_BINDING_REJECTED", f"Frozen promotion {lease_id} contract drifted")
-        _finish_frozen_promotion(root, lease_id, sub_path, sub, prior)
+        _finish_frozen_promotion(root, lease_id, sub_path, sub, prior, four)
 
 
 def _require_host(actor: str, beads_store: object) -> None:
@@ -1005,32 +1027,6 @@ def _report_out_dir(root: Path, sub: Mapping[str, object]) -> Path:
     return root / report["execution"]["out_dir"]
 
 
-def _snapshot_delta7(run_root: Path) -> bytes | None:
-    path = _delta7_confirmation_path(run_root)
-    if path.is_symlink():
-        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked delta7_confirmations.json")
-    if path.is_file():
-        return path.read_bytes()
-    return None
-
-
-def _restore_delta7(run_root: Path, snapshot: bytes | None) -> None:
-    path = _delta7_confirmation_path(run_root)
-    if snapshot is None:
-        if path.is_symlink() or path.exists():
-            path.unlink()
-        return
-    if path.is_symlink():
-        path.unlink()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
-    with tmp_path.open("wb") as handle:
-        handle.write(snapshot)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp_path, path)
-
-
 def publish_verified_delta7(
     run_root: Path,
     *,
@@ -1049,6 +1045,8 @@ def publish_verified_delta7(
         return
     records = {item["claim_id"]: item for item in _evidence_records(out_dir, claim_ids)}
     path = _delta7_confirmation_path(run_root)
+    if path.is_symlink():
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked delta7_confirmations.json")
     document = {"version": 1, "claims": {}}
     if path.is_file():
         current = read_json(path)
@@ -1193,8 +1191,8 @@ def review_promote_and_freeze(
                 and reviewed_tree_installed
             ):
                 try:
-                    _finish_frozen_promotion(root, lease_id, sub_path, sub, prior)
-                except OSError as exc:
+                    _finish_frozen_promotion(root, lease_id, sub_path, sub, prior, four)
+                except (OSError, ReviewRejected, PromotionError, ValueError, KeyError) as exc:
                     return _pending_frozen_result(exc, four, task_id)
                 return _result(
                     True, promoted=True, frozen=True, status="promoted_frozen",
@@ -1290,7 +1288,8 @@ def review_promote_and_freeze(
                     delta7 if isinstance(delta7, dict) else {},
                 )
 
-            delta7_before = _snapshot_delta7(root)
+            if _delta7_confirmation_path(root).is_symlink():
+                raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Refusing symlinked delta7_confirmations.json")
             promoted = _promote_unlocked(
                 run_root=root,
                 candidate_dir=candidate_dir,
@@ -1306,14 +1305,6 @@ def review_promote_and_freeze(
                     root, task_id=task_id, lease_id=lease_id,
                     file_hashes=file_hashes, bound_hashes=four,
                 )
-                if isinstance(delta7, dict) and delta7.get("accepted") and delta7.get("confirmed_claims"):
-                    publish_verified_delta7(
-                        root,
-                        out_dir=out_dir,
-                        claim_ids=list(delta7["confirmed_claims"]),
-                        candidate_tree_sha256=four["candidate_tree_sha256"],
-                        lease_id=lease_id,
-                    )
                 note = "T04-C host freeze " + " ".join(f"{key}={four[key]}" for key in FOUR_HASH_KEYS)
                 beads_store.transition_task(task_id, "frozen", note=note, actor="host")
             except Exception as exc:
@@ -1322,13 +1313,12 @@ def review_promote_and_freeze(
                 if not frozen_now and current and current.get("state") == "installed":
                     _rollback_journal(root, current)
                     _drop_freeze_lease(root, lease_id)
-                    _restore_delta7(root, delta7_before)
                 if frozen_now and isinstance(exc, OSError):
                     return _pending_frozen_result(exc, four, task_id)
                 raise
             try:
-                _finish_frozen_promotion(root, lease_id, sub_path, sub, prior)
-            except OSError as exc:
+                _finish_frozen_promotion(root, lease_id, sub_path, sub, prior, four)
+            except (OSError, ReviewRejected, PromotionError, ValueError, KeyError) as exc:
                 return _pending_frozen_result(exc, four, task_id)
             return _result(
                 True, promoted=True, frozen=True, status="promoted_frozen",
