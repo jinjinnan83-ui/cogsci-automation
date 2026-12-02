@@ -778,6 +778,11 @@ def _promote_unlocked(
     expected_tree_hash: str,
     fault_at: str | None,
 ) -> dict:
+    lease_path = _leases_dir(run_root) / f"{lease_id}.json"
+    if lease_path.is_file():
+        lease = read_json(lease_path)
+        if lease.get("stale") or lease.get("stage_status") == "STALE_INVALIDATED":
+            raise PromotionError("STALE_INVALIDATED", f"Lease {lease_id} was invalidated")
     own = _load_journal(run_root, lease_id)
     if own and own.get("state") == "committed" and _tree_hash(candidate_dir) == expected_tree_hash:
         return {"state": "committed", "candidate_tree_sha256": expected_tree_hash, "resumed": True}
@@ -904,6 +909,11 @@ def promote_candidate_directory(
 def finalize_promotion(run_root: Path | str, lease_id: str) -> dict:
     root = Path(run_root).resolve()
     with _serial_lock(root):
+        if _pending_stale_transaction(root):
+            raise PromotionError(
+                "STALE_INVALIDATION_PENDING",
+                "Finish the pending host stale invalidation before promotion finalization",
+            )
         return _finalize_unlocked(root, lease_id)
 
 
@@ -945,13 +955,15 @@ def _mark_submission(run_root: Path, sub_path: Path, sub: dict, *, promoted: boo
     atomic_json(sub_path, updated)
 
 
-def _require_host(actor: str, beads_store: object) -> None:
+def _require_host(actor: str, beads_store: object, run_root: Path) -> None:
     if not isinstance(actor, str) or actor.strip().lower() != "host":
         raise BeadsPermissionError(
             f"Actor {actor!r} cannot review, promote, or freeze; only the host writes Beads"
         )
     if not isinstance(beads_store, HostBeadsStore):
         raise BeadsPermissionError("Review and freeze require the host Beads store, not a model-held handle")
+    if beads_store.run_root != run_root:
+        raise BeadsPermissionError("Host Beads store belongs to a different run_root")
 
 
 def _task_checks(beads_store: HostBeadsStore, task_id: str) -> list[str]:
@@ -1091,8 +1103,8 @@ def review_promote_and_freeze(
     fault_at: str | None = None,
 ) -> dict:
     """Host gate after `VALIDATED_AWAITING_REVIEW`. Models never receive Beads write access."""
-    _require_host(actor, beads_store)
     root = Path(run_root).resolve()
+    _require_host(actor, beads_store, root)
     norm_assets = {key: Path(value).resolve() for key, value in (assets or {}).items()}
     try:
         assert_heterogeneous_review(executor, reviewer)
@@ -1439,6 +1451,8 @@ def _mark_affected_lease_artifacts_stale(
             lid = str(lease_doc.get("lease_id") or path.stem)
             affected_leases.add(lid)
             lease_doc["stale"] = True
+            lease_doc["stage_status"] = "STALE_INVALIDATED"
+            lease_doc["accepted"] = False
             lease_doc["stale_root_task"] = root_task_id
             lease_doc["stale_reason"] = reason
             atomic_json(path, lease_doc)
@@ -1453,14 +1467,14 @@ def _mark_affected_lease_artifacts_stale(
                 continue
             affected_leases.add(str(doc.get("lease_id") or lid))
             doc["stale"] = True
+            doc["stage_status"] = "STALE_INVALIDATED"
+            doc["accepted"] = False
             doc["stale_root_task"] = root_task_id
             doc["stale_reason"] = reason
             if suffix == ".submission.json":
-                doc["stage_status"] = "STALE_INVALIDATED"
                 doc["promoted"] = False
                 doc["frozen"] = False
             else:
-                doc["accepted"] = False
                 doc["status"] = "stale"
             atomic_json(path, doc)
 
@@ -1560,7 +1574,11 @@ def _plan_stale_artifacts(root: Path, affected_ids: set[str]) -> tuple[list[str]
         )
     if events_path.is_file():
         events = read_json(events_path)
-        if not isinstance(events, dict) or not isinstance(events.get("events"), list):
+        if (
+            not isinstance(events, dict)
+            or not isinstance(events.get("events"), list)
+            or not all(isinstance(item, dict) for item in events["events"])
+        ):
             raise FreezeViolation("Stale event history is invalid")
 
     return unfrozen_paths, sorted(affected_leases), invalidated_delta7
@@ -1609,7 +1627,10 @@ def _resume_stale_invalidation_unlocked(root: Path, beads_store: HostBeadsStore)
     events_doc = {"version": 1, "events": []}
     if events_path.is_file():
         events_doc = read_json(events_path)
-    if not any(item.get("event_id") == event["event_id"] for item in events_doc["events"]):
+    if not any(
+        isinstance(item, dict) and item.get("event_id") == event["event_id"]
+        for item in events_doc["events"]
+    ):
         events_doc["events"].append(event)
         atomic_json(events_path, events_doc)
     transaction["state"] = "committed"
@@ -1626,11 +1647,11 @@ def invalidate_task_and_propagate_stale(
     actor: str = "host",
 ) -> dict:
     """Host-only stale invalidation: marks root and downstream Beads tasks/artifacts stale without touching unrelated tasks."""
-    _require_host(actor, beads_store)
+    root = Path(run_root).resolve()
+    _require_host(actor, beads_store, root)
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("reason must be a non-empty string")
     clean_reason = reason.strip()
-    root = Path(run_root).resolve()
 
     with _serial_lock(root):
         resumed = _resume_stale_invalidation_unlocked(root, beads_store)

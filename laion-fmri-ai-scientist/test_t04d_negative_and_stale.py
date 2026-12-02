@@ -26,6 +26,7 @@ from stage_review import (
     ModelEndpoint,
     PromotionError,
     PromotionInterrupted,
+    finalize_promotion,
     invalidate_task_and_propagate_stale,
     promote_candidate_directory,
     publish_verified_delta7,
@@ -739,6 +740,44 @@ class StalePropagationNegativeTests(unittest.TestCase):
         self.assertEqual(self.beads.read_only_view().get_task("task-1-loader")["status"], "frozen")
         self.assertFalse((self.run_root / "execution" / "stale_events.json").exists())
 
+    def test_bad_audit_history_rejects_before_beads_transition(self):
+        self.beads.transition_task("task-1-loader", "in_progress", actor="host")
+        self.beads.transition_task("task-1-loader", "frozen", actor="host")
+        atomic_json(self.run_root / "execution" / "stale_events.json", {
+            "version": 1, "events": ["invalid event"],
+        })
+
+        with self.assertRaises(FreezeViolation):
+            invalidate_task_and_propagate_stale(
+                self.run_root, "task-1-loader", beads_store=self.beads,
+                reason="Schema changed", actor="host",
+            )
+
+        self.assertEqual(self.beads.read_only_view().get_task("task-1-loader")["status"], "frozen")
+        self.assertFalse((self.run_root / "execution" / "stale_invalidation.txn.json").exists())
+
+    def test_cross_run_host_store_is_rejected_before_any_recovery(self):
+        other_root, _other_bundle, other_plan = _seed_t04b_bundle_and_run(self.tmp / "other")
+        other_beads = open_host_beads(other_root, actor="host", backend="sqlite")
+        other_beads.import_initial_code_plan(other_plan, self.dag_plan, actor="host")
+        other_beads.transition_task("task-1-loader", "in_progress", actor="host")
+        other_beads.transition_task("task-1-loader", "frozen", actor="host")
+
+        with self.assertRaises(BeadsPermissionError):
+            invalidate_task_and_propagate_stale(
+                self.run_root, "task-1-loader", beads_store=other_beads,
+                reason="Schema changed", actor="host",
+            )
+        with self.assertRaises(BeadsPermissionError):
+            review_promote_and_freeze(
+                self.run_root, "missing-lease", executor=EXECUTOR, reviewer=REVIEWER,
+                complete_fn=_accept_reply, beads_store=other_beads,
+                assets=self.assets, actor="host",
+            )
+        self.assertEqual(self.beads.read_only_view().get_task("task-1-loader")["status"], "open")
+        self.assertEqual(other_beads.read_only_view().get_task("task-1-loader")["status"], "frozen")
+        self.assertFalse((self.run_root / "execution" / "stale_invalidation.txn.json").exists())
+
     def test_failed_stale_event_write_resumes_once_with_complete_event(self):
         self.beads.transition_task("task-1-loader", "in_progress", actor="host")
         lease = create_task_lease(
@@ -816,6 +855,52 @@ class StalePropagationNegativeTests(unittest.TestCase):
         )
         recover_incomplete_promotions(self.run_root)
         self.assertEqual(_local_file_map(lease.candidate_dir), old_candidate)
+        with self.assertRaises(PromotionError) as rejected:
+            promote_candidate_directory(
+                run_root=self.run_root, candidate_dir=lease.candidate_dir,
+                staging_dir=lease.staging_dir, lease_id=lease.lease_id,
+                task_id="task-2-stats",
+                expected_tree_hash=canonical_sha256(_local_file_map(lease.staging_dir)),
+            )
+        self.assertEqual(rejected.exception.error_code, "STALE_INVALIDATED")
+        self.assertEqual(_local_file_map(lease.candidate_dir), old_candidate)
+
+    def test_pending_stale_intent_blocks_public_finalize(self):
+        self.beads.transition_task("task-1-loader", "in_progress", actor="host")
+        self.beads.transition_task("task-1-loader", "frozen", actor="host")
+        self.beads.transition_task("task-2-stats", "in_progress", actor="host")
+        lease = create_task_lease(
+            self.run_root, task_id="task-2-stats",
+            write_set=["stats_helper.py"], read_set=["config.py"],
+        )
+        (lease.staging_dir / "stats_helper.py").write_text("ALPHA = 0.05\n", encoding="utf-8")
+        with self.assertRaises(PromotionInterrupted):
+            promote_candidate_directory(
+                run_root=self.run_root, candidate_dir=lease.candidate_dir,
+                staging_dir=lease.staging_dir, lease_id=lease.lease_id,
+                task_id="task-2-stats",
+                expected_tree_hash=canonical_sha256(_local_file_map(lease.staging_dir)),
+                finalize=False, fault_at="after_installed",
+            )
+
+        with patch("stage_review._rollback_journal", side_effect=OSError("injected rollback failure")):
+            with self.assertRaisesRegex(OSError, "injected rollback failure"):
+                invalidate_task_and_propagate_stale(
+                    self.run_root, "task-1-loader", beads_store=self.beads,
+                    reason="Schema changed", actor="host",
+                )
+        with self.assertRaises(PromotionError) as rejected:
+            finalize_promotion(self.run_root, lease.lease_id)
+        self.assertEqual(rejected.exception.error_code, "STALE_INVALIDATION_PENDING")
+
+        invalidate_task_and_propagate_stale(
+            self.run_root, "task-1-loader", beads_store=self.beads,
+            reason="Schema changed", actor="host",
+        )
+        self.assertEqual(
+            read_json(self.run_root / "execution" / "promotion" / f"{lease.lease_id}.txn.json")["state"],
+            "aborted",
+        )
 
     def test_pending_invalidation_blocks_old_lease_before_artifact_update(self):
         self.beads.transition_task("task-1-loader", "in_progress", actor="host")
@@ -982,6 +1067,12 @@ class StalePropagationNegativeTests(unittest.TestCase):
         )
         self.assertEqual(stale_res["blocked_in_progress"], ["task-3b-child"])
         self.assertEqual(stale_res["invalidated_delta7_claims"], ["C2_cross_roi_consistency"])
+        lease_dir = self.run_root / "execution" / "leases"
+        for suffix in (".json", ".submission.json", ".review.json"):
+            artifact = read_json(lease_dir / f"{lease2.lease_id}{suffix}")
+            self.assertTrue(artifact["stale"])
+            self.assertEqual(artifact["stage_status"], "STALE_INVALIDATED")
+            self.assertFalse(artifact["accepted"])
 
         # Verify Beads states and dependency blocking.
         view = self.beads.read_only_view()
