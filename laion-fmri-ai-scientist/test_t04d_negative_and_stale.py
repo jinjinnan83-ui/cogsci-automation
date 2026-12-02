@@ -25,8 +25,11 @@ from stage_review import (
     FreezeViolation,
     ModelEndpoint,
     PromotionError,
+    PromotionInterrupted,
     invalidate_task_and_propagate_stale,
     promote_candidate_directory,
+    publish_verified_delta7,
+    recover_incomplete_promotions,
     render_host_unified_diff,
     review_promote_and_freeze,
 )
@@ -717,6 +720,177 @@ class StalePropagationNegativeTests(unittest.TestCase):
             ]
         }
         self.beads.import_initial_code_plan(self.plan, self.dag_plan, actor="host")
+
+    def test_bad_manifest_rejects_before_beads_transition(self):
+        self.beads.transition_task("task-1-loader", "in_progress", actor="host")
+        self.beads.transition_task("task-1-loader", "frozen", actor="host")
+        manifest = self.run_root / "execution" / "freeze_manifest.json"
+        outside = self.tmp / "manifest.json"
+        atomic_json(outside, {"version": 1, "files": {}})
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.symlink_to(outside)
+
+        with self.assertRaises(FreezeViolation):
+            invalidate_task_and_propagate_stale(
+                self.run_root, "task-1-loader", beads_store=self.beads,
+                reason="Schema changed", actor="host",
+            )
+
+        self.assertEqual(self.beads.read_only_view().get_task("task-1-loader")["status"], "frozen")
+        self.assertFalse((self.run_root / "execution" / "stale_events.json").exists())
+
+    def test_failed_stale_event_write_resumes_once_with_complete_event(self):
+        self.beads.transition_task("task-1-loader", "in_progress", actor="host")
+        lease = create_task_lease(
+            self.run_root, task_id="task-1-loader",
+            write_set=["loader_helper.py"], read_set=["config.py"],
+        )
+        self.beads.transition_task("task-1-loader", "frozen", actor="host")
+        atomic_json(self.run_root / "execution" / "freeze_manifest.json", {
+            "version": 1, "files": {"loader_helper.py": {
+                "task_id": "task-1-loader", "lease_id": lease.lease_id, "sha256": "accepted",
+            }},
+        })
+        atomic_json(self.run_root / "execution" / "delta7_confirmations.json", {
+            "version": 1, "claims": {"C1_high_level_encoding": {"lease_id": lease.lease_id}},
+        })
+        original_atomic_json = atomic_json
+        failures = 0
+
+        def fail_once(path, document):
+            nonlocal failures
+            if Path(path).name == "stale_events.json" and failures == 0:
+                failures += 1
+                raise OSError("injected audit write failure")
+            return original_atomic_json(path, document)
+
+        with patch("stage_review.atomic_json", side_effect=fail_once):
+            with self.assertRaisesRegex(OSError, "injected audit write failure"):
+                invalidate_task_and_propagate_stale(
+                    self.run_root, "task-1-loader", beads_store=self.beads,
+                    reason="Schema changed", actor="host",
+                )
+
+        result = invalidate_task_and_propagate_stale(
+            self.run_root, "task-1-loader", beads_store=self.beads,
+            reason="Schema changed", actor="host",
+        )
+        self.assertEqual(result["transitioned_to_stale"], ["task-1-loader"])
+        self.assertEqual(result["unfrozen_paths"], ["loader_helper.py"])
+        self.assertEqual(result["invalidated_leases"], [lease.lease_id])
+        self.assertEqual(result["invalidated_delta7_claims"], ["C1_high_level_encoding"])
+        events = read_json(self.run_root / "execution" / "stale_events.json")["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["transitioned_to_stale"], ["task-1-loader"])
+        self.assertEqual(read_json(self.run_root / "execution" / "freeze_manifest.json")["files"], {})
+        self.assertEqual(read_json(self.run_root / "execution" / "delta7_confirmations.json")["claims"], {})
+        self.assertTrue(read_json(lease.lease_record_path)["stale"])
+
+    def test_stale_invalidation_aborts_open_downstream_promotion(self):
+        self.beads.transition_task("task-1-loader", "in_progress", actor="host")
+        self.beads.transition_task("task-1-loader", "frozen", actor="host")
+        self.beads.transition_task("task-2-stats", "in_progress", actor="host")
+        lease = create_task_lease(
+            self.run_root, task_id="task-2-stats",
+            write_set=["stats_helper.py"], read_set=["config.py"],
+        )
+        (lease.staging_dir / "stats_helper.py").write_text("ALPHA = 0.05\n", encoding="utf-8")
+        old_candidate = _local_file_map(lease.candidate_dir)
+        with self.assertRaises(PromotionInterrupted):
+            promote_candidate_directory(
+                run_root=self.run_root, candidate_dir=lease.candidate_dir,
+                staging_dir=lease.staging_dir, lease_id=lease.lease_id,
+                task_id="task-2-stats",
+                expected_tree_hash=canonical_sha256(_local_file_map(lease.staging_dir)),
+                finalize=False, fault_at="after_backed_up",
+            )
+
+        invalidate_task_and_propagate_stale(
+            self.run_root, "task-1-loader", beads_store=self.beads,
+            reason="Schema changed", actor="host",
+        )
+        self.assertEqual(_local_file_map(lease.candidate_dir), old_candidate)
+        self.assertEqual(
+            read_json(self.run_root / "execution" / "promotion" / f"{lease.lease_id}.txn.json")["state"],
+            "aborted",
+        )
+        recover_incomplete_promotions(self.run_root)
+        self.assertEqual(_local_file_map(lease.candidate_dir), old_candidate)
+
+    def test_pending_invalidation_blocks_old_lease_before_artifact_update(self):
+        self.beads.transition_task("task-1-loader", "in_progress", actor="host")
+        self.beads.transition_task("task-1-loader", "frozen", actor="host")
+        self.beads.transition_task("task-2-stats", "in_progress", actor="host")
+        lease = create_task_lease(
+            self.run_root, task_id="task-2-stats",
+            write_set=["stats_helper.py"], read_set=["config.py"],
+        )
+        gateway = ExecutorToolGateway(lease, assets=self.assets, plan=self.plan)
+
+        with patch("stage_review._unfreeze_tasks_in_manifest", side_effect=OSError("injected manifest failure")):
+            with self.assertRaisesRegex(OSError, "injected manifest failure"):
+                invalidate_task_and_propagate_stale(
+                    self.run_root, "task-1-loader", beads_store=self.beads,
+                    reason="Schema changed", actor="host",
+                )
+
+        self.assertFalse(read_json(lease.lease_record_path).get("stale", False))
+        with self.assertRaisesRegex(LeaseViolationError, "pending"):
+            gateway.dispatch("stage_write_file", {"path": "stats_helper.py", "content": "ALPHA = 0.05\n"})
+        self.assertEqual(gateway.dispatch("submit_stage_patch", {})["error_code"], "STALE_LEASE")
+        with self.assertRaises(PromotionError):
+            recover_incomplete_promotions(self.run_root)
+
+        invalidate_task_and_propagate_stale(
+            self.run_root, "task-1-loader", beads_store=self.beads,
+            reason="Schema changed", actor="host",
+        )
+        self.assertTrue(read_json(lease.lease_record_path)["stale"])
+
+    def test_invalidation_during_validation_cannot_publish_submission(self):
+        self.beads.transition_task("task-1-loader", "in_progress", actor="host")
+        self.beads.transition_task("task-1-loader", "frozen", actor="host")
+        self.beads.transition_task("task-2-stats", "in_progress", actor="host")
+        lease = create_task_lease(
+            self.run_root, task_id="task-2-stats",
+            write_set=["stats_helper.py"], read_set=["config.py"],
+        )
+        gateway = ExecutorToolGateway(lease, assets=self.assets, plan=self.plan)
+        gateway.dispatch("stage_write_file", {"path": "stats_helper.py", "content": "ALPHA = 0.05\n"})
+
+        def invalidate_during_validation(**kwargs):
+            invalidate_task_and_propagate_stale(
+                self.run_root, "task-1-loader", beads_store=self.beads,
+                reason="Schema changed", actor="host",
+            )
+            return {
+                "contract_slices_sha256": "test-slices", "test_report_sha256": "test-report",
+                "report_path": self.run_root / "execution" / "leases" / f"{lease.lease_id}.test_report.json",
+                "ready_for_full": {"ready": True},
+            }
+
+        with patch("task_staging.validate_and_test_staged_tree", side_effect=invalidate_during_validation):
+            result = gateway.dispatch("submit_stage_patch", {})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_code"], "STALE_LEASE")
+        self.assertFalse((self.run_root / "execution" / "leases" / f"{lease.lease_id}.submission.json").exists())
+
+    def test_delta7_republication_keeps_stale_claim_history(self):
+        path = self.run_root / "execution" / "delta7_confirmations.json"
+        stale_history = [{"claim_id": "old", "stale_reason": "Schema changed"}]
+        atomic_json(path, {"version": 1, "claims": {}, "stale_claims": stale_history})
+        out_dir = self.run_root / "execution" / "outputs" / "new-review"
+        out_dir.mkdir(parents=True)
+        atomic_json(out_dir / "not_testable_evidence.json", {
+            "claims": {"C2_cross_roi_consistency": {
+                "kind": "missing_asset_path", "asset": "laion", "target": "missing.npz",
+            }},
+        })
+        publish_verified_delta7(
+            self.run_root, out_dir=out_dir, claim_ids=["C2_cross_roi_consistency"],
+            candidate_tree_sha256="new-tree", lease_id="new-lease",
+        )
+        self.assertEqual(read_json(path)["stale_claims"], stale_history)
 
     def test_transitive_downstream_stale_propagation_and_explicit_recovery(self):
         # 1) Seed valid staged analysis.py + reproduce.sh first, then promote task-1, task-2 (with delta7), task-3, task-4.

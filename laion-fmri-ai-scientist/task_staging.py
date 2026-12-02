@@ -117,6 +117,11 @@ def _reject_frozen_mutation(run_root: Path, rel_path: str) -> None:
 
 def _check_lease_not_stale(lease: TaskLease) -> None:
     """Reject staging mutations when the host has invalidated this lease via T04-D stale propagation."""
+    from stage_review import _pending_stale_transaction
+
+    pending = _pending_stale_transaction(lease.run_root)
+    if pending and lease.task_id in pending["affected_ids"]:
+        raise LeaseViolationError(f"Lease {lease.lease_id} is stale (host invalidation is pending)")
     path = lease.lease_record_path
     if path.is_symlink():
         raise LeaseViolationError(f"Lease record {path.name} is a symlink")
@@ -1009,10 +1014,13 @@ class ExecutorToolGateway:
             return self._tool_read_file(args)
         if tool_name == "search_code":
             return self._tool_search_code(args)
-        if tool_name == "stage_write_file":
-            return self._tool_stage_write_file(args)
-        if tool_name == "stage_edit_blocks":
-            return self._tool_stage_edit_blocks(args)
+        if tool_name in {"stage_write_file", "stage_edit_blocks"}:
+            from stage_review import _serial_lock
+
+            with _serial_lock(self._lease.run_root):
+                if tool_name == "stage_write_file":
+                    return self._tool_stage_write_file(args)
+                return self._tool_stage_edit_blocks(args)
         return self._tool_submit_stage_patch(args)
 
     def _resolve_authorized_input_file(self, raw_path: str) -> tuple[str, Path]:
@@ -1545,7 +1553,6 @@ class ExecutorToolGateway:
         leases_dir = self._lease.lease_record_path.parent
         diff_artifact = leases_dir / f"{self._lease.lease_id}.diff"
         submission_artifact = leases_dir / f"{self._lease.lease_id}.submission.json"
-        _atomic_write_staged_text(diff_artifact, full_diff)
         submission_record = {
             "lease_id": self._lease.lease_id,
             "task_id": self._lease.task_id,
@@ -1566,7 +1573,15 @@ class ExecutorToolGateway:
             "modified_files": modified,
             "touched_file_hashes": {p: staged_map[p] for p in touched},
         }
-        atomic_json(submission_artifact, submission_record)
+        from stage_review import _serial_lock
+
+        with _serial_lock(self._lease.run_root):
+            try:
+                _check_lease_not_stale(self._lease)
+            except LeaseViolationError as exc:
+                return self._fail_patch_submission("STALE_LEASE", str(exc))
+            _atomic_write_staged_text(diff_artifact, full_diff)
+            atomic_json(submission_artifact, submission_record)
 
         return {
             "ok": True,
