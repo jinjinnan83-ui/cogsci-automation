@@ -959,9 +959,12 @@ def _finish_frozen_promotion(
     four: Mapping[str, str],
 ) -> None:
     """Finish idempotent records after Beads has made the freeze irrevocable."""
+    reviewed = _reviewed_delta7_records(root, lease_id, prior)
     records = prior.get("delta7_records")
     if records is None:
-        records = _reviewed_delta7_records(root, lease_id, prior)
+        records = reviewed
+    elif records != reviewed:
+        raise ReviewRejected("DELTA7_UNBOUND_CLAIM", "Saved Δ7 evidence does not match the review packet")
     _publish_delta7_records(
         root, records=records, candidate_tree_sha256=four["candidate_tree_sha256"], lease_id=lease_id,
     )
