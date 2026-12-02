@@ -572,7 +572,12 @@ class FailedPatchNegativeTests(unittest.TestCase):
         revised = review_promote_and_freeze(
             self.run_root, armed.lease_id,
             executor=EXECUTOR, reviewer=REVIEWER,
-            complete_fn=lambda ep, msgs: {"verdict": "REVISE", "issues": ["Fix missing assertion"]},
+            complete_fn=lambda ep, msgs: {
+                "verdict": "REVISE",
+                "reviewer_host": ep.hostname,
+                "reviewer_model": ep.model,
+                "issues": ["Fix missing assertion"],
+            },
             beads_store=self.beads, assets=self.assets, actor="host",
         )
         self.assertFalse(revised["ok"])
