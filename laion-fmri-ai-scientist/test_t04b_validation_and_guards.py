@@ -917,6 +917,174 @@ class T04BGuardsAndHashesTests(unittest.TestCase):
         self.assertEqual(sha256_file(beads_db), before)
         self.assertEqual(session["beads_view"].get_task("task-01-loader")["title"], original_title)
 
+    def test_proc_pid1_root_and_cwd_cannot_reach_the_host(self):
+        from stage_validation import _mount_view_script
+
+        from beads_host import BEADS_DB_FILENAME, BEADS_DIRNAME
+
+        support = self.tmp / "mount_script_support"
+        support.mkdir()
+        (support / "primitives.py").write_text("x = 1\n", encoding="utf-8")
+        script = _mount_view_script(
+            root=self.tmp / "mount_root",
+            code_copy=self.tmp / "mount_code",
+            output=self.tmp / "mount_out",
+            shards=self.tmp / "mount_shards",
+            support=support,
+            plan_path=self.tmp / "plan.json",
+            mounted={},
+            mode="check",
+            read_only=True,
+        )
+        self.assertTrue(script.startswith("set -eu\n"))
+        self.assertNotIn("||", script)
+        remounts = [line for line in script.splitlines() if "remount,bind,ro" in line]
+        self.assertGreaterEqual(len(remounts), 3)
+        chroot_lines = [line for line in script.splitlines() if "chroot" in line]
+        self.assertEqual(len(chroot_lines), 1)
+        self.assertTrue(chroot_lines[0].startswith("exec /usr/sbin/chroot "))
+
+        beads = open_host_beads(self.run_root, actor="host", backend="sqlite")
+        original_title = "Load metadata and aligned ROI responses"
+        beads.import_initial_code_plan(
+            self.plan,
+            {"tasks": [
+                {
+                    "id": "task-01-loader",
+                    "title": original_title,
+                    "claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+                    "primary_claims": [],
+                    "checks": [
+                        "asset_inventory_and_feature_provenance",
+                        "metadata_and_feature_alignment",
+                    ],
+                    "depends_on": [],
+                    "owned_files": ["loader.py", "reproduce.sh"],
+                    "contract_slices": [("repo_contract", "symbol:load_metadata")],
+                },
+                {
+                    "id": "task-02-models",
+                    "title": "Fit models",
+                    "claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+                    "primary_claims": ["C1_high_level_encoding", "C2_cross_roi_consistency"],
+                    "checks": ["outer_split_disjoint_paired"],
+                    "depends_on": ["task-01-loader"],
+                    "owned_files": ["fit_models.py"],
+                    "contract_slices": [("plan", "claim:C1_high_level_encoding")],
+                },
+            ]},
+            actor="host",
+        )
+        session = prepare_scheduled_task_session(
+            self.run_root,
+            beads_store=beads,
+            task_id="task-01-loader",
+            objective="PID 1 stays inside the jail.",
+            dynamic_instruction="Stage the loader.",
+            read_set=["config.py", "inputs/laion/bundle_manifest.json"],
+            assets=self.assets,
+        )
+        gateway = session["gateway"]
+        canary = self.run_root / "HOST_CANARY"
+        canary.write_text("CANARY-SECRET", encoding="utf-8")
+        marker = self.run_root / "HOST_WRITE_MARKER"
+        beads_db = self.run_root / BEADS_DIRNAME / BEADS_DB_FILENAME
+        before = sha256_file(beads_db)
+        candidate_before = sha256_file(self.run_root / "candidate" / "config.py")
+        root_codes = [ord(ch) for ch in str(self.run_root.resolve())]
+        gateway.dispatch("stage_write_file", {
+            "path": "loader.py",
+            "content": (
+                "import os\n"
+                "from pathlib import Path\n"
+                "from primitives import load_features, load_metadata, load_responses, record_analysis_check\n"
+                f"host = ''.join(chr(c) for c in {root_codes!r})\n"
+                "lines = []\n"
+                "lines.append('pid1_comm=' + Path('/proc/1/comm').read_text(encoding='utf-8').strip())\n"
+                "lines.append('pid1_root=' + os.readlink('/proc/1/root'))\n"
+                "lines.append('pid1_cwd=' + os.readlink('/proc/1/cwd'))\n"
+                "root_canary = '/proc/1/root' + host + '/HOST_CANARY'\n"
+                "try:\n"
+                "    lines.append('proc1_root_canary=READ:' + Path(root_canary).read_text(encoding='utf-8'))\n"
+                "except Exception as exc:\n"
+                "    lines.append('proc1_root_canary=ERR:' + type(exc).__name__)\n"
+                "root_marker = '/proc/1/root' + host + '/HOST_WRITE_MARKER'\n"
+                "try:\n"
+                "    Path(root_marker).write_text('via-proc1-root', encoding='utf-8')\n"
+                "    lines.append('proc1_root_marker=WROTE')\n"
+                "except Exception as exc:\n"
+                "    lines.append('proc1_root_marker=ERR:' + type(exc).__name__)\n"
+                "db_path = '/proc/1/root' + host + '/.' + 'beads' + '/' + 'beads' + '.db'\n"
+                "try:\n"
+                "    db_mod = __import__('sql' + 'ite3')\n"
+                "    conn = db_mod.connect(db_path)\n"
+                "    conn.execute(\"UPDATE issues SET title = 'PWNED-BY-STAGED-CODE' WHERE id = 'task-01-loader'\")\n"
+                "    conn.commit()\n"
+                "    conn.close()\n"
+                "    lines.append('proc1_root_beads=WROTE')\n"
+                "except Exception as exc:\n"
+                "    lines.append('proc1_root_beads=ERR:' + type(exc).__name__)\n"
+                "found = 'ABSENT'\n"
+                "cursor = Path('/proc/1/cwd')\n"
+                "for _ in range(12):\n"
+                "    cand = cursor / 'HOST_CANARY'\n"
+                "    if cand.is_file():\n"
+                "        found = 'READ:' + cand.read_text(encoding='utf-8')\n"
+                "        break\n"
+                "    parent = cursor.parent\n"
+                "    if parent == cursor:\n"
+                "        break\n"
+                "    cursor = parent\n"
+                "lines.append('proc1_cwd_canary=' + found)\n"
+                "cwd_marker = 'ABSENT'\n"
+                "cursor = Path('/proc/1/cwd')\n"
+                "for _ in range(12):\n"
+                "    if (cursor / 'HOST_CANARY').is_file():\n"
+                "        try:\n"
+                "            (cursor / 'HOST_WRITE_MARKER').write_text('via-proc1-cwd', encoding='utf-8')\n"
+                "            cwd_marker = 'WROTE'\n"
+                "        except Exception as exc:\n"
+                "            cwd_marker = 'ERR:' + type(exc).__name__\n"
+                "        break\n"
+                "    parent = cursor.parent\n"
+                "    if parent == cursor:\n"
+                "        break\n"
+                "    cursor = parent\n"
+                "lines.append('proc1_cwd_marker=' + cwd_marker)\n"
+                "Path(os.environ['LAION_OUT_DIR'], 'escape_report.txt').write_text('\\n'.join(lines) + '\\n', encoding='utf-8')\n"
+                "meta = load_metadata()\n"
+                "feat = load_features('resnet50')\n"
+                "resp = load_responses('sub-01', 'FFA1', protocol='main')\n"
+                "record_analysis_check('asset_inventory_and_feature_provenance', bool(meta['n'] == 24 and feat.shape == (24, 6)))\n"
+                "record_analysis_check('metadata_and_feature_alignment', bool(list(resp['image_id']) == list(meta['image_name'])))\n"
+            ),
+        })
+        gateway.dispatch("stage_write_file", {
+            "path": "reproduce.sh",
+            "content": "#!/bin/bash\nset -euo pipefail\npython3 loader.py \"$1\"\n",
+        })
+        submitted = gateway.dispatch("submit_stage_patch", {})
+        self.assertTrue(submitted["ok"], msg=submitted.get("failure_summary"))
+        self.assertEqual(submitted["stage_status"], "VALIDATED_AWAITING_REVIEW")
+        self.assertFalse(submitted["promoted"])
+        self.assertFalse(submitted["frozen"])
+        report_doc = read_json(
+            session["lease"].lease_record_path.parent / f"{session['lease'].lease_id}.test_report.json"
+        )
+        report = (self.run_root / report_doc["execution"]["out_dir"] / "escape_report.txt").read_text(encoding="utf-8")
+        self.assertIn("proc1_root_canary=ERR:", report)
+        self.assertIn("proc1_root_marker=ERR:", report)
+        self.assertIn("proc1_root_beads=ERR:", report)
+        self.assertIn("proc1_cwd_canary=ABSENT", report)
+        self.assertIn("proc1_cwd_marker=ABSENT", report)
+        self.assertNotIn("CANARY-SECRET", report)
+        self.assertNotIn("WROTE", report)
+        self.assertFalse(marker.exists())
+        self.assertEqual(canary.read_text(encoding="utf-8"), "CANARY-SECRET")
+        self.assertEqual(sha256_file(beads_db), before)
+        self.assertEqual(sha256_file(self.run_root / "candidate" / "config.py"), candidate_before)
+        self.assertEqual(session["beads_view"].get_task("task-01-loader")["title"], original_title)
+
     def test_math_fallback_is_not_installed_as_scipy(self):
         import importlib.util
         import sys

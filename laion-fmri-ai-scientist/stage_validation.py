@@ -985,14 +985,14 @@ def _mount_view_script(
     mode: str,
     read_only: bool,
 ) -> str:
-    """Shell that bind-mounts the run_container view and chroots into it."""
+    """Shell that bind-mounts the run_container view and execs chroot as PID 1."""
     q = lambda value: shlex.quote(str(value))
     lines = ["set -eu", f"root={q(root)}", 'mount --bind "$root" "$root"']
     for system in ("/usr", "/lib", "/lib64", "/bin", "/etc"):
         lines.append(
             f'if [ -e {q(system)} ]; then mkdir -p "$root"{system}; '
             f'mount --bind {q(system)} "$root"{system}; '
-            f'mount -o remount,bind,ro "$root"{system} || true; fi'
+            f'mount -o remount,bind,ro "$root"{system}; fi'
         )
     lines.append(
         'mkdir -p "$root/dev" "$root/tmp" "$root/proc" "$root/code" "$root/out" '
@@ -1048,16 +1048,22 @@ def _mount_view_script(
             break
     for key in sorted(mounted):
         lines.append(f"export LAION_INPUT_{key.upper()}=/inputs/{key}")
-    lines.append(f'/usr/sbin/chroot "$root" /bin/bash -c {q(f"cd /code && exec bash reproduce.sh {mode}")}')
+    # Replace PID 1. chroot(1) changes this process's root and cwd before it
+    # execs the jailed shell, so /proc/1/root and /proc/1/cwd are inside the jail
+    # before reproduce.sh starts. A bare chroot command would leave PID 1 on the host.
+    inner = f"cd /code && exec bash reproduce.sh {mode}"
+    lines.append(f'exec /usr/sbin/chroot "$root" /bin/bash -c {q(inner)}')
     return "\n".join(lines) + "\n"
 
 
 class LocalSubprocessRunner:
     """Run `bash reproduce.sh` inside the mount view used by `Reproduction.run_container`.
 
-    The process is entered with `unshare` (user, mount, pid) and `chroot`. It sees
-    `/code`, `/out`, `/shards`, `/support/primitives.py`, `/inputs/<asset>`, and
-    `/plan.json`, plus a read-only system tree (`/usr`, `/bin`, `/lib`, `/etc`).
+    The process is entered with `unshare` (user, mount, pid). PID 1 then execs
+    `chroot`, so its root and cwd are inside the jail before staged code runs.
+    The jail sees `/code`, `/out`, `/shards`, `/support/primitives.py`,
+    `/inputs/<asset>`, and `/plan.json`, plus a read-only system tree
+    (`/usr`, `/bin`, `/lib`, `/etc`). A failed read-only remount aborts the script.
     The host run directory and repository are not mounted. There is no unsandboxed fallback.
     """
 
