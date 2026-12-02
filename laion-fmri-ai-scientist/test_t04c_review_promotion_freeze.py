@@ -1062,6 +1062,118 @@ class ReviewPromotionTests(unittest.TestCase):
                 "aborted",
             )
 
+    def test_post_freeze_journal_error_reports_committed_state_and_retries(self):
+        import stage_review as sr
+
+        lease = self._arm()
+        calls = {"count": 0}
+
+        def accept(endpoint, messages):
+            calls["count"] += 1
+            return self._accept(endpoint, messages)
+
+        with patch.object(sr, "_finalize_unlocked", side_effect=OSError("journal commit failed")):
+            result = self._review(lease, accept)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["promoted"])
+        self.assertTrue(result["frozen"])
+        self.assertEqual(result["status"], "commit_pending")
+        self.assertEqual(result["error_code"], "PROMOTION_IO_ERROR")
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "frozen")
+        self.assertTrue((self.run_root / "candidate" / "analysis.py").is_file())
+        journal_path = self.run_root / "execution" / "promotion" / f"{lease.lease_id}.txn.json"
+        self.assertEqual(read_json(journal_path)["state"], "installed")
+
+        next_review = review_promote_and_freeze(
+            self.run_root, "other-lease", executor=EXECUTOR, reviewer=REVIEWER,
+            complete_fn=accept, beads_store=self.beads, assets=self.assets,
+        )
+        self.assertEqual(next_review["error_code"], "SUBMISSION_MISSING")
+        self.assertEqual(read_json(journal_path)["state"], "committed")
+
+        resumed = self._review(lease, accept)
+        self.assertTrue(resumed["ok"], msg=resumed.get("failure_summary"))
+        self.assertEqual(calls["count"], 1)
+        self.assertEqual(read_json(journal_path)["state"], "committed")
+        self.assertEqual(
+            read_json(self.run_root / "execution" / "leases" / f"{lease.lease_id}.review.json")["status"],
+            "promoted_frozen",
+        )
+        self.assertEqual(
+            read_json(self.run_root / "execution" / "leases" / f"{lease.lease_id}.submission.json")["stage_status"],
+            "PROMOTED_FROZEN",
+        )
+
+    def test_post_freeze_review_record_error_is_completed_on_retry(self):
+        import stage_review as sr
+
+        lease = self._arm()
+        original_write = sr._write_review_record
+        calls = {"count": 0, "writes": 0}
+
+        def accept(endpoint, messages):
+            calls["count"] += 1
+            return self._accept(endpoint, messages)
+
+        def flaky_write(root, lease_id, record):
+            calls["writes"] += 1
+            if record.get("status") == "promoted_frozen":
+                raise OSError("review record write failed")
+            return original_write(root, lease_id, record)
+
+        with patch.object(sr, "_write_review_record", side_effect=flaky_write):
+            result = self._review(lease, accept)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["promoted"])
+        self.assertTrue(result["frozen"])
+        self.assertEqual(result["status"], "commit_pending")
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "frozen")
+        journal_path = self.run_root / "execution" / "promotion" / f"{lease.lease_id}.txn.json"
+        self.assertEqual(read_json(journal_path)["state"], "installed")
+
+        next_review = review_promote_and_freeze(
+            self.run_root, "other-lease", executor=EXECUTOR, reviewer=REVIEWER,
+            complete_fn=accept, beads_store=self.beads, assets=self.assets,
+        )
+        self.assertEqual(next_review["error_code"], "SUBMISSION_MISSING")
+        self.assertEqual(read_json(journal_path)["state"], "committed")
+
+        resumed = self._review(lease, accept)
+        self.assertTrue(resumed["ok"], msg=resumed.get("failure_summary"))
+        self.assertEqual(calls["count"], 1)
+        self.assertEqual(
+            read_json(self.run_root / "execution" / "leases" / f"{lease.lease_id}.review.json")["status"],
+            "promoted_frozen",
+        )
+
+    def test_crash_before_beads_freeze_preserves_prior_delta7_claim(self):
+        lease = self._arm(not_testable=True)
+        delta7_path = self.run_root / "execution" / "delta7_confirmations.json"
+        atomic_json(delta7_path, {
+            "version": 1,
+            "claims": {"C2_cross_roi_consistency": {"lease_id": "prior-lease", "evidence_sha256": "prior"}},
+        })
+        before = delta7_path.read_bytes()
+
+        def confirm(endpoint, messages):
+            packet = json.loads(messages[-1]["content"])
+            item = dict(packet["not_testable_evidence"][0])
+            item["decision"] = "objective_data_boundary"
+            return self._accept(
+                endpoint, messages, grade="partially",
+                summary="Objective boundary confirmed.", confirmations=[item],
+            )
+
+        with patch.object(self.beads, "transition_task", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._review(lease, confirm)
+        self.assertEqual(delta7_path.read_bytes(), before)
+        self.assertEqual(self.beads.read_only_view().get_task("task-all")["status"], "in_progress")
+
+        resumed = self._review(lease, confirm)
+        self.assertTrue(resumed["ok"], msg=resumed.get("failure_summary"))
+        self.assertEqual(read_json(delta7_path)["claims"]["C2_cross_roi_consistency"]["lease_id"], lease.lease_id)
+
 
 class CleanVerifyIntegrationTests(unittest.TestCase):
     def setUp(self):
