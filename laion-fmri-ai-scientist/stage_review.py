@@ -674,6 +674,19 @@ def _recover_journal(run_root: Path, journal: dict) -> dict:
         else:
             return _rollback_journal(run_root, journal)
     if state == "backed_up":
+        # os.replace(incoming, candidate) is durable before the journal moves to `installed`.
+        # A crash in that window leaves the reviewed tree in place and no incoming directory.
+        if candidate.exists() and _tree_hash(candidate) == expected:
+            if incoming.exists() or incoming.is_symlink():
+                if _tree_hash(incoming) != expected:
+                    raise PromotionError(
+                        "PROMOTION_UNRECOVERABLE",
+                        "Candidate already matches the reviewed tree but incoming differs",
+                    )
+                _remove_tree(incoming)
+            journal["state"] = "installed"
+            _save_journal(run_root, journal)
+            return journal
         incoming_ready = incoming.exists() and _tree_hash(incoming) == expected and not candidate.exists()
         if incoming_ready:
             _rename_onto_absent(incoming, candidate)
@@ -800,7 +813,7 @@ def _promote_unlocked(
     except Exception:
         current = _load_journal(run_root, lease_id)
         if current and current.get("state") not in {"committed", "aborted"}:
-            _rollback_journal(run_root, current)
+            _recover_journal(run_root, current)
         raise
     return {"state": "installed", "candidate_tree_sha256": expected_tree_hash, "resumed": False}
 

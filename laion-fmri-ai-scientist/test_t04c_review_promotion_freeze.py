@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -142,6 +143,43 @@ class DirectoryPromotionTests(unittest.TestCase):
             read_json(self.root / "execution" / "promotion" / "lease-dir.txn.json")["state"],
             "committed",
         )
+
+    def test_recover_keeps_a_tree_installed_before_the_journal_catches_up(self):
+        with self.assertRaises(PromotionInterrupted):
+            self._promote(fault_at="after_backed_up")
+        incoming = next(self.root.glob(".candidate-incoming-*"))
+        os.replace(incoming, self.candidate)
+        self.assertFalse(incoming.exists())
+        self.assertEqual((self.candidate / "new_only.txt").read_text(encoding="utf-8"), "new-only\n")
+        recovered = recover_incomplete_promotions(self.root)
+        self.assertEqual(recovered[0]["state"], "installed")
+        self.assertEqual((self.candidate / "new_only.txt").read_text(encoding="utf-8"), "new-only\n")
+        self.assertFalse((self.candidate / "old_only.txt").exists())
+        backup = next(self.root.glob(".candidate-backup-*"))
+        self.assertEqual((backup / "old_only.txt").read_text(encoding="utf-8"), "old-only\n")
+
+        fresh = self.root / "first-run"
+        first_stage = fresh / "staging"
+        first_candidate = fresh / "candidate"
+        first_stage.mkdir(parents=True)
+        (first_stage / "only.txt").write_text("first\n", encoding="utf-8")
+        expected = canonical_sha256(_local_file_map(first_stage))
+        with self.assertRaises(PromotionInterrupted):
+            promote_candidate_directory(
+                run_root=fresh,
+                candidate_dir=first_candidate,
+                staging_dir=first_stage,
+                lease_id="lease-first",
+                task_id="task-first",
+                expected_tree_hash=expected,
+                fault_at="after_backed_up",
+            )
+        first_incoming = next(fresh.glob(".candidate-incoming-*"))
+        os.replace(first_incoming, first_candidate)
+        recovered_first = recover_incomplete_promotions(fresh)
+        self.assertEqual(recovered_first[0]["state"], "installed")
+        self.assertEqual((first_candidate / "only.txt").read_text(encoding="utf-8"), "first\n")
+        self.assertEqual(list(fresh.glob(".candidate-backup-*")), [])
 
     def test_open_journal_blocks_a_second_promotion(self):
         with self.assertRaises(PromotionInterrupted):
