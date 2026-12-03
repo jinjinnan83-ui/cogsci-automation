@@ -362,6 +362,19 @@ def build_stage_review_packet(
         "not_testable_evidence": _evidence_records(out_dir, nt_ids),
         "touched_files": touched,
     }
+    from stage_validation import is_fit_prerequisite
+    if is_fit_prerequisite(root, sub["task_id"]):
+        packet["task_scope"] = "upstream_fit"
+        packet["intermediate_artifacts"] = {}
+        for name, digest in report["execution"]["out_artifacts"].items():
+            if name in {"guards.json", "smoke.csv"}:
+                continue
+            path = out_dir / name
+            artifact = {"sha256": digest, "bytes": path.stat().st_size}
+            if len(packet["intermediate_artifacts"]) < 12 and path.suffix.lower() in {".csv", ".json", ".tsv"}:
+                with path.open("rb") as handle:
+                    artifact["preview"] = handle.read(1024).decode("utf-8", errors="replace")
+            packet["intermediate_artifacts"][name] = artifact
     # `assets` is a host input for the objective check below, not a second packet schema.
     packet["objective_not_testable"] = verify_objective_not_testable_evidence(
         rows,
@@ -743,6 +756,18 @@ def _recover_unlocked(run_root: Path) -> list[dict]:
         else:
             recovered.append(_recover_journal(run_root, journal))
     return recovered
+
+
+def resume_staged_transactions(root: Path, store: HostBeadsStore) -> list[str]:
+    """Return installed leases whose review must finish before issuing new leases."""
+    root = root.resolve()
+    _require_host("host", store, root)
+    with _serial_lock(root):
+        _resume_stale_invalidation_unlocked(root, store)
+        journals = _recover_unlocked(root)
+        _finish_pending_frozen_promotions(root, store, skip_lease_id="")
+        return [j["lease_id"] for j in journals if j["state"] == "installed"
+                and store.read_only_view().get_task(j["task_id"])["status"] != "frozen"]
 
 
 def recover_incomplete_promotions(run_root: Path | str) -> list[dict]:
@@ -1158,6 +1183,12 @@ def _require_ready_for_full(
 ) -> dict:
     """Review PASS does not promote a smoke-only tree. Evaluate the T04-B gate before committing."""
     out_dir = _report_out_dir(root, sub)
+    from stage_validation import is_fit_prerequisite
+    if is_fit_prerequisite(root, sub["task_id"]):
+        artifacts = _local_file_map(out_dir)
+        if not (artifacts.keys() - {"guards.json", "smoke.csv"}):
+            raise ReviewRejected("MISSING_FIT_ARTIFACT", "Fit check produced no intermediate data")
+        return {"ready": False, "fit_artifacts_verified": True}
     confirmed_claims = (
         list(delta7["confirmed_claims"])
         if delta7.get("accepted") and delta7.get("confirmed_claims")
@@ -1383,6 +1414,11 @@ def review_promote_and_freeze(
                     fault_at=fault_at,
                 )
                 file_hashes = _touched_hashes(candidate_dir, sub)
+                # Invalidation releases every owned file. Rebind unchanged owned
+                # files as well, using the whole tree reviewed under the lease.
+                owned = beads_store.read_only_view().get_task(task_id)["metadata"]["owned_files"]
+                live_map = _local_file_map(candidate_dir)
+                file_hashes.update({path: live_map[path] for path in owned if path in live_map})
                 _write_freeze(
                     root, task_id=task_id, lease_id=lease_id,
                     file_hashes=file_hashes, bound_hashes=four,

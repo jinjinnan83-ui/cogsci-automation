@@ -22,6 +22,7 @@ import time
 import uuid
 from pathlib import Path
 
+from stage_validation import FitStageFailure
 from llm import LLMClient, LLMContextLimit, LLMError
 from primitives import (
     FACE_ROIS, MAIN_ROIS, SUPPORTED_TESTS, atomic_json, atomic_text, brain_bundle_digest, canonical_sha256,
@@ -667,24 +668,30 @@ def verify_guards(guards_path: Path, plan: dict, *, full: bool, code_dir: Path |
     if missing_checks:
         raise ValueError(f"Missing planned analysis checks: {sorted(missing_checks)}")
     if full:
-        for spec in plan.get("statistics", []):
-            test = spec["test"]
-            if test in {"estimate", "custom"}:
-                continue
-            expected = {"n": spec["n"], "alternative": spec.get("alternative", "two-sided")}
-            if test == "within_subject_roi_permutation":
-                expected["n_roi"] = spec["n_roi"]
-            if test == "paired_tost":
-                expected["margin"] = float(spec["margin"])
-            if test in {"paired_t", "paired_tost"}:
-                expected["alpha"] = float(spec.get("alpha", .05))
-            if not any(all(event.get(k) == v for k, v in expected.items()) for event in events.get(test, [])):
-                raise ValueError(f"Full run did not execute {test} with {expected}")
-            family_size = spec.get("family_size", 1)
-            if spec.get("correction") == "holm" and family_size > 1 and not any(event.get("family_size") == family_size
-                                           for event in events.get("holm_adjust", [])):
-                raise ValueError(f"Full run did not execute Holm adjustment for family_size={family_size}")
+        verify_statistical_events(guards_path, plan)
     return guards
+
+
+def verify_statistical_events(guards_path: Path, plan: dict) -> None:
+    events = read_json(guards_path).get("events", {}) if guards_path.is_file() else {}
+    for spec in plan.get("statistics", []):
+        test = spec["test"]
+        if test in {"estimate", "custom"}:
+            continue
+        expected = {"n": spec["n"], "alternative": spec.get("alternative", "two-sided")}
+        if test == "within_subject_roi_permutation":
+            expected["n_roi"] = spec["n_roi"]
+        if test == "paired_tost":
+            expected["margin"] = float(spec["margin"])
+        if test in {"paired_t", "paired_tost"}:
+            expected["alpha"] = float(spec.get("alpha", .05))
+        if not any(all(event.get(k) == v for k, v in expected.items()) for event in events.get(test, [])):
+            raise ValueError(f"Full run did not execute {test} with {expected}")
+        family_size = spec.get("family_size", 1)
+        if spec.get("correction") == "holm" and family_size > 1 and not any(event.get("family_size") == family_size
+                                       for event in events.get("holm_adjust", [])):
+            raise ValueError(f"Full run did not execute Holm adjustment for family_size={family_size}")
+
 
 
 def append_lesson(root: Path, status: str, note: str, *, retries: int = 0) -> None:
@@ -725,6 +732,7 @@ class Reproduction:
         if args.paper.suffix.lower() == ".pdf" and not shutil.which("pdftotext"):
             raise RuntimeError("pdftotext is required to parse PDF inputs.")
         self.args = args
+        self.execution_mode = getattr(args, "execution_mode", "legacy")
         self.backend, self.env_root, runtime_id = resolve_runtime(
             getattr(args, "backend", "auto"), args.runtime
         )
@@ -794,6 +802,11 @@ class Reproduction:
             **{f"asset:{name}": brain_bundle_digest(path, verify_contents=False) if name == "brain" else asset_digest(path)
                for name, path in self.assets.items()},
             "primitives.py": sha256_file(ROOT / "primitives.py"),
+            "execution_mode": self.execution_mode,
+            "stage_modules": {name: sha256_file(ROOT / name) for name in (
+                "staged_execution.py", "stage_review.py", "stage_validation.py", "task_staging.py",
+                "beads_host.py", "prompt_assembler.py", "repo_contract.py",
+            )},
             "runner": sha256_file(Path(__file__).resolve()),
             "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),
             "expert_checklist": hashlib.sha256(raw_checklist.encode()).hexdigest(),
@@ -1084,7 +1097,52 @@ class Reproduction:
             feedback = {"kind": "review", "issues": compact_issues, "paths": paths}
             checkpoint()
 
-    def run_container(self, code: Path, output: Path, shards: Path, mode: str, *, read_only=False) -> dict:
+    def run_pipeline(self, code: Path, output: Path, shards: Path, mode: str, *, clean=False) -> dict:
+        """Run the upstream fit in isolation and expose its verified output read-only."""
+        fit = code / "fit"
+        if not fit.exists():
+            return self.run_container(code, output, shards, mode, read_only=True)
+        if not (fit / "reproduce.sh").is_file():
+            raise ValueError("fit/reproduce.sh is required for the fit stage")
+        key = canonical_sha256({
+            "fit": file_map(fit), "mode": mode, "inputs": self.inputs,
+            "gpu": self.args.gpu, "plan": sha256_file(self.root / "plan.locked.json"),
+        })
+        cache = self.work / (f"clean-fit-{uuid.uuid4().hex}" if clean else "fit_outputs")
+        cache.mkdir(exist_ok=True)
+        record = cache / (key + ".json")
+        if record.exists() and not clean:
+            saved = read_json(record)
+            fit_out = cache / saved["directory"]
+            if fit_out.parent != cache or fit_out.is_symlink() or file_map(fit_out) != saved["files"]:
+                raise ValueError("Frozen fit artifacts differ from the host record")
+        else:
+            attempt = uuid.uuid4().hex
+            fit_out = cache / attempt
+            fit_out.mkdir()
+            fit_shards = cache / (attempt + "-shards")
+            fit_shards.mkdir()
+            result = self.run_container(fit, fit_out, fit_shards, mode, read_only=True)
+            if result["exit_code"]:
+                raise FitStageFailure(f"Fit stage failed ({result['log']}): {result['tail']}")
+            files = file_map(fit_out)
+            if not (files.keys() - {"guards.json"}):
+                raise FitStageFailure("Fit stage produced no intermediate artifacts")
+            fit_plan = {**read_json(self.root / "plan.locked.json"), "checks": []}
+            try:
+                verify_guards(fit_out / "guards.json", fit_plan, full=False, code_dir=fit)
+            except (ValueError, OSError) as exc:
+                raise FitStageFailure(f"Fit artifact validation failed: {exc}") from exc
+            if not clean:
+                atomic_json(record, {"directory": attempt, "files": files})
+        return self.run_analysis(code, output, shards, mode, fit_out)
+
+    def run_analysis(self, code, output, shards, mode, fit_out):
+        if (fit_out / "guards.json").exists():
+            shutil.copyfile(fit_out / "guards.json", output / "guards.json")
+        return self.run_container(code, output, shards, mode, read_only=True, fit_output=fit_out)
+
+    def run_container(self, code: Path, output: Path, shards: Path, mode: str, *, read_only=False, fit_output=None) -> dict:
         remaining = int(self.args.seconds - (time.monotonic() - self.started))
         if remaining < 5:
             raise RuntimeError("Run time budget exhausted")
@@ -1103,6 +1161,8 @@ class Reproduction:
             (ROOT / "primitives.py", "/support/primitives.py", True),
             *((path, f"/inputs/{key}", True) for key, path in mounted.items()),
         ]
+        if fit_output is not None:
+            mounts.append((fit_output, "/fit", True))
         clean_env = None
         if self.backend == "bwrap":
             assert self.env_root is not None
@@ -1302,13 +1362,15 @@ class Reproduction:
         shards.mkdir(parents=True, exist_ok=True)
         directory = self.work / f"{mode}-{code_digest}-{uuid.uuid4().hex[:6]}"
         directory.mkdir()
-        result = self.run_container(self.code, directory, shards, mode, read_only=True)
+        result = self.run_pipeline(self.code, directory, shards, mode)
         self.last_out_dir = directory
         if result["exit_code"] == 0:
             file_map(directory)
             verify_guards(directory / "guards.json", plan, full=(mode == "full"), code_dir=self.code)
             if mode == "check":
                 load_results(directory / "smoke.csv", plan, full=False)
+                if (self.code / "fit").exists():
+                    verify_statistical_events(directory / "guards.json", plan)
                 self.known_code = code
             else:
                 load_results(directory / "results.csv", plan)
@@ -1365,6 +1427,9 @@ class Reproduction:
         }
 
     def execute(self, plan: dict, repair_note: str = "") -> None:
+        if getattr(self, "execution_mode", "legacy") == "staged":
+            from staged_execution import execute_stages
+            return execute_stages(self, plan, repair_note)
         done = self.root / "execution.done.json"
         if not repair_note and done.exists() and read_json(done).get("code") == file_map(self.code):
             return
@@ -1498,7 +1563,7 @@ class Reproduction:
             clean_shards = self.work / f"clean_shards-{uuid.uuid4().hex[:8]}"
             out.mkdir()
             clean_shards.mkdir(parents=True)
-            result = self.run_container(frozen, out, clean_shards, "full", read_only=True)
+            result = self.run_pipeline(frozen, out, clean_shards, "full", clean=True)
             if result["exit_code"]:
                 raise RuntimeError(f"Independent replay failed ({result['log']}): {result['tail'][-600:]}")
             artifacts = file_map(out)
@@ -1623,6 +1688,7 @@ def main() -> int:
     parser.add_argument("--turns", type=int, default=24)
     parser.add_argument("--context-bytes", type=int, default=EXECUTION_CONTEXT_BYTES,
                         help="Bound the UTF-8 size of the executor's message window")
+    parser.add_argument("--execution-mode", choices=("staged", "legacy"), default="staged")
     parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
     if min(args.seconds, args.tokens, args.turns, getattr(args, "context_bytes", EXECUTION_CONTEXT_BYTES)) <= 0:
@@ -1653,7 +1719,7 @@ def main() -> int:
             except (RuntimeError, ValueError) as verify_exc:
                 if verify_attempt == 1:
                     raise
-                repair_note = str(verify_exc)
+                repair_note = verify_exc if isinstance(verify_exc, FitStageFailure) else str(verify_exc)
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         out_dir = args.output.resolve()
         out_dir.mkdir(parents=True, exist_ok=True)

@@ -1472,6 +1472,22 @@ def evaluate_ready_for_full(
     }
 
 
+class FitStageFailure(ValueError):
+    """The host observed a failure in the isolated upstream fit invocation."""
+
+
+def is_fit_prerequisite(root: Path, task_id: str) -> bool:
+    """Only the host-locked, claim-free upstream fit task can submit fit artifacts."""
+    path = root / "initial_code_plan.json"
+    if task_id != "fit" or not path.is_file():
+        return False
+    tasks = read_json(path)["tasks"]
+    return any(t["id"] == "fit" and t.get("kind") == "fit_artifacts"
+               and not t.get("claims") and not t.get("checks")
+               and set(t["owned_files"]) == {"fit/reproduce.sh", "fit/model.py"}
+               for t in tasks)
+
+
 def validate_and_test_staged_tree(
     *,
     run_root: Path,
@@ -1509,7 +1525,9 @@ def validate_and_test_staged_tree(
     staged_files = _local_file_map(staging_dir)
     if canonical_sha256(staged_files) != staged_tree_hash:
         raise GuardValidationError("STAGED_HASH_DRIFT", "Staged tree changed before test execution")
-    if "reproduce.sh" not in staged_files:
+    fit_only = is_fit_prerequisite(run_root, task_id)
+    entry = "fit/reproduce.sh" if fit_only else "reproduce.sh"
+    if entry not in staged_files:
         raise GuardValidationError(
             "MISSING_REPRODUCE_SH",
             "Staged tree lacks reproduce.sh; T04-B requires executing `bash reproduce.sh check`",
@@ -1588,7 +1606,7 @@ def validate_and_test_staged_tree(
 
     smoke_path = out_dir / "smoke.csv"
     smoke_rows: list[dict] = []
-    if smoke_path.is_file() or not is_prerequisite_loader_only:
+    if smoke_path.is_file() or not (is_prerequisite_loader_only or fit_only):
         try:
             smoke_rows = ra.load_results(smoke_path, plan, full=False)
         except Exception as exc:  # noqa: BLE001
