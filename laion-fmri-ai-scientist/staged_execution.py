@@ -20,7 +20,7 @@ def task_graph(plan):
          "claims": [], "checks": [], "depends_on": [], "contract_slices": slices,
          "owned_files": ["fit/reproduce.sh", "fit/model.py"]},
         {"id": "analysis", "title": "Verify statistics and produce result tables and figures",
-         "claims": claims, "checks": plan["checks"], "depends_on": ["fit"], "contract_slices": slices,
+         "claims": claims, "checks": plan.get("checks", []), "depends_on": ["fit"], "contract_slices": slices,
          "owned_files": ["reproduce.sh", "analysis.py", "figures.py"]},
     ]}
 

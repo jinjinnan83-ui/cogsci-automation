@@ -67,7 +67,7 @@ class FitPipelineTests(unittest.TestCase):
             run.kimi = SimpleNamespace(hostname="kimi.test", model="kimi")
             run.reviewer = SimpleNamespace(hostname="deepseek.test", model="deepseek")
             plan = {"claims": [{"id": "c", "primary_metric": "m", "control_metrics": []}],
-                    "response_source": "none", "protocol": "main", "checks": [],
+                    "response_source": "none", "protocol": "main",
                     "rois": [], "statistics": [], "data_access": {}}
             if runtime:
                 plan["statistics"] = [{"test": "exact_sign_flip", "n": 5, "alternative": "greater"}]
