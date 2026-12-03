@@ -234,7 +234,7 @@ def _compliant_full_analysis_py(*, include_c2: bool = True, include_stats: bool 
     if include_c2:
         perm_expr = "perm_res['effect']" if include_stats else "0.42"
         lines += [
-            f"rows.append(('C2_cross_roi_consistency', 'profile_perm_r', f'{{float({perm_expr}):.6f}}'))",
+            f"rows.append(('C2_cross_roi_consistency', 'profile_perm_r', format(float({perm_expr}), '.6f')))",
             "rows.append(('C2_cross_roi_consistency', 'eba_mean_r', f'{float(np.mean(eba_scores)):.6f}'))",
         ]
     lines += [

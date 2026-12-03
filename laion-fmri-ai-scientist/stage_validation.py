@@ -1029,25 +1029,6 @@ def _mount_view_script(
     lines.append(f'mount --bind {q(plan_path)} "$root/plan.json"')
     lines.append('mount -o remount,bind,ro "$root/plan.json"')
     lines.append('mount -o remount,bind,ro "$root"')
-    lines.extend([
-        "export PATH=/usr/bin:/bin",
-        "export HOME=/tmp",
-        "export TMPDIR=/tmp",
-        "export MPLCONFIGDIR=/tmp/mpl",
-        "export PYTHONDONTWRITEBYTECODE=1",
-        "export PYTHONPATH=/support",
-        "export LAION_GUARDS_PATH=/out/guards.json",
-        "export LAION_SHARDS_DIR=/shards",
-        "export LAION_OUT_DIR=/out",
-        "export OUTPUT=/out",
-        "export LAION_PLAN_PATH=/plan.json",
-    ])
-    for key in ("laion", "laion_main"):
-        if key in mounted:
-            lines.append(f"export LAION_DATA_ROOT=/inputs/{key}")
-            break
-    for key in sorted(mounted):
-        lines.append(f"export LAION_INPUT_{key.upper()}=/inputs/{key}")
     # Replace PID 1. chroot(1) changes this process's root and cwd before it
     # execs the jailed shell, so /proc/1/root and /proc/1/cwd are inside the jail
     # before reproduce.sh starts. A bare chroot command would leave PID 1 on the host.
@@ -1059,8 +1040,8 @@ def _mount_view_script(
 class LocalSubprocessRunner:
     """Run `bash reproduce.sh` inside the mount view used by `Reproduction.run_container`.
 
-    The process is entered with `unshare` (user, mount, pid). PID 1 then execs
-    `chroot`, so its root and cwd are inside the jail before staged code runs.
+    Bubblewrap builds a read-only system view including nested system mounts.
+    On hosts without bubblewrap, unshare and chroot construct the jailed mount view.
     The jail sees `/code`, `/out`, `/shards`, `/support/primitives.py`,
     `/inputs/<asset>`, and `/plan.json`, plus a read-only system tree
     (`/usr`, `/bin`, `/lib`, `/etc`). A failed read-only remount aborts the script.
@@ -1102,10 +1083,14 @@ class LocalSubprocessRunner:
             if access.get(name) and (name != "brain" or uses_brain)
         }
 
-        if shutil.which("unshare") is None:
+        for key in mounted:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+                raise GuardValidationError("SANDBOX_UNAVAILABLE", f"Invalid asset name {key!r}")
+        bubblewrap = shutil.which("bwrap")
+        if not bubblewrap and shutil.which("unshare") is None:
             raise GuardValidationError(
                 "SANDBOX_UNAVAILABLE",
-                "unshare is required to run staged code in the run_container mount view",
+                "bwrap or unshare is required for isolated stage execution",
             )
         logs_dir = self.run_root / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -1131,27 +1116,45 @@ class LocalSubprocessRunner:
                     _patch_primitives_source(prim_src, _PRIVATE_MATH_IMPORT),
                     encoding="utf-8",
                 )
-            root = tmp_dir / "root"
-            root.mkdir()
-            script = _mount_view_script(
-                root=root,
-                code_copy=code_copy,
-                output=output,
-                shards=shards,
-                support=support,
-                plan_path=plan_path,
-                mounted=mounted,
-                mode=mode,
-                read_only=read_only,
-            )
+            if bubblewrap:
+                command = [bubblewrap, "--unshare-all", "--die-with-parent", "--new-session"]
+                for system in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
+                    path = Path(system)
+                    if path.is_symlink():
+                        command += ["--symlink", os.readlink(path), system]
+                    elif path.is_dir():
+                        command += ["--ro-bind", system, system]
+                command += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                            "--dir", "/inputs", "--dir", "/tmp/mpl",
+                            "--ro-bind" if read_only else "--bind", str(code_copy), "/code",
+                            "--bind", str(output), "/out", "--bind", str(shards), "/shards",
+                            "--ro-bind", str(support), "/support",
+                            "--ro-bind", str(plan_path), "/plan.json"]
+                for key, asset in mounted.items():
+                    command += ["--ro-bind", str(asset), f"/inputs/{key}"]
+                command += ["--remount-ro", "/", "--chdir", "/code", "/bin/bash", "reproduce.sh", mode]
+            else:
+                root = tmp_dir / "root"
+                root.mkdir()
+                script = _mount_view_script(root=root, code_copy=code_copy, output=output,
+                                            shards=shards, support=support, plan_path=plan_path,
+                                            mounted=mounted, mode=mode, read_only=read_only)
+                command = ["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private",
+                           "--pid", "--fork", "--kill-child", "bash", "-c", script]
+            environment = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp",
+                           "MPLCONFIGDIR": "/tmp/mpl", "PYTHONDONTWRITEBYTECODE": "1",
+                           "PYTHONPATH": "/support", "LAION_GUARDS_PATH": "/out/guards.json",
+                           "LAION_SHARDS_DIR": "/shards", "LAION_OUT_DIR": "/out",
+                           "OUTPUT": "/out", "LAION_PLAN_PATH": "/plan.json"}
+            environment.update({f"LAION_INPUT_{key.upper()}": f"/inputs/{key}" for key in mounted})
+            for key in ("laion", "laion_main"):
+                if key in mounted:
+                    environment["LAION_DATA_ROOT"] = f"/inputs/{key}"
+                    break
             try:
                 with log_path.open("wb") as handle:
                     proc = subprocess.run(
-                        [
-                            "unshare", "--user", "--map-root-user", "--mount",
-                            "--propagation", "private", "--pid", "--fork", "--kill-child",
-                            "bash", "-c", script,
-                        ],
+                        command, env=environment,
                         stdout=handle,
                         stderr=subprocess.STDOUT,
                         timeout=self.timeout_seconds,
