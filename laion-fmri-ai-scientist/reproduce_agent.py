@@ -1571,21 +1571,24 @@ class Reproduction:
             for i, row in enumerate(rows)
         ]
         atomic_json(self.root / "claim_to_source_map.json", mapping)
-        lines = [
-            "# LAION 复现实验报告", "", f"**结论评级**：`{grade}`", "", summary.strip(), "",
-            f"响应来源：`{plan.get('response_source', 'measured')}`。", "",
-            f"终审范围：{FINAL_AUDIT_SCOPE}", "",
-            *(["## 统计分辨率预检", ""] if preflight["tests"] else []),
-            *[f"- `{t['test']}` (n={t['n']}, family={t['family_size']}): min_attainable_p={t['minimum_decision_p']:.4f}"
-              + (f", MDE_80%={t['mde_standardized_80pct_power']:.3f}" if "mde_standardized_80pct_power" in t else "")
-              + (f", TOST_power0={t['tost_power_at_zero_difference']:.3f}" if "tost_power_at_zero_difference" in t else "")
-              for t in preflight["tests"]],
-            "", "## 干净沙箱独立复跑结果", "",
-            *[f"- `{row['claim_id']}` / `{row['metric']}` = {row['value']}" for row in rows],
-            "", f"正式数据文件：`{out.name}/results.csv`。",
-            *([f"图表目录：`{out.name}/figures/`。"] if figures else []),
-        ]
-        atomic_text(self.root / "report.md", "\n".join(lines) + "\n")
+        from report_writer import write_verified_report
+
+        write_verified_report(
+            run_root=self.root,
+            model_fn=self.model,
+            kimi_client=self.kimi,
+            image_part_fn=image_part,
+            plan=plan,
+            preflight=preflight,
+            rows=rows,
+            figures=figures,
+            out_name=out.name,
+            grade=grade,
+            summary=summary,
+            audit_scope=FINAL_AUDIT_SCOPE,
+            figure_audit=visual,
+            verdicts=VERDICTS,
+        )
         atomic_json(self.root / "completion.done.json", self.completion_hashes())
         append_lesson(self.root, f"completed:{grade}", f"rois={plan['rois']}", retries=self.retry_count)
 
