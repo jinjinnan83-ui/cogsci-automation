@@ -1,0 +1,6 @@
+---
+description: 多模型协作约定，以仓库根目录 AGENTS.md 为准
+alwaysApply: true
+---
+
+开始改文件前，阅读并遵守仓库根目录的 [AGENTS.md](../../AGENTS.md)。认领、分支、变更记录和审查都以该文件为准。本规则不重复那些条款。
