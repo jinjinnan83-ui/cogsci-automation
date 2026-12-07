@@ -40,6 +40,23 @@ FORBIDDEN_NAMES = {
 }
 IDENTIFIER = re.compile(r"[a-z0-9_|]{1,80}")
 EXECUTION_CONTEXT_BYTES = 96_000
+# Chosen operating points, not a measured context window. Review 15 records
+# one successful kimi-k3.1-pro prompt of 64,871 tokens, which is only a lower bound.
+EXEC_PROMPT_HIGH = 42_000
+EXEC_PROMPT_LOW = 22_000
+# Tool-call duration that triggers an opportunistic fold. The exported turing
+# run3 log still showed a cache hit at 204.6s and a miss at 387.8s. 280s sits
+# inside that open interval; it is a threshold, not a measured TTL.
+EXEC_CACHE_TTL_FOLD_SECONDS = 280
+EXEC_FOLD_ARGUMENT_CHARS = 1024
+EXEC_FOLD_SHORT_TOOL_CHARS = 400
+# Same bound as a read_file text payload. Larger write/edit arguments are rejected
+# by the tool instead of being copied into the next request.
+TOOL_TEXT_CHARS = 8_000
+# Sandbox logs are not visible to read_file, so a folded run_* result keeps
+# this much of the tail instead of a few hundred characters.
+EXEC_FOLD_LOG_CHARS = 1200
+EXEC_CACHE_PRICE_FRACTION = 0.1
 FINAL_AUDIT_SCOPE = "冻结代码、正式复跑结果和锁定计划；原论文由规划审查核对。"
 VERDICTS = {"fully", "mostly", "partially", "mostly not", "not at all", "unclear"}
 PARAMS = {
@@ -266,8 +283,8 @@ def tool_schemas() -> list[dict]:
     descriptions = {
         "list_files": "List one directory level (pass '' for root overview, 'inputs/<asset>' or a subpath).",
         "read_file": "Read a focused UTF-8 range (inclusive 1-based, up to 400 lines or 8000 chars); narrow the range if truncated.",
-        "write_file": "Create or overwrite a UTF-8 file in the candidate directory.",
-        "edit_file": "Replace one exact unique substring `old` with `new` in a candidate file.",
+        "write_file": "Create or overwrite a UTF-8 file in the candidate directory. content must be at most 8000 characters.",
+        "edit_file": "Replace one exact unique substring `old` with `new` in a candidate file. Each of old and new must be at most 8000 characters.",
         "run_check": "Run `bash reproduce.sh check` in sandbox; verifies the smoke table and locked checks.",
         "run_experiment": "Run `bash reproduce.sh full` after this exact code passes run_check.",
     }
@@ -282,50 +299,317 @@ def tool_schemas() -> list[dict]:
     ]
 
 
-def execution_messages(prefix: list, turns: list, max_bytes: int) -> list:
-    """Build a bounded request from a fixed prefix and complete recent tool turns."""
-    def size(value):
-        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+class ToolPairingError(AssertionError):
+    """The request view has an orphan tool message or a mismatched tool_call id."""
 
-    if size(prefix) > max_bytes:
-        raise ValueError("Locked plan and execution instructions exceed the execution context budget")
-    remaining = max_bytes - size(prefix)
-    tail, retained = [], 0
-    for turn in reversed(turns):
-        block = [turn["reply"], *turn["results"]]
-        if not turn["reply"].get("tool_calls"):
-            block.append({"role": "user", "content": "Call tools until run_experiment succeeds."})
-        cost = size(block) + 1
-        if cost > remaining:
+
+def message_byte_size(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _require_tool_text(label: str, value) -> None:
+    """Reject write/edit payloads larger than one read_file text result."""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if len(value) > TOOL_TEXT_CHARS:
+        raise ValueError(
+            f"{label} exceeds {TOOL_TEXT_CHARS} characters ({len(value)}); "
+            "split it into smaller write_file or edit_file calls"
+        )
+
+
+def cached_prompt_tokens(usage: dict | None) -> int | None:
+    """Read a cache-hit count without treating a missing field as zero."""
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        for key in ("cached_tokens", "cache_read_tokens", "cache_read_input_tokens"):
+            value = details.get(key)
+            if type(value) is int and value >= 0:
+                return value
+    for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
+        value = usage.get(key)
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
+def billing_equivalent(prompt_tokens: int, cached_tokens: int) -> float:
+    """Uncached tokens plus cached tokens at the 10% rate assumed in review 15."""
+    cached = min(max(int(cached_tokens), 0), int(prompt_tokens))
+    return (int(prompt_tokens) - cached) + EXEC_CACHE_PRICE_FRACTION * cached
+
+
+def _one_line(text: str, limit: int) -> str:
+    flat = " ".join(str(text).split())
+    if len(flat) <= limit:
+        return flat
+    head = max(1, limit // 2)
+    tail = max(1, limit - head - 1)
+    return flat[:head] + "…" + flat[-tail:]
+
+
+def fold_arguments(raw: str) -> str:
+    """Keep short arguments. Fold long ones to a short JSON object string."""
+    if not isinstance(raw, str):
+        return "{}"
+    if len(raw) <= EXEC_FOLD_ARGUMENT_CHARS:
+        return raw
+    path = ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
+            path = parsed["path"]
+    except ValueError:
+        path = ""
+    return json.dumps({"path": path, "_folded_chars": len(raw)}, ensure_ascii=False, separators=(",", ":"))
+
+
+def fold_tool_content(name: str, content: str) -> str:
+    """Fold one heavy tool result to a single-line JSON summary. Short results stay."""
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+    if len(content) <= EXEC_FOLD_SHORT_TOOL_CHARS:
+        return content
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return json.dumps(
+            {"_folded_chars": len(content), "excerpt": _one_line(content, EXEC_FOLD_LOG_CHARS)},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+    if name == "read_file":
+        summary = {
+            "path": payload.get("path", ""),
+            "range": [payload.get("start"), payload.get("end")],
+            "_folded_chars": len(content),
+        }
+        if payload.get("truncated"):
+            summary["truncated"] = True
+        if payload.get("error"):
+            summary["error"] = _one_line(str(payload["error"]), EXEC_FOLD_LOG_CHARS)
+        return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if name in {"run_check", "run_experiment"}:
+        summary = {"_folded_chars": len(content)}
+        if "exit_code" in payload:
+            summary["exit_code"] = payload["exit_code"]
+        if payload.get("log"):
+            summary["log"] = payload["log"]
+        if payload.get("error"):
+            summary["error"] = _one_line(str(payload["error"]), EXEC_FOLD_LOG_CHARS)
+        tail = payload.get("tail")
+        if isinstance(tail, str) and tail.strip():
+            summary["tail_excerpt"] = _one_line(tail, EXEC_FOLD_LOG_CHARS)
+        return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    summary = {"_folded_chars": len(content)}
+    for key in ("written", "edited", "skipped"):
+        if key in payload:
+            summary[key] = payload[key]
+    if payload.get("error"):
+        summary["error"] = _one_line(str(payload["error"]), EXEC_FOLD_LOG_CHARS)
+    if isinstance(payload.get("entries"), list):
+        summary["entries_count"] = len(payload["entries"])
+    return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+
+
+def _fold_assistant(reply: dict) -> dict:
+    folded = {"role": "assistant", "content": reply.get("content")}
+    if reply.get("reasoning_content"):
+        folded["reasoning_content"] = reply["reasoning_content"]
+    calls = reply.get("tool_calls") or []
+    if calls:
+        folded["tool_calls"] = [{
+            "id": call.get("id"),
+            "type": call.get("type", "function"),
+            "function": {
+                "name": (call.get("function") or {}).get("name", ""),
+                "arguments": fold_arguments((call.get("function") or {}).get("arguments", "")),
+            },
+        } for call in calls]
+    return folded
+
+
+def _raw_turn_messages(turn: dict) -> list:
+    reply = turn["reply"]
+    block = [reply, *turn.get("results", [])]
+    if not reply.get("tool_calls"):
+        block.append({"role": "user", "content": "Call tools until run_experiment succeeds."})
+    return block
+
+
+def fold_turn(turn: dict) -> list:
+    """B+E2 view of one complete turn. Depends only on that turn."""
+    reply = _fold_assistant(turn["reply"])
+    names = [((call.get("function") or {}).get("name", "")) for call in reply.get("tool_calls") or []]
+    messages = [reply]
+    for index, result in enumerate(turn.get("results") or []):
+        name = names[index] if index < len(names) else ""
+        messages.append({
+            "role": "tool",
+            "tool_call_id": result.get("tool_call_id"),
+            "content": fold_tool_content(name, result.get("content", "")),
+        })
+    if not reply.get("tool_calls"):
+        messages.append({"role": "user", "content": "Call tools until run_experiment succeeds."})
+    return messages
+
+
+def complete_turn_count(turns: list) -> int:
+    """Stop at the first turn whose tool results are not all recorded."""
+    count = 0
+    for turn in turns:
+        calls = (turn.get("reply") or {}).get("tool_calls") or []
+        if len(turn.get("results") or []) < len(calls):
             break
-        tail.append(block)
-        retained += 1
-        remaining -= cost
-    older = turns[:len(turns) - retained]
-    notes = []
-    if older:
-        for turn in older[-6:]:
-            calls = turn["reply"].get("tool_calls") or []
-            for call, result in list(zip(calls, turn["results"]))[-3:]:
-                try:
-                    path = json.loads(call["function"]["arguments"]).get("path", "")
-                    output = json.loads(result["content"])
-                    outcome = str(output.get("error") or (
-                        f"exit {output['exit_code']}" if "exit_code" in output else "completed"
-                    ))
-                except (KeyError, TypeError, ValueError, AttributeError):
-                    path, outcome = "", "recorded"
-                notes.append(f"{call['function']['name']} {str(path)[:100]}: {outcome[:200]}")
-        summary = {"role": "user", "content": (
-            f"Folded {len(older)} earlier execution turns. "
-            "Files on disk are current; use targeted reads if needed.\n" + "\n".join(notes)
-        )}
-        while notes and size(summary) + 1 > remaining:
-            notes.pop(0)
-            summary["content"] = summary["content"].split("\n", 1)[0] + "\n" + "\n".join(notes)
-        if size(summary) + 1 <= remaining:
-            prefix = [*prefix, summary]
-    return [*prefix, *(m for block in reversed(tail) for m in block)]
+        count += 1
+    return count
+
+
+def execution_view(prefix: list, turns: list, folded_until: int) -> list:
+    """Request view. `turns` must already be complete. Folding does not mutate them."""
+    cursor = max(0, min(int(folded_until), len(turns)))
+    messages = list(prefix)
+    for turn in turns[:cursor]:
+        messages.extend(fold_turn(turn))
+    for turn in turns[cursor:]:
+        messages.extend(_raw_turn_messages(turn))
+    return messages
+
+
+def request_messages(prefix: list, turns: list, folded_until: int) -> tuple[list, int]:
+    complete = complete_turn_count(turns)
+    cursor = max(0, min(int(folded_until), complete))
+    return execution_view(prefix, turns[:complete], cursor), cursor
+
+
+def assert_tool_pairing(messages: list) -> None:
+    """Each assistant tool_calls id is matched, in order, by the following tool messages."""
+    pending: list = []
+    for index, message in enumerate(messages):
+        role = message.get("role")
+        calls = message.get("tool_calls") if role == "assistant" else None
+        if calls:
+            if pending:
+                raise ToolPairingError(f"assistant tool_calls at message {index} before the previous ids were matched")
+            pending = [call.get("id") for call in calls]
+            continue
+        if role == "tool":
+            if not pending:
+                raise ToolPairingError(f"orphan tool message at message {index}")
+            expected = pending.pop(0)
+            if message.get("tool_call_id") != expected:
+                raise ToolPairingError(
+                    f"tool_call_id {message.get('tool_call_id')!r} != {expected!r} at message {index}"
+                )
+            continue
+        if pending:
+            raise ToolPairingError(f"role {role!r} at message {index} interrupted unmatched tool_calls {pending}")
+    if pending:
+        raise ToolPairingError(f"unmatched tool_call ids: {pending}")
+
+
+def estimate_prompt_tokens(messages: list, measured_tokens: int | None, measured_bytes: int | None) -> float:
+    """Scale by the previous request when we have one; otherwise bytes/4, an estimate."""
+    size = message_byte_size(messages)
+    if (isinstance(measured_tokens, int) and isinstance(measured_bytes, int)
+            and measured_bytes > 0 and measured_tokens >= 0):
+        return size * (measured_tokens / measured_bytes)
+    return size / 4
+
+
+def advance_folded_until(
+    prefix: list, turns: list, folded_until: int, *,
+    measured_tokens: int | None, measured_bytes: int | None,
+    high: int, low: int, force: bool = False,
+) -> int:
+    """Fold from the view about to be sent.
+
+    The trigger is the estimate of that view (previous tokens/bytes ratio, or
+    bytes/4 when prompt_tokens is missing), not the previous request's token
+    count alone. Folding stops at the latest complete turn even if the
+    estimate is still above `low`. `reasoning_content` is not folded, so a
+    view can remain above `low`.
+    """
+    complete = complete_turn_count(turns)
+    cursor = max(0, min(int(folded_until), complete))
+    if complete == 0:
+        return 0
+    if force:
+        return max(cursor, complete - 1)
+    if cursor >= complete - 1:
+        return cursor
+    outgoing = estimate_prompt_tokens(
+        execution_view(prefix, turns[:complete], cursor),
+        measured_tokens, measured_bytes,
+    )
+    if outgoing < high:
+        return cursor
+    while cursor < complete - 1:
+        view = execution_view(prefix, turns[:complete], cursor)
+        if estimate_prompt_tokens(view, measured_tokens, measured_bytes) <= low:
+            break
+        cursor += 1
+    return cursor
+
+
+def fold_through(prefix: list, turns: list, folded_until: int) -> int:
+    """Emergency fold. Keep the latest complete turn raw until older turns are folded."""
+    complete = complete_turn_count(turns)
+    cursor = max(0, min(int(folded_until), complete))
+    if complete == 0:
+        return 0
+    if cursor < complete - 1:
+        return complete - 1
+    return complete
+
+
+def empty_usage_totals() -> dict:
+    return {
+        "prompt_tokens": 0,
+        "cached_tokens": 0,
+        "billing_equivalent": 0.0,
+        "requests": 0,
+        "cache_unreported": 0,
+        "prompt_tokens_missing": 0,
+    }
+
+
+def record_request_usage(state: dict, usage: dict | None, view_bytes: int) -> dict:
+    """Accumulate raw prompt tokens and the review-15 billing equivalent."""
+    totals = state.setdefault("usage_totals", empty_usage_totals())
+    totals.setdefault("prompt_tokens_missing", 0)
+    prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    if type(prompt) is not int or prompt < 0:
+        totals["prompt_tokens_missing"] = int(totals.get("prompt_tokens_missing") or 0) + 1
+        totals["requests"] = int(totals.get("requests") or 0) + 1
+        return {
+            "prompt_tokens": None,
+            "cached_tokens": None,
+            "billing_equivalent": None,
+            "prompt_tokens_missing": True,
+            "request_view_bytes": view_bytes,
+        }
+    cached = cached_prompt_tokens(usage)
+    totals["prompt_tokens"] = int(totals.get("prompt_tokens") or 0) + prompt
+    totals["requests"] = int(totals.get("requests") or 0) + 1
+    if cached is None:
+        totals["cache_unreported"] = int(totals.get("cache_unreported") or 0) + 1
+        billed = float(prompt)
+    else:
+        totals["cached_tokens"] = int(totals.get("cached_tokens") or 0) + cached
+        billed = billing_equivalent(prompt, cached)
+    totals["billing_equivalent"] = float(totals.get("billing_equivalent") or 0) + billed
+    state["last_prompt_tokens"] = prompt
+    state["last_view_bytes"] = view_bytes
+    return {
+        "prompt_tokens": prompt,
+        "cached_tokens": cached,
+        "billing_equivalent": billed,
+        "request_view_bytes": view_bytes,
+    }
 
 
 def _plan_type_error(name: str, expected: type, value) -> ValueError:
@@ -824,6 +1108,8 @@ class Reproduction:
         )
         if self.kimi.hostname == self.reviewer.hostname or self.kimi.model.lower() == self.reviewer.model.lower():
             raise ValueError("Generation and review require distinct provider hosts and model families")
+        if self.repairer.model.lower() == self.reviewer.model.lower():
+            raise ValueError("Schema repair and scientific review must use different models")
         self.known_code = None
 
     def model(self, client: LLMClient, messages: list[dict], *, json_output=False, tools=None):
@@ -913,7 +1199,7 @@ class Reproduction:
             audit = read_json(self.root / "audit.json")
             if audit.get("plan_sha256") != sha256_file(path) or audit.get("verdict") != "PASS":
                 raise ValueError("Audit and locked plan disagree")
-            validate_plan(plan, legacy_identifiers=True)
+            validate_plan(plan, legacy_identifiers=bool(getattr(self.args, "legacy_identifiers", False)))
             self._validate_data_access(plan)
             preflight = check_stat_reachability(plan)
             if preflight["blocking_issues"]:
@@ -1275,13 +1561,16 @@ class Reproduction:
                 lines = list(itertools.islice(handle, start - 1, end))
             block = "".join(lines).rstrip("\n")
             return {"path": path, "start": start, "end": start + len(lines) - 1,
-                    "text": block[:8000], "truncated": len(block) > 8000}
+                    "text": block[:TOOL_TEXT_CHARS], "truncated": len(block) > TOOL_TEXT_CHARS}
         if name == "write_file":
+            _require_tool_text("write_file content", args.get("content"))
             target = relative_file(self.code, args["path"])
             target.parent.mkdir(parents=True, exist_ok=True)
             atomic_text(target, args["content"])
             return {"written": args["path"]}
         if name == "edit_file":
+            _require_tool_text("edit_file old", args.get("old"))
+            _require_tool_text("edit_file new", args.get("new"))
             target = relative_file(self.code, args["path"])
             if not target.is_file():
                 raise ValueError(f"File does not exist: {args['path']}")
@@ -1371,11 +1660,16 @@ class Reproduction:
         done.unlink(missing_ok=True)
         transcript = self.work / "transcript.json"
         identity = canonical_sha256({"plan": plan, "inputs": self.inputs})
-        state = {"identity": identity, "known_code": None, "turns": [], "repair_note": ""}
+        state = {
+            "identity": identity, "known_code": None, "turns": [], "repair_note": "",
+            "folded_until": 0, "usage_totals": empty_usage_totals(),
+        }
         if transcript.exists():
             state = read_json(transcript)
             if state.get("identity") != identity:
                 raise ValueError("Execution transcript differs from the locked plan or run inputs")
+            state.setdefault("folded_until", 0)
+            state.setdefault("usage_totals", empty_usage_totals())
         if repair_note:
             state["repair_note"] = repair_note
         self.known_code = state["known_code"]
@@ -1395,6 +1689,10 @@ class Reproduction:
                 "`full` runs any locked built-in tests or the exact custom method and writes `/out/results.csv` "
                 "(columns: claim_id,metric,value — one row per metric; CIs can use separate endpoints). "
                 "Use the exact locked identifiers as metric and check names. "
+                "Turns before the current tail may replace long tool-call arguments and heavy "
+                "tool results with one-line JSON summaries. The id and name stay, the arguments "
+                "remain valid JSON, and the files on disk stay complete; read a range again if "
+                "a summary is not enough. "
                 "Each claim needs the locked primary_metric and all control_metrics, with finite values, "
                 "or a single metric=not_testable row with a concrete reason in value. "
                 "Use predict_roi if response_source is model or both. "
@@ -1404,7 +1702,11 @@ class Reproduction:
                 "plan": plan, "laion_vision": self.laion_vision, "environment": env_note,
             }, ensure_ascii=False) + prompt_note},
         ]
-        context_bytes = getattr(self.args, "context_bytes", EXECUTION_CONTEXT_BYTES)
+        high = int(getattr(self.args, "prompt_high", EXEC_PROMPT_HIGH))
+        low = int(getattr(self.args, "prompt_low", EXEC_PROMPT_LOW))
+        ttl_seconds = float(getattr(self.args, "cache_ttl_fold_seconds", EXEC_CACHE_TTL_FOLD_SECONDS))
+        if low >= high:
+            raise ValueError("execution prompt low watermark must be below the high watermark")
         tools = tool_schemas()
         while True:
             turn = turns[-1] if turns else None
@@ -1412,20 +1714,37 @@ class Reproduction:
             if not pending:
                 if len(turns) >= self.args.turns:
                     raise RuntimeError(f"Execution turn budget exhausted after {len(turns)} turns; saved execution/transcript.json")
-                messages = execution_messages(prefix, turns, context_bytes)
+                finished_at = state.get("last_request_finished_at")
+                gap = max(0.0, time.time() - float(finished_at)) if isinstance(finished_at, (int, float)) else 0.0
+                tool_sum = float(turns[-1].get("tool_seconds_sum") or 0) if turns else 0.0
+                force = max(gap, tool_sum) >= ttl_seconds
+                folded_until = advance_folded_until(
+                    prefix, turns, int(state.get("folded_until") or 0),
+                    measured_tokens=state.get("last_prompt_tokens"),
+                    measured_bytes=state.get("last_view_bytes"),
+                    high=high, low=low, force=force,
+                )
+                messages, folded_until = request_messages(prefix, turns, folded_until)
+                state["folded_until"] = folded_until
+                view_bytes = message_byte_size(messages)
+                atomic_json(transcript, state)
                 for attempt in range(3):
                     try:
+                        assert_tool_pairing(messages)
                         reply = self.model(self.kimi, messages, tools=tools)
                         break
                     except LLMContextLimit:
-                        next_limit = max(len(json.dumps(prefix, ensure_ascii=False).encode("utf-8")) + 256,
-                                         context_bytes // 2)
-                        compact = execution_messages(prefix, turns, next_limit)
+                        folded_until = fold_through(prefix, turns, folded_until)
+                        compact, folded_until = request_messages(prefix, turns, folded_until)
                         if attempt == 2 or compact == messages:
                             raise
-                        context_bytes, messages = next_limit, compact
+                        messages, view_bytes = compact, message_byte_size(compact)
+                        state["folded_until"] = folded_until
+                        atomic_json(transcript, state)
+                usage = record_request_usage(state, self.kimi.last_usage, view_bytes)
+                state["last_request_finished_at"] = time.time()
                 turn = {"reply": reply, "results": [], "inflight": None,
-                        "prompt_tokens": self.kimi.last_usage.get("prompt_tokens")}
+                        "max_tool_seconds": 0, "tool_seconds_sum": 0, **usage}
                 turns.append(turn)
                 atomic_json(transcript, state)
             calls = turn["reply"].get("tool_calls") or []
@@ -1438,6 +1757,7 @@ class Reproduction:
                 else:
                     turn["inflight"] = call["id"]
                     atomic_json(transcript, state)
+                    started = time.monotonic()
                     try:
                         name = call["function"]["name"]
                         result = self.dispatch(name, json.loads(call["function"]["arguments"]), plan)
@@ -1445,6 +1765,10 @@ class Reproduction:
                     except (ValueError, KeyError, IndexError, OSError, TypeError) as exc:
                         self.retry_count += 1
                         result = {"error": str(exc)}
+                    finally:
+                        elapsed = time.monotonic() - started
+                        turn["max_tool_seconds"] = max(float(turn.get("max_tool_seconds") or 0), elapsed)
+                        turn["tool_seconds_sum"] = float(turn.get("tool_seconds_sum") or 0) + elapsed
                 turn["results"].append({
                     "role": "tool", "tool_call_id": call["id"],
                     "content": json.dumps(result, ensure_ascii=False),
@@ -1622,7 +1946,9 @@ def main() -> int:
     parser.add_argument("--tokens", type=int, required=True)
     parser.add_argument("--turns", type=int, default=24)
     parser.add_argument("--context-bytes", type=int, default=EXECUTION_CONTEXT_BYTES,
-                        help="Bound the UTF-8 size of the executor's message window")
+                        help="Accepted so existing commands keep parsing; folding uses prompt-token watermarks")
+    parser.add_argument("--legacy-identifiers", action="store_true",
+                        help="Reload a locked plan whose metric and check names predate the short-identifier rule")
     parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
     if min(args.seconds, args.tokens, args.turns, getattr(args, "context_bytes", EXECUTION_CONTEXT_BYTES)) <= 0:
@@ -1654,7 +1980,7 @@ def main() -> int:
                 if verify_attempt == 1:
                     raise
                 repair_note = str(verify_exc)
-    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, ToolPairingError) as exc:
         out_dir = args.output.resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         atomic_json(out_dir / "failure.json", {
