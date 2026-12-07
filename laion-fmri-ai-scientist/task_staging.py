@@ -80,6 +80,7 @@ MVP_TOOL_NAMES = (
     "search_code",
     "stage_write_file",
     "stage_edit_blocks",
+    "stage_run_check",
     "submit_stage_patch",
 )
 
@@ -829,6 +830,22 @@ def mvp_tool_schemas() -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "stage_run_check",
+                "description": (
+                    "Run static guards and execute the staged code in `check` mode inside the isolated "
+                    "sandbox as a dry-run self-check without submitting for review or mutating candidate/. "
+                    "Use this right after writing/editing files to verify your code before calling submit_stage_patch."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "submit_stage_patch",
                 "description": (
                     "Validate staged files against lease/Write Set/plain-text/size constraints and "
@@ -1056,6 +1073,8 @@ class ExecutorToolGateway:
                 if tool_name == "stage_write_file":
                     return self._tool_stage_write_file(args)
                 return self._tool_stage_edit_blocks(args)
+        if tool_name == "stage_run_check":
+            return self._tool_stage_run_check(args)
         return self._tool_submit_stage_patch(args)
 
     def _resolve_authorized_input_file(self, raw_path: str) -> tuple[str, Path]:
@@ -1386,18 +1405,125 @@ class ExecutorToolGateway:
             "staged_file_hash": sha256_file(target),
         }
 
-    def _fail_patch_submission(self, error_code: str, detail: str) -> dict:
+    def _fail_patch_submission(self, error_code: str, detail: str, *, stage_status: str = "REJECTED") -> dict:
         summary = _truncate_failure_summary(
             f"[{error_code}] {detail}",
             max_chars=self._lease.max_failure_summary_chars,
         )
         return {
             "ok": False,
-            "stage_status": "REJECTED",
+            "stage_status": stage_status,
             "promoted": False,
             "frozen": False,
             "error_code": error_code,
             "failure_summary": summary,
+        }
+
+    def _tool_stage_run_check(self, args: dict) -> dict:
+        if args:
+            raise ValueError(f"stage_run_check takes no arguments; received {sorted(args.keys())}")
+        try:
+            _check_lease_not_stale(self._lease)
+        except LeaseViolationError as exc:
+            return self._fail_patch_submission("STALE_LEASE", str(exc), stage_status="CHECK_FAILED")
+
+        try:
+            _, live_contract_hash = compute_locked_contract_hashes(self._lease.run_root)
+            if live_contract_hash != self._lease.contract_hash:
+                return self._fail_patch_submission(
+                    "CONTRACT_DRIFT",
+                    f"Locked contract hash changed ({self._lease.contract_hash[:16]} -> {live_contract_hash[:16]})",
+                    stage_status="CHECK_FAILED",
+                )
+            live_cand_map = file_map(self._lease.candidate_dir)
+            if live_cand_map != dict(self._lease.base_file_map) or canonical_sha256(live_cand_map) != self._lease.base_tree_hash:
+                return self._fail_patch_submission(
+                    "BASE_TREE_DRIFT",
+                    "Stable candidate/ directory changed since lease creation; rebase/new lease required",
+                    stage_status="CHECK_FAILED",
+                )
+            staged_map = file_map(self._lease.staging_dir)
+        except (LeaseViolationError, ValueError, OSError) as exc:
+            return self._fail_patch_submission("STAGING_INTEGRITY_ERROR", str(exc), stage_status="CHECK_FAILED")
+
+        base_keys = set(self._lease.base_file_map.keys())
+        staged_keys = set(staged_map.keys())
+        deleted = sorted(base_keys - staged_keys)
+        added = sorted(staged_keys - base_keys)
+        if deleted:
+            return self._fail_patch_submission(
+                "UNAUTHORIZED_DELETION",
+                f"Unauthorized deletion of base_tree file(s): {deleted}",
+                stage_status="CHECK_FAILED",
+            )
+        modified = sorted(p for p in (base_keys & staged_keys) if staged_map[p] != self._lease.base_file_map[p])
+        touched = sorted(set(added) | set(modified))
+        if not touched:
+            return self._fail_patch_submission(
+                "EMPTY_PATCH",
+                "No staged additions or modifications found relative to base_tree",
+                stage_status="CHECK_FAILED",
+            )
+        outside_write_set = sorted(set(touched) - set(self._lease.write_set))
+        if outside_write_set:
+            return self._fail_patch_submission(
+                "WRITE_SET_VIOLATION",
+                f"Staged modifications outside lease Write Set: {outside_write_set}",
+                stage_status="CHECK_FAILED",
+            )
+
+        staged_tree_hash = canonical_sha256(staged_map)
+        task_checks: list[str] | None = None
+        task_primary_claims: list[str] | None = None
+        is_loader_only = False
+        if self._beads_view is not None:
+            try:
+                t_info = self._beads_view.get_task(self._lease.task_id)
+                t_meta = t_info.get("metadata") or {}
+                if "checks" in t_meta:
+                    task_checks = list(t_meta.get("checks") or [])
+                raw_prim = t_meta["primary_claims"] if "primary_claims" in t_meta else t_meta.get("claims", [])
+                task_primary_claims = list(raw_prim or [])
+                is_loader_only = len(task_primary_claims) == 0 and bool(task_checks)
+            except KeyError:
+                pass
+
+        try:
+            t04b_res = validate_and_test_staged_tree(
+                run_root=self._lease.run_root,
+                staging_dir=self._lease.staging_dir,
+                candidate_dir=self._lease.candidate_dir,
+                lease_id=self._lease.lease_id,
+                task_id=self._lease.task_id,
+                base_tree_hash=self._lease.base_tree_hash,
+                staged_tree_hash=staged_tree_hash,
+                diff_sha256=sha256_text(""),
+                contract_hash=self._lease.contract_hash,
+                contract_hashes=self._lease.contract_hashes,
+                plan=dict(self._plan),
+                assets=self._assets,
+                task_checks=task_checks,
+                task_primary_claims=task_primary_claims,
+                is_prerequisite_loader_only=is_loader_only,
+                container_runner=self._container_runner,
+                timeout_seconds=self._test_timeout_seconds,
+                write_report=False,
+            )
+        except GuardValidationError as exc:
+            return self._fail_patch_submission(exc.error_code, str(exc), stage_status="CHECK_FAILED")
+        except (ValueError, OSError, RuntimeError) as exc:
+            return self._fail_patch_submission("VALIDATION_OR_TEST_ERROR", str(exc), stage_status="CHECK_FAILED")
+
+        return {
+            "ok": True,
+            "stage_status": "CHECK_PASSED",
+            "promoted": False,
+            "frozen": False,
+            "staged_tree_hash": staged_tree_hash,
+            "out_artifacts": sorted((t04b_res.get("out_artifacts") or {}).keys()),
+            "ready_for_full": t04b_res["ready_for_full"],
+            "log": t04b_res.get("log"),
+            "tail": t04b_res.get("tail", ""),
         }
 
     def _tool_submit_stage_patch(self, args: dict) -> dict:

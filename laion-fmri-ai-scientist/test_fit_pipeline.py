@@ -44,13 +44,14 @@ class FitPipelineTests(unittest.TestCase):
             self.assertEqual(calls, [fit, code, code, fit, code, fit, code])
 
     def test_reviewed_graph_dispatch_and_repair(self):
-        self.reviewed_graph()
+        self.reviewed_graph(staged_coder="deepseek")
+        self.reviewed_graph(staged_coder="kimi")
 
     @unittest.skipUnless(os.environ.get("TEST_BWRAP_RUNTIME"), "requires a Linux bwrap Python runtime")
     def test_reviewed_graph_in_bwrap(self):
         self.reviewed_graph(runtime=os.environ["TEST_BWRAP_RUNTIME"])
 
-    def reviewed_graph(self, runtime=None):
+    def reviewed_graph(self, runtime=None, staged_coder="deepseek"):
         import json
         from staged_execution import execute_stages
 
@@ -63,9 +64,12 @@ class FitPipelineTests(unittest.TestCase):
             run.code.mkdir()
             run.assets = run.inputs = {}
             run.spec = ""
-            run.args = SimpleNamespace(gpu=False, turns=12)
+            run.staged_coder = staged_coder
+            run.args = SimpleNamespace(gpu=False, turns=20)
             run.kimi = SimpleNamespace(hostname="kimi.test", model="kimi")
             run.reviewer = SimpleNamespace(hostname="deepseek.test", model="deepseek")
+            expected_reviewer = run.kimi if staged_coder == "deepseek" else run.reviewer
+            expected_coder = run.reviewer if staged_coder == "deepseek" else run.kimi
             plan = {"claims": [{"id": "c", "primary_metric": "m", "control_metrics": []}],
                     "response_source": "none", "protocol": "main",
                     "rois": [], "statistics": [], "data_access": {}}
@@ -102,7 +106,7 @@ class FitPipelineTests(unittest.TestCase):
                 return {"exit_code": 0}
 
             def model(client, messages, **kwargs):
-                if client is run.reviewer:
+                if client is expected_reviewer:
                     packet = json.loads(messages[-1]["content"])
                     reviews.append(packet["touched_files"])
                     if packet.get("task_scope") == "upstream_fit":
@@ -110,6 +114,7 @@ class FitPipelineTests(unittest.TestCase):
                     return {"verdict": "PASS", "grade": "fully", "summary": "Verified.",
                             "reviewer_host": client.hostname, "reviewer_model": client.model,
                             "bound_hashes": packet["bound_hashes"]}
+                self.assertIs(client, expected_coder)
                 if messages[-1]["role"] == "tool":
                     error = messages[-1]["content"]
                     if runtime and not rejected and "exact_sign_flip" in error:
@@ -182,7 +187,8 @@ class FitPipelineTests(unittest.TestCase):
             run.assets = {"laion": asset_dir}
             run.inputs = {}
             run.spec = ""
-            run.args = SimpleNamespace(gpu=False, turns=12)
+            run.staged_coder = "deepseek"
+            run.args = SimpleNamespace(gpu=False, turns=20)
             run.kimi = SimpleNamespace(hostname="kimi.test", model="kimi")
             run.reviewer = SimpleNamespace(hostname="deepseek.test", model="deepseek")
             plan = {
@@ -225,11 +231,13 @@ class FitPipelineTests(unittest.TestCase):
 
             seen_nudge = []
             seen_err = []
+            seen_check = []
+            seen_spin_guard = []
             fit_step = {"n": 0}
             seen_instruction = []
 
             def model(client, messages, **kwargs):
-                if client is run.reviewer:
+                if client is run.kimi:
                     packet = json.loads(messages[-1]["content"])
                     reply = {
                         "verdict": "PASS",
@@ -246,6 +254,7 @@ class FitPipelineTests(unittest.TestCase):
                         ]
                     return reply
 
+                self.assertIs(client, run.reviewer)
                 seen_instruction.append(messages[-1]["content"])
                 fit_only = "task_id: fit" in messages[0]["content"].splitlines()
                 if fit_only:
@@ -271,11 +280,48 @@ class FitPipelineTests(unittest.TestCase):
                         seen_err.append(messages[-1]["content"])
                         # Text-only reply to verify staged nudge mentions submit_stage_patch (not run_experiment)
                         return {"role": "assistant", "content": "Thinking about fit."}
-                    seen_nudge.append(messages[-1]["content"])
-                    files = {"fit/reproduce.sh": "true\n", "fit/model.py": "# fit\n"}
+                    if fit_step["n"] == 3:
+                        seen_nudge.append(messages[-1]["content"])
+                        # Write fit/reproduce.sh, fit/model.py, and fit/helpers.py, then dry-run stage_run_check
+                        files = {
+                            "fit/reproduce.sh": "true\n",
+                            "fit/model.py": "# fit\n",
+                            "fit/helpers.py": "# helper\n",
+                        }
+                        calls = [("stage_write_file", {"path": p, "content": d}) for p, d in files.items()]
+                        calls.append(("stage_run_check", {}))
+                        return {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id": f"w{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
+                                for i, (n, a) in enumerate(calls)
+                            ],
+                        }
+                    if fit_step["n"] == 4:
+                        seen_check.append(messages[-1]["content"])
+                    if fit_step["n"] in (4, 5, 6, 7):
+                        # 4 consecutive read-only turns should trigger anti-spin guardrail on next turn
+                        return {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": f"ro{fit_step['n']}",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": "fit/model.py"})},
+                            }],
+                        }
+                    seen_spin_guard.append(messages[-1]["content"])
+                    return {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "sub_fit",
+                            "type": "function",
+                            "function": {"name": "submit_stage_patch", "arguments": "{}"},
+                        }],
+                    }
                 else:
                     files = {"reproduce.sh": "true\n", "analysis.py": "# analysis\n"}
                 calls = [("stage_write_file", {"path": p, "content": d}) for p, d in files.items()]
+                calls.append(("stage_run_check", {}))
                 calls.append(("submit_stage_patch", {}))
                 return {
                     "role": "assistant",
@@ -291,5 +337,39 @@ class FitPipelineTests(unittest.TestCase):
             self.assertTrue(seen_err and "does not exist" in seen_err[0])
             self.assertTrue(seen_nudge and "submit_stage_patch" in seen_nudge[0])
             self.assertNotIn("run_experiment", seen_nudge[0])
+            self.assertTrue(seen_check and '"stage_status": "CHECK_PASSED"' in seen_check[0])
+            self.assertTrue(seen_spin_guard and "consecutive turns only reading" in seen_spin_guard[0])
             self.assertTrue(any("not_testable_evidence.json" in text for text in seen_instruction))
             self.assertTrue((run.root / "execution.done.json").is_file())
+            self.assertTrue((run.code / "fit" / "helpers.py").is_file())
+
+    def test_failed_large_write_is_compacted_in_execution_messages(self):
+        import json
+        from reproduce_agent import execution_messages
+
+        prefix = [{"role": "system", "content": "sys"}]
+        big_content = "x" * 70_000
+        turns = [{
+            "reply": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "w1",
+                    "type": "function",
+                    "function": {
+                        "name": "stage_write_file",
+                        "arguments": json.dumps({"path": "fit/model.py", "content": big_content}),
+                    },
+                }],
+            },
+            "results": [{
+                "role": "tool",
+                "tool_call_id": "w1",
+                "content": json.dumps({"error": "Content size exceeds single-write cap (65536 bytes)"}),
+            }],
+        }]
+        msgs = execution_messages(prefix, turns, max_bytes=20_000)
+        encoded = json.dumps(msgs)
+        self.assertLess(len(encoded), 2_000)
+        self.assertIn("omitted failed write", encoded)
+        # Original turn object is not mutated
+        self.assertIn(big_content, turns[0]["reply"]["tool_calls"][0]["function"]["arguments"])

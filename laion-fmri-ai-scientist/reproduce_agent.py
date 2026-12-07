@@ -41,6 +41,7 @@ FORBIDDEN_NAMES = {
 }
 IDENTIFIER = re.compile(r"[a-z0-9_|]{1,80}")
 EXECUTION_CONTEXT_BYTES = 96_000
+STAGED_EXECUTION_CONTEXT_BYTES = 240_000
 FINAL_AUDIT_SCOPE = "冻结代码、正式复跑结果和锁定计划；原论文由规划审查核对。"
 VERDICTS = {"fully", "mostly", "partially", "mostly not", "not at all", "unclear"}
 PARAMS = {
@@ -283,6 +284,42 @@ def tool_schemas() -> list[dict]:
     ]
 
 
+def _compact_failed_write_reply(reply: dict, results: list) -> dict:
+    calls = reply.get("tool_calls") or []
+    if not calls:
+        return reply
+    res_by_id = {r.get("tool_call_id"): str(r.get("content", "")) for r in results if isinstance(r, dict)}
+    changed = False
+    new_calls = []
+    for call in calls:
+        fn = call.get("function") or {}
+        raw_args = fn.get("arguments")
+        res_text = res_by_id.get(call.get("id"), "")
+        if (
+            fn.get("name") in {"stage_write_file", "write_file"}
+            and isinstance(raw_args, str)
+            and len(raw_args) > 8_000
+            and '"error"' in res_text
+        ):
+            try:
+                parsed = json.loads(raw_args)
+                path = parsed.get("path", "") if isinstance(parsed, dict) else ""
+            except ValueError:
+                path = ""
+            slim = copy.deepcopy(call)
+            slim["function"]["arguments"] = json.dumps(
+                {"path": path, "content": f"<omitted failed write: {len(raw_args)} chars>"},
+                ensure_ascii=False,
+            )
+            new_calls.append(slim)
+            changed = True
+        else:
+            new_calls.append(call)
+    if not changed:
+        return reply
+    return {**reply, "tool_calls": new_calls}
+
+
 def execution_messages(
     prefix: list,
     turns: list,
@@ -299,8 +336,9 @@ def execution_messages(
     remaining = max_bytes - size(prefix)
     tail, retained = [], 0
     for turn in reversed(turns):
-        block = [turn["reply"], *turn["results"]]
-        if not turn["reply"].get("tool_calls"):
+        reply = _compact_failed_write_reply(turn["reply"], turn["results"])
+        block = [reply, *turn["results"]]
+        if not reply.get("tool_calls"):
             block.append({"role": "user", "content": nudge})
         cost = size(block) + 1
         if cost > remaining:
@@ -741,6 +779,7 @@ class Reproduction:
             raise RuntimeError("pdftotext is required to parse PDF inputs.")
         self.args = args
         self.execution_mode = getattr(args, "execution_mode", "legacy")
+        self.staged_coder = getattr(args, "staged_coder", "deepseek")
         self.backend, self.env_root, runtime_id = resolve_runtime(
             getattr(args, "backend", "auto"), args.runtime
         )
@@ -811,6 +850,7 @@ class Reproduction:
                for name, path in self.assets.items()},
             "primitives.py": sha256_file(ROOT / "primitives.py"),
             "execution_mode": self.execution_mode,
+            **({"staged_coder": self.staged_coder} if self.execution_mode == "staged" else {}),
             "stage_modules": {name: sha256_file(ROOT / name) for name in (
                 "staged_execution.py", "stage_review.py", "stage_validation.py", "task_staging.py",
                 "beads_host.py", "prompt_assembler.py", "repo_contract.py",
@@ -845,6 +885,12 @@ class Reproduction:
         )
         if self.kimi.hostname == self.reviewer.hostname or self.kimi.model.lower() == self.reviewer.model.lower():
             raise ValueError("Generation and review require distinct provider hosts and model families")
+        if self.staged_coder == "deepseek":
+            self.stage_coder = self.reviewer
+            self.stage_reviewer = self.kimi
+        else:
+            self.stage_coder = self.kimi
+            self.stage_reviewer = self.reviewer
         self.known_code = None
 
     def model(self, client: LLMClient, messages: list[dict], *, json_output=False, tools=None):
@@ -1631,9 +1677,14 @@ class Reproduction:
             "plan": plan, "design_resolution": preflight["tests"], "rows": rows,
             "guards": verify_guards(out / "guards.json", plan, full=True), "frozen_source": code_for_review,
         }, ensure_ascii=False)
+        final_reviewer = (
+            getattr(self, "stage_reviewer", self.reviewer)
+            if getattr(self, "execution_mode", "legacy") == "staged"
+            else self.reviewer
+        )
         not_testable = sum(row["metric"] == "not_testable" for row in rows)
         for _ in range(3):
-            conclusion = json_object(self.model(self.reviewer, [
+            conclusion = json_object(self.model(final_reviewer, [
                 {"role": "system", "content": self.final_checklist},
                 {"role": "user", "content": review_evidence},
             ], json_output=True))
@@ -1706,12 +1757,20 @@ def main() -> int:
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--tokens", type=int, required=True)
     parser.add_argument("--turns", type=int, default=24)
-    parser.add_argument("--context-bytes", type=int, default=EXECUTION_CONTEXT_BYTES,
+    parser.add_argument("--context-bytes", type=int, default=None,
                         help="Bound the UTF-8 size of the executor's message window")
     parser.add_argument("--execution-mode", choices=("staged", "legacy"), default="staged")
+    parser.add_argument("--staged-coder", choices=("deepseek", "kimi"), default="deepseek",
+                        help="Coding executor in staged mode (default: deepseek; Kimi coordinates & reviews)")
     parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
-    if min(args.seconds, args.tokens, args.turns, getattr(args, "context_bytes", EXECUTION_CONTEXT_BYTES)) <= 0:
+    if getattr(args, "context_bytes", None) is None:
+        args.context_bytes = (
+            STAGED_EXECUTION_CONTEXT_BYTES
+            if getattr(args, "execution_mode", "staged") == "staged"
+            else EXECUTION_CONTEXT_BYTES
+        )
+    if min(args.seconds, args.tokens, args.turns, args.context_bytes) <= 0:
         parser.error("Budgets and turn count must be positive")
     required = ("KIMI_BASE_URL", "KIMI_API_KEY", "KIMI_MODEL",
                 "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL")

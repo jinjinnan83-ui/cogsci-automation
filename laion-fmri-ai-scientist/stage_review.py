@@ -126,22 +126,29 @@ def _provider_family(endpoint: ModelEndpoint) -> str:
 
 
 def assert_heterogeneous_review(executor: ModelEndpoint, reviewer: ModelEndpoint | None) -> None:
-    """Kimi executes and DeepSeek reviews. Same host, same model, or a missing reviewer cannot PASS."""
+    """Require strict cross-provider heterogeneous review (Kimi <-> DeepSeek). Self-review is forbidden."""
     if not isinstance(executor, ModelEndpoint):
         raise ReviewRejected("SELF_REVIEW_FORBIDDEN", "Executor endpoint is missing")
     if reviewer is None:
         raise ReviewRejected(
             "REVIEWER_UNAVAILABLE",
-            "DeepSeek reviewer is unavailable; silent self-review is forbidden",
+            "Heterogeneous reviewer is unavailable; silent self-review is forbidden",
         )
     if not isinstance(reviewer, ModelEndpoint):
         raise ReviewRejected("SELF_REVIEW_FORBIDDEN", "Reviewer endpoint is not a model identity")
-    if executor.role != "executor" or _provider_family(executor) != "kimi":
-        raise ReviewRejected("SELF_REVIEW_FORBIDDEN", "Executor must be the Kimi execution endpoint")
-    if reviewer.role != "reviewer" or _provider_family(reviewer) != "deepseek":
+    exec_family = _provider_family(executor)
+    rev_family = _provider_family(reviewer)
+    if executor.role != "executor" or exec_family not in {"kimi", "deepseek"}:
+        raise ReviewRejected("SELF_REVIEW_FORBIDDEN", "Executor must be a valid Kimi or DeepSeek execution endpoint")
+    if reviewer.role != "reviewer" or rev_family not in {"kimi", "deepseek"}:
         raise ReviewRejected(
             "SELF_REVIEW_FORBIDDEN",
-            "Reviewer must be the DeepSeek review endpoint; the executor cannot PASS its own work",
+            "Reviewer must be a valid heterogeneous review endpoint; the executor cannot PASS its own work",
+        )
+    if exec_family == rev_family:
+        raise ReviewRejected(
+            "SELF_REVIEW_FORBIDDEN",
+            "Generation and review require distinct provider families (Kimi <-> DeepSeek)",
         )
     if executor.hostname == reviewer.hostname or executor.model.lower() == reviewer.model.lower():
         raise ReviewRejected(
@@ -434,7 +441,7 @@ def _require_reply_identity(reply: Mapping[str, object], reviewer: ModelEndpoint
     if host != reviewer.hostname or model.lower() != reviewer.model.lower():
         raise ReviewRejected(
             "REVIEW_IDENTITY_UNBOUND",
-            "PASS reviewer identity is not the DeepSeek endpoint that produced the reply",
+            "PASS reviewer identity does not match the designated heterogeneous reviewer endpoint",
         )
     if host == executor.hostname or model.lower() == executor.model.lower():
         raise ReviewRejected("SELF_REVIEW_FORBIDDEN", "PASS names the executor as its own reviewer")

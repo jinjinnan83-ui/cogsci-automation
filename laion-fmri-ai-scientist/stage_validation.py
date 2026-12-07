@@ -1487,7 +1487,8 @@ def is_fit_prerequisite(root: Path, task_id: str) -> bool:
     tasks = read_json(path)["tasks"]
     return any(t["id"] == "fit" and t.get("kind") == "fit_artifacts"
                and not t.get("claims") and not t.get("checks")
-               and set(t["owned_files"]) == {"fit/reproduce.sh", "fit/model.py"}
+               and {"fit/reproduce.sh", "fit/model.py"} <= set(t["owned_files"])
+               <= {"fit/reproduce.sh", "fit/model.py", "fit/helpers.py"}
                for t in tasks)
 
 
@@ -1510,6 +1511,7 @@ def validate_and_test_staged_tree(
     is_prerequisite_loader_only: bool = False,
     container_runner: Callable[..., dict] | None = None,
     timeout_seconds: int = DEFAULT_TEST_TIMEOUT_SECONDS,
+    write_report: bool = True,
 ) -> dict:
     """Run full T04-B static guards, real `check` execution, guard/table verification, and hash binding."""
     ra = _load_reproduce_agent_module()
@@ -1681,11 +1683,14 @@ def validate_and_test_staged_tree(
         "ready_for_full": ready_info,
     }
 
-    leases_dir = work_dir / "leases"
-    leases_dir.mkdir(parents=True, exist_ok=True)
-    report_path = leases_dir / f"{lease_id}.test_report.json"
-    atomic_json(report_path, report_payload)
-    test_report_sha256 = sha256_file(report_path)
+    report_path: Path | None = None
+    test_report_sha256: str | None = None
+    if write_report:
+        leases_dir = work_dir / "leases"
+        leases_dir.mkdir(parents=True, exist_ok=True)
+        report_path = leases_dir / f"{lease_id}.test_report.json"
+        atomic_json(report_path, report_payload)
+        test_report_sha256 = sha256_file(report_path)
 
     return {
         "report_path": report_path,
@@ -1693,6 +1698,9 @@ def validate_and_test_staged_tree(
         "contract_slices_sha256": contract_slices_sha256,
         "ready_for_full": ready_info,
         "out_dir": out_dir,
+        "out_artifacts": out_artifacts,
+        "log": exec_result.get("log"),
+        "tail": str(exec_result.get("tail") or "")[-1500:],
     }
 
 
