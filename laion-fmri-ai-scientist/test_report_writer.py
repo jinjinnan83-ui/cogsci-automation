@@ -292,6 +292,25 @@ class ReportWriterUnitTests(unittest.TestCase):
         missing_fig = ok_nt.replace("{{figure:f1}}", "图略")
         self.assertTrue(any("{{figure:f1}}" in e for e in validate_report_draft(missing_fig, catalog, plan=self.plan, verdicts=ra.VERDICTS)))
 
+        # Prompt payload should not require repeating {{metric:rN}} for not_testable rows; boundary slot alone suffices.
+        from report_writer import _catalog_prompt_payload
+
+        payload = _catalog_prompt_payload(
+            plan=self.plan,
+            preflight=self.preflight,
+            rows=nt_rows,
+            catalog=catalog,
+            figure_audit={"verdict": "PASS"},
+        )
+        self.assertNotIn("C2_cross_roi_consistency", payload["required_slots"]["per_claim_metric_slots"])
+        self.assertEqual(payload["required_slots"]["not_testable_boundary_slots"], ["{{boundary:r3}}"])
+        boundary_only_draft = (
+            "# 报告\n\n评级：{{audit:grade}}。{{audit:summary}}\n"
+            "文件：{{results:file}}。\n{{table:results}}\n{{table:preflight}}\n"
+            "可测指标：{{metric:r1}}。\n边界：{{boundary:r3}}。\n{{figure:f1}}\n"
+        )
+        self.assertEqual(validate_report_draft(boundary_only_draft, catalog, plan=self.plan, verdicts=ra.VERDICTS), [])
+
     def test_three_failures_and_model_exception_both_fallback_to_deterministic_template(self):
         # 1) Three invalid drafts -> deterministic fallback
         calls = {"n": 0}

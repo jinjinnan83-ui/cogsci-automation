@@ -164,3 +164,132 @@ class FitPipelineTests(unittest.TestCase):
                 self.assertEqual(result["exit_code"], 0, result["tail"])
                 self.assertIn("0.03125", (clean / "results.csv").read_text())
                 self.assertEqual(fit_calls[-2:], ["full", "full"])
+
+    def test_staged_handles_missing_file_error_nudge_and_not_testable_delta7(self):
+        import json
+        from staged_execution import execute_stages
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = Reproduction.__new__(Reproduction)
+            run.root = Path(directory)
+            run.work = run.root / "execution"
+            run.code = run.root / "candidate"
+            run.work.mkdir()
+            run.code.mkdir()
+            asset_dir = run.root / "laion_asset"
+            asset_dir.mkdir()
+            (asset_dir / "meta.csv").write_text("image_name\na\n", encoding="utf-8")
+            run.assets = {"laion": asset_dir}
+            run.inputs = {}
+            run.spec = ""
+            run.args = SimpleNamespace(gpu=False, turns=12)
+            run.kimi = SimpleNamespace(hostname="kimi.test", model="kimi")
+            run.reviewer = SimpleNamespace(hostname="deepseek.test", model="deepseek")
+            plan = {
+                "claims": [
+                    {"id": "c_ok", "primary_metric": "m_ok", "control_metrics": []},
+                    {"id": "c_nt", "primary_metric": "m_nt", "control_metrics": []},
+                ],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {"laion": ["meta.csv"]},
+            }
+            (run.root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+
+            def container(code, output, shards, mode, *, read_only, fit_output=None):
+                (output / "guards.json").write_text('{"protocols_used":[],"events":{}}', encoding="utf-8")
+                if fit_output is None:
+                    (output / "scores.csv").write_text("subject,score\na,1\n", encoding="utf-8")
+                else:
+                    name = "smoke.csv" if mode == "check" else "results.csv"
+                    (output / name).write_text(
+                        "claim_id,metric,value\nc_ok,m_ok,1.0\nc_nt,not_testable,Missing voxel map\n",
+                        encoding="utf-8",
+                    )
+                    (output / "not_testable_evidence.json").write_text(
+                        json.dumps({
+                            "claims": {
+                                "c_nt": {
+                                    "kind": "missing_asset_path",
+                                    "asset": "laion",
+                                    "target": "voxels/missing_bold.npy",
+                                }
+                            }
+                        }),
+                        encoding="utf-8",
+                    )
+                return {"exit_code": 0}
+
+            seen_nudge = []
+            seen_err = []
+            fit_step = {"n": 0}
+            seen_instruction = []
+
+            def model(client, messages, **kwargs):
+                if client is run.reviewer:
+                    packet = json.loads(messages[-1]["content"])
+                    reply = {
+                        "verdict": "PASS",
+                        "grade": "partially" if packet["rows"] else "fully",
+                        "summary": "Verified staged artifacts.",
+                        "reviewer_host": client.hostname,
+                        "reviewer_model": client.model,
+                        "bound_hashes": packet["bound_hashes"],
+                    }
+                    if packet.get("not_testable_evidence"):
+                        reply["not_testable_confirmations"] = [
+                            {**item, "decision": "objective_data_boundary"}
+                            for item in packet["not_testable_evidence"]
+                        ]
+                    return reply
+
+                seen_instruction.append(messages[-1]["content"])
+                fit_only = "task_id: fit" in messages[0]["content"].splitlines()
+                if fit_only:
+                    fit_step["n"] += 1
+                    if fit_step["n"] == 1:
+                        # Trigger FileNotFoundError via stage_edit_blocks on missing file: must not crash!
+                        return {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": "bad_edit",
+                                "type": "function",
+                                "function": {
+                                    "name": "stage_edit_blocks",
+                                    "arguments": json.dumps({
+                                        "path": "fit/model.py",
+                                        "base_file_hash": "0" * 64,
+                                        "edits": [{"anchor_line": 1, "old_text": "x", "new_text": "y"}],
+                                    }),
+                                },
+                            }],
+                        }
+                    if fit_step["n"] == 2:
+                        seen_err.append(messages[-1]["content"])
+                        # Text-only reply to verify staged nudge mentions submit_stage_patch (not run_experiment)
+                        return {"role": "assistant", "content": "Thinking about fit."}
+                    seen_nudge.append(messages[-1]["content"])
+                    files = {"fit/reproduce.sh": "true\n", "fit/model.py": "# fit\n"}
+                else:
+                    files = {"reproduce.sh": "true\n", "analysis.py": "# analysis\n"}
+                calls = [("stage_write_file", {"path": p, "content": d}) for p, d in files.items()]
+                calls.append(("submit_stage_patch", {}))
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": str(i), "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
+                        for i, (n, a) in enumerate(calls)
+                    ],
+                }
+
+            run.model = model
+            run.run_container = container
+            execute_stages(run, plan)
+            self.assertTrue(seen_err and "does not exist" in seen_err[0])
+            self.assertTrue(seen_nudge and "submit_stage_patch" in seen_nudge[0])
+            self.assertNotIn("run_experiment", seen_nudge[0])
+            self.assertTrue(any("not_testable_evidence.json" in text for text in seen_instruction))
+            self.assertTrue((run.root / "execution.done.json").is_file())

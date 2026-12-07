@@ -57,8 +57,8 @@ LAION 侧 499 个文件按角色分布（`primitives.describe()` 实测，`other
 | **`stimuli_227.npy` 行序 == 元数据行序** | `order.json['image_names']` 与元数据逐元素相等 |
 | 刺激张量 `(25052, 3, 227, 227)` `uint8`，**CHW** | 字节数 3,872,713,652 = 128 + 25052×3×227×227 |
 | 三套特征均对齐同一 25,052 顺序 | `multimodal_features_227.h5['image_ids']` 与 `resnet50_227_names.npy` 均等于元数据顺序 |
-| `main` 归一化池 = `training trials` | npz `normalization_pool` 原文 |
-| `face` 归一化池 = `non-holdout trials` | npz `normalization_pool` 原文 |
+| `main` 归一化池 = `training trials` | npz 协议级标量字符串 `normalization_pool` 原文（`load_responses()["meta"]["normalization_pool"]`；不含逐试次归一化掩码或未归一化体素响应，划分以元数据 `unique_or_shared` 为准） |
+| `face` 归一化池 = `non-holdout trials` | npz 协议级标量字符串 `normalization_pool` 原文（不含逐试次归一化掩码） |
 | `main:FFA1` 与 `face:FFA1` 支撑体素相同 | 两者 `n_support=184`、`n_mask=222`、`support_index_sha256` 前缀均为 `d887edac59192a3b` |
 | 支撑体素索引无重复、不越界 | 4 个 ROI 全部通过 |
 

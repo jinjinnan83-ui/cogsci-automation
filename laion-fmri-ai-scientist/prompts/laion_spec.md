@@ -13,7 +13,7 @@
 - **脑响应是预提取的 ROI 均值，不是体素级**。两个互斥目标域：
   - `main`：`V1v / FFA1 / EBA / PPA`，归一化池 = **`training trials`**
   - `face`：`OFA / FFA1 / FFA2`，归一化池 = **`non-holdout trials`**
-  - `main:FFA1` 与 `face:FFA1` 支撑体素相同但归一化池不同，**是不同 target，禁止互换或合并**。
+  - `main:FFA1` 与 `face:FFA1` 支撑体素相同但归一化池不同，**是不同 target，禁止互换或合并**；注意 `load_responses(...)["meta"]["normalization_pool"]` 仅为协议级字符串标签（`"training trials"` / `"non-holdout trials"`），ROI 级 `analysis_status == "eligible"` 已由加载器内部断言，数据束**不提供**逐试次归一化池掩码或未归一化体素响应，训练/留出划分以 `load_metadata()` 的 `unique_or_shared` 为准。
 - 默认 LAION 数据束的 25,052 张刺激及预计算特征按同一图像 ID 顺序对齐：`resnet50`（2048-d）、`clip`（1024-d）、`dinov2`（1024-d）。是否还有 `resnet50_avg`、`resnet50_native`，以及精简包可用哪些资产，以本次提供的 `laion_vision` 为准。
 - 逐会话响应存在于 legacy 树（150 个文件），口径与 v1 跨会话口径不同，**不可混用**。
 - 原始 BOLD 与体素掩膜位于 derivatives 层，**默认不挂载**。若目标论文依赖未预置的自定义 ROI 或体素级信号，须在计划中如实声明数据限制并说明 ROI 级适配方案。
@@ -33,7 +33,7 @@
 ```
 primitives.describe(role=None)                 # 运行时枚举数据包内容（角色、文件数、体积）
 primitives.load_metadata()                     # 刺激元数据，断言 image_name 唯一非空
-primitives.load_responses(subject, roi, protocol="main")   # ROI 均值响应，断言协议/eligibility/归一化池
+primitives.load_responses(subject, roi, protocol="main")   # ROI 均值响应 dict(y, image_id, session, run, beta_index, meta)；内部断言 ROI 级 eligibility 与协议级 meta["normalization_pool"] 字符串标签（无逐试次归一化掩码）
 primitives.load_session_responses(subject, session)        # 逐会话（legacy），与 v1 不可混用
 primitives.load_stimuli(image_ids=None, max_images=8192)   # uint8 (N,227,227,3) HWC（送入 PyTorch Conv2d 前需转回 NCHW）
 primitives.load_features(kind, image_ids=None) # 统一 float32，全量对齐校验；kind ∈ resnet50/clip/dinov2/resnet50_avg/resnet50_native

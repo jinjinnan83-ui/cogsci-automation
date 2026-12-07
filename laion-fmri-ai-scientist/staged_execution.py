@@ -62,12 +62,20 @@ def implement(run, store, plan, task, feedback):
     instruction = (
         "Both stages accept check and full. fit/reproduce.sh runs from the fit directory mounted at /code. "
         "It writes reusable fit evidence (per subject, ROI, model, split and provenance) to /out. "
-        "For check use cheap fixtures compatible with the same downstream statistics. Use supported "
-        "loaders in both modes to register guards. Leave named analysis checks to analysis.py, "
-        "exporting any evidence they need. Downstream reproduce.sh reads fit evidence at /fit, "
-        "verifies and records all named checks and writes /out/smoke.csv or /out/results.csv "
-        "(claim_id,metric,value) and required figures. Exercise locked statistics in both modes, "
-        "including paired_inference for exact_sign_flip. Submit with submit_stage_patch. "
+        "For check use cheap fixtures compatible with the same downstream statistics (keep the locked number "
+        "of statistical units such as all n subjects/ROIs required by plan.statistics; speed up check by "
+        "subsampling images/folds/alpha grid rather than dropping subjects). Use supported loaders in both "
+        "modes to register guards. Do NOT call primitives.record_analysis_check in fit; leave all named "
+        "analysis checks to analysis.py, exporting any evidence they need. "
+        "Downstream reproduce.sh reads fit evidence at /fit, verifies and records every declared plan.checks "
+        "item with an explicit literal string call primitives.record_analysis_check('<check_name>', passed) "
+        "(no dynamic loop over variable names), and writes /out/smoke.csv or /out/results.csv "
+        "(claim_id,metric,value) and required figures. "
+        "If any row uses metric='not_testable', also write /out/not_testable_evidence.json with "
+        "{\"claims\": {\"<claim_id>\": {\"kind\": \"missing_asset_path\"|\"unmounted_asset\"|\"missing_contract_feature\", "
+        "\"asset\": \"<asset_name>\", \"target\": \"<relative_path_or_feature>\"}}} (omit target only for unmounted_asset). "
+        "Exercise locked statistics in both modes, including paired_inference for exact_sign_flip. "
+        "Submit with submit_stage_patch. "
         "Owned files: " + json.dumps(task["owned_files"]) + "\n" + run.spec
         + "\nEnvironment: " + json.dumps(run.environment_note(plan), ensure_ascii=False)
         + "\nLocked plan: " + json.dumps({k: v for k, v in plan.items() if k != "claims"}, ensure_ascii=False) + "\n" + feedback
@@ -90,7 +98,12 @@ def implement(run, store, plan, task, feedback):
     for number in range(used, run.args.turns):
         atomic_json(budget, {"used": number + 1})
         for attempt in range(3):
-            messages = execution_messages(prefix, turns, context)
+            messages = execution_messages(
+                prefix,
+                turns,
+                context,
+                nudge="Call tools until submit_stage_patch is promoted and frozen.",
+            )
             try:
                 reply = run.model(run.kimi, messages, tools=session["tools"])
                 break
@@ -103,10 +116,12 @@ def implement(run, store, plan, task, feedback):
         atomic_json(log, turns)
         for call in reply.get("tool_calls") or []:
             try:
-                result = session["gateway"].dispatch(call["function"]["name"], json.loads(call["function"]["arguments"]))
+                raw_args = call["function"]["arguments"]
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                result = session["gateway"].dispatch(call["function"]["name"], parsed_args)
                 if result.get("stage_status") == "VALIDATED_AWAITING_REVIEW":
                     result = promote(run, store, lease)
-            except (KeyError, ValueError, PermissionError) as exc:
+            except (KeyError, ValueError, PermissionError, OSError, TypeError, IndexError) as exc:
                 result = {"error": str(exc)}
             results.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
             atomic_json(log, turns)

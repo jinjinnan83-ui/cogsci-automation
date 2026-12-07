@@ -283,7 +283,13 @@ def tool_schemas() -> list[dict]:
     ]
 
 
-def execution_messages(prefix: list, turns: list, max_bytes: int) -> list:
+def execution_messages(
+    prefix: list,
+    turns: list,
+    max_bytes: int,
+    *,
+    nudge: str = "Call tools until run_experiment succeeds.",
+) -> list:
     """Build a bounded request from a fixed prefix and complete recent tool turns."""
     def size(value):
         return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -295,7 +301,7 @@ def execution_messages(prefix: list, turns: list, max_bytes: int) -> list:
     for turn in reversed(turns):
         block = [turn["reply"], *turn["results"]]
         if not turn["reply"].get("tool_calls"):
-            block.append({"role": "user", "content": "Call tools until run_experiment succeeds."})
+            block.append({"role": "user", "content": nudge})
         cost = size(block) + 1
         if cost > remaining:
             break
@@ -359,7 +365,7 @@ def repair_paths(location: str, plan: dict) -> list[list]:
     claim_index = ({item.get("id"): i for i, item in enumerate(claims)
                     if isinstance(item, dict) and isinstance(item.get("id"), str)}
                    if isinstance(claims, list) else {})
-    for cid_match in re.finditer(r"(?:plan\.)?claims(?:\[['\"]?([A-Za-z0-9_|]+)['\"]?\]|\.([A-Za-z0-9_|]+))", location):
+    for cid_match in re.finditer(r"(?:plan\.)?claims(?:\[['\"]?([A-Za-z0-9_|.-]+)['\"]?\]|\.([A-Za-z0-9_|-]+))", location):
         cid = cid_match.group(1) or cid_match.group(2)
         if cid in claim_index and ["claims", claim_index[cid]] not in paths:
             paths.append(["claims", claim_index[cid]])
@@ -378,7 +384,7 @@ def repair_paths(location: str, plan: dict) -> list[list]:
         if path not in paths:
             paths.append(path)
     if not paths:
-        claim = re.search(r"\bClaim ([A-Za-z0-9_|]+)\b", location)
+        claim = re.search(r"\bClaim ([A-Za-z0-9_|-]+)\b", location)
         if claim and claim.group(1) in claim_index:
             paths = [["claims", claim_index[claim.group(1)]]]
         elif location.strip() in claim_index:
@@ -426,6 +432,8 @@ def apply_plan_edits(plan: dict, edits: list, allowed: list[list]) -> dict:
         if "append" in edit:
             if path != ["claims"] or "value" in edit or not isinstance(edit["append"], list) or not edit["append"]:
                 raise ValueError("Only claims accepts a nonempty append list")
+            if not isinstance(updated.get("claims"), list):
+                raise ValueError("Cannot append to plan.claims because it is not a list")
             updated["claims"].extend(edit["append"])
             continue
         if "value" not in edit:
@@ -954,14 +962,17 @@ class Reproduction:
             "\nReturn JSON with claims [{id,source,prediction,primary_metric,control_metrics?:[str]}], "
             "primary_metric, each control_metrics entry and each check must be short literal "
             "identifiers (1–80 characters from a-z, 0-9, underscore or pipe). Put descriptions in prediction. "
-            "rois [str], conditions, preprocessing_chain, paper_code_conflicts, undisclosed_assumptions. "
+            "rois [str], conditions [str|object], preprocessing_chain [str], paper_code_conflicts [str], "
+            "undisclosed_assumptions [str] (all five must be JSON arrays/lists, never dicts). "
             "Set response_source (measured|model|both|none) and protocol (main|face|legacy_session) for brain "
             "responses. Use none and omit protocol when analyzing no brain responses. "
-            f"Optional statistics use test in {SUPPORTED_TESTS}; for custom, describe method, analysis unit and "
+            f"Optional statistics [{{\"test\": ...}}] must be a JSON list of objects with test in {SUPPORTED_TESTS} "
+            "(never a dict); for custom, describe method, analysis unit and "
             "decision rule in method; for built-ins declare n, alternative, alpha and applicable parameters. "
             "A built-in test is read as confirmatory (decision=significance) unless you set "
             "decision=estimate for a purely descriptive number; only confirmatory tests must clear alpha. "
-            "Only use seeds (object), checks (list of names) and require_figures (bool) as the paper needs. "
+            "Only use seeds (object mapping step names to nonnegative ints), checks (list of names) "
+            "and require_figures (bool) as the paper needs. "
             "Also return data_access: an object mapping EVERY mounted asset name to the list of relative "
             "subpaths your implementation needs ([] if the asset is not needed at all, \"\" for the whole "
             "asset). The executor can only read the subpaths you declare here, so declare exactly what the "
@@ -1280,8 +1291,14 @@ class Reproduction:
             "only the subpaths chosen by the planning stage are visible")
 
     def dispatch(self, name: str, args: dict, plan: dict) -> dict:
-        if name not in PARAMS or set(args) != set(PARAMS[name]):
+        if not isinstance(args, dict) or name not in PARAMS or set(args) != set(PARAMS[name]):
             raise ValueError("Unknown tool or incorrect arguments")
+        for param, expected_type in PARAMS[name].items():
+            value = args[param]
+            if expected_type == "string" and not isinstance(value, str):
+                raise ValueError(f"{name}.{param} must be a string; got {type(value).__name__}")
+            if expected_type == "integer" and type(value) is not int:
+                raise ValueError(f"{name}.{param} must be an integer; got {type(value).__name__}")
         if name == "list_files":
             sub = args["path"].strip().strip("/")
             if not sub:
@@ -1426,12 +1443,13 @@ class Reproduction:
             "plan_validation_errors_seen": invalid[:4],
         }
 
-    def execute(self, plan: dict, repair_note: str = "") -> None:
+    def execute(self, plan: dict, repair_note: str | Exception = "") -> None:
         if getattr(self, "execution_mode", "legacy") == "staged":
             from staged_execution import execute_stages
             return execute_stages(self, plan, repair_note)
+        repair_text = str(repair_note) if repair_note else ""
         done = self.root / "execution.done.json"
-        if not repair_note and done.exists() and read_json(done).get("code") == file_map(self.code):
+        if not repair_text and done.exists() and read_json(done).get("code") == file_map(self.code):
             return
         done.unlink(missing_ok=True)
         transcript = self.work / "transcript.json"
@@ -1441,12 +1459,12 @@ class Reproduction:
             state = read_json(transcript)
             if state.get("identity") != identity:
                 raise ValueError("Execution transcript differs from the locked plan or run inputs")
-        if repair_note:
-            state["repair_note"] = repair_note
+        if repair_text:
+            state["repair_note"] = repair_text
         self.known_code = state["known_code"]
         turns = state["turns"]
-        prompt_note = ("\nClean verification failed; fix this issue:\n" + state["repair_note"]
-                       if state["repair_note"] else "")
+        prompt_note = ("\nClean verification failed; fix this issue:\n" + str(state["repair_note"])
+                       if state.get("repair_note") else "")
         atomic_json(transcript, state)
         env_note = self.environment_note(plan)
         prefix = [
@@ -1505,7 +1523,9 @@ class Reproduction:
                     atomic_json(transcript, state)
                     try:
                         name = call["function"]["name"]
-                        result = self.dispatch(name, json.loads(call["function"]["arguments"]), plan)
+                        raw_args = call["function"]["arguments"]
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                        result = self.dispatch(name, parsed_args, plan)
                         finished = (name == "run_experiment" and result.get("exit_code") == 0 and done.is_file())
                     except (ValueError, KeyError, IndexError, OSError, TypeError) as exc:
                         self.retry_count += 1

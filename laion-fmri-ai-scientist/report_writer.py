@@ -366,8 +366,9 @@ def _report_system_prompt() -> str:
         "严格约束：\n"
         "1. 只能使用清单中已登记的 `{{...}}` 占位符引用数值、表格、图表和评级；严禁发明未知槽位。\n"
         "2. 必须包含：`{{audit:grade}}`、`{{audit:summary}}`、`{{results:file}}`，"
-        "每条锁定主张至少引用一个对应行槽位（`{{metric:r...}}` 或 `{{boundary:r...}}`），"
-        "所有 `not_testable` 主张的 `{{boundary:r...}}` 槽位，以及清单中列出的全部 `{{figure:f...}}` 图片槽位。\n"
+        "每条可测锁定主张至少引用一个对应的 `{{metric:r...}}` 槽位，"
+        "所有 `not_testable` 主张只需引用对应的 `{{boundary:r...}}` 槽位（无需重复引用同一行的 `{{metric:r...}}`），"
+        "以及清单中列出的全部 `{{figure:f...}}` 图片槽位。\n"
         "3. 不得在 `{{...}}` 槽位之外手写任何阿拉伯数字、百分号 `%`、中英文数量词或评级词"
         "（fully/mostly/partially/mostly not/not at all/unclear）；"
         "不要手写 Markdown 表格或 `![...](...)` 图片语法，表格与图片请使用宿主槽位。\n"
@@ -402,7 +403,11 @@ def _catalog_prompt_payload(
         },
         "required_slots": {
             "core": ["{{audit:grade}}", "{{audit:summary}}", "{{results:file}}"],
-            "per_claim_metric_slots": catalog["claim_metric_slots"],
+            "per_claim_metric_slots": {
+                cid: [tok for tok in toks if catalog["provenance"][tok].get("metric") != "not_testable"]
+                for cid, toks in catalog["claim_metric_slots"].items()
+                if any(catalog["provenance"][tok].get("metric") != "not_testable" for tok in toks)
+            },
             "not_testable_boundary_slots": catalog["boundary_slots"],
             "figure_slots": catalog["figure_slots"],
         },

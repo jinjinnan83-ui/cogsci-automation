@@ -375,3 +375,66 @@ def test_repair_paths_claim_id_brackets_custom_roots_and_bounded_edit_errors(tmp
     retry_payload = json.loads(calls[4][1][1]["content"])
     assert len(retry_payload["issues"]) == 2
     assert not replies
+
+
+def test_planning_prompt_declares_list_types_and_repair_edge_cases(tmp_path):
+    # 1) Planning system prompt explicitly declares array/list types for conditions/statistics/etc.
+    initial = base_plan()
+    replies = [
+        (lambda run: run.kimi, copy.deepcopy(initial)),
+        (lambda run: run.reviewer, {"verdict": "PASS", "blocking_issues": []}),
+    ]
+    run, calls = fake_run(tmp_path, replies)
+    run.plan_and_audit()
+    planner_system = calls[0][1][0]["content"]
+    assert "conditions [str|object]" in planner_system
+    assert "preprocessing_chain [str]" in planner_system
+    assert "Optional statistics" in planner_system and "JSON list of objects" in planner_system
+
+    # 2) repair_paths handles hyphenated claim IDs cleanly
+    hyphen_plan = base_plan()
+    hyphen_plan["claims"][0]["id"] = "c1-clip-encoding"
+    assert repair_paths("claims[c1-clip-encoding].prediction", hyphen_plan) == [["claims", 0]]
+    assert repair_paths("Claim c1-clip-encoding: invalid metric", hyphen_plan) == [["claims", 0]]
+
+    # 3) apply_plan_edits raises ValueError (not AttributeError) when appending to non-list claims
+    bad_claims = base_plan()
+    bad_claims["claims"] = {"c1": "not a list"}
+    with pytest.raises(ValueError, match="not a list"):
+        apply_plan_edits(bad_claims, [{"path": ["claims"], "append": [{"id": "c2"}]}], [["claims"]])
+
+    # 4) legacy execute accepts FitStageFailure object without JSON/concat TypeError
+    from reproduce_agent import FitStageFailure
+
+    legacy = Reproduction.__new__(Reproduction)
+    legacy.root = tmp_path / "legacy_run"
+    legacy.work = legacy.root / "execution"
+    legacy.code = legacy.root / "candidate"
+    legacy.work.mkdir(parents=True)
+    legacy.code.mkdir(parents=True)
+    legacy.execution_mode = "legacy"
+    legacy.assets = {}
+    legacy.inputs = {}
+    legacy.laion_vision = None
+    legacy.spec = "SPEC"
+    legacy.retry_count = 0
+    legacy.args = type("Args", (), {"turns": 1, "context_bytes": 96_000})()
+    legacy.kimi = type("K", (), {"last_usage": {}})()
+    captured = {}
+
+    def fake_model(_client, messages, **_kwargs):
+        captured["user"] = messages[1]["content"]
+        raise RuntimeError("stop after prompt build")
+
+    legacy.model = fake_model
+    with pytest.raises(RuntimeError, match="stop after prompt build"):
+        legacy.execute(initial, repair_note=FitStageFailure("fit stage boom"))
+    assert "fit stage boom" in captured["user"]
+
+    # 5) dispatch rejects non-dict arguments and non-string/non-int parameter types cleanly
+    with pytest.raises(ValueError, match="Unknown tool or incorrect arguments"):
+        legacy.dispatch("write_file", ["not", "a", "dict"], initial)
+    with pytest.raises(ValueError, match="write_file.content must be a string"):
+        legacy.dispatch("write_file", {"path": "a.py", "content": {"bad": 1}}, initial)
+    with pytest.raises(ValueError, match="read_file.start must be an integer"):
+        legacy.dispatch("read_file", {"path": "a.py", "start": True, "end": 5}, initial)
