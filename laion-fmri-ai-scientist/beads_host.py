@@ -29,6 +29,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Sequence
 from urllib.parse import quote
@@ -37,6 +38,7 @@ from prompt_assembler import validate_assembler_slice_specs
 from repo_contract import atomic_json, read_json
 
 INITIAL_CODE_PLAN_FILENAME = "initial_code_plan.json"
+TASK_GRAPH_REVISIONS_FILENAME = "task_graph_revisions.jsonl"
 BEADS_DIRNAME = ".beads"
 BEADS_DB_FILENAME = "beads.db"
 
@@ -372,6 +374,46 @@ def _row_to_issue(row: sqlite3.Row, blockers: list[str]) -> dict:
     }
 
 
+def _task_metadata_payload(task: dict) -> dict:
+    primary_claims = (
+        list(task["primary_claims"]) if "primary_claims" in task else list(task.get("claims", []))
+    )
+    meta = {
+        "claims": list(task.get("claims", [])),
+        "primary_claims": primary_claims,
+        "checks": list(task.get("checks", [])),
+        "owned_files": list(task.get("owned_files", [])),
+        "contract_slices": list(task.get("contract_slices", [])),
+    }
+    if isinstance(task.get("kind"), str) and task["kind"].strip():
+        meta["kind"] = task["kind"].strip()
+    if isinstance(task.get("stage_dir"), str) and task["stage_dir"].strip():
+        meta["stage_dir"] = task["stage_dir"].strip()
+    return meta
+
+
+def _issue_to_plan_task(issue: dict, *, depends_on_override: Sequence[str] | None = None) -> dict:
+    meta = issue.get("metadata") or {}
+    task = {
+        "id": issue["id"],
+        "title": issue["title"],
+        "description": issue.get("description", ""),
+        "priority": int(issue.get("priority", 2)),
+        "labels": list(issue.get("labels") or []),
+        "claims": list(meta.get("claims") or []),
+        "primary_claims": list(meta.get("primary_claims") if "primary_claims" in meta else (meta.get("claims") or [])),
+        "checks": list(meta.get("checks") or []),
+        "owned_files": list(meta.get("owned_files") or []),
+        "contract_slices": list(meta.get("contract_slices") or []),
+        "depends_on": list(issue.get("depends_on") or []) if depends_on_override is None else list(depends_on_override),
+    }
+    if isinstance(meta.get("kind"), str) and meta["kind"].strip():
+        task["kind"] = meta["kind"].strip()
+    if isinstance(meta.get("stage_dir"), str) and meta["stage_dir"].strip():
+        task["stage_dir"] = meta["stage_dir"].strip()
+    return task
+
+
 def _sqlite_ro_uri(db_path: Path) -> str:
     resolved = db_path.resolve().as_posix()
     return f"file:{quote(resolved, safe='/:')}?mode=ro"
@@ -436,18 +478,6 @@ class _SqliteBeadsBackend:
         _require_HostCapability(cap, expected_root, actor)
         now = _utc_now_iso()
 
-        def _task_metadata(task: dict) -> dict:
-            primary_claims = (
-                list(task["primary_claims"]) if "primary_claims" in task else list(task.get("claims", []))
-            )
-            return {
-                "claims": list(task.get("claims", [])),
-                "primary_claims": primary_claims,
-                "checks": list(task.get("checks", [])),
-                "owned_files": list(task.get("owned_files", [])),
-                "contract_slices": list(task.get("contract_slices", [])),
-            }
-
         expected_spec = [
             (
                 t["id"].strip(),
@@ -455,7 +485,7 @@ class _SqliteBeadsBackend:
                 str(t.get("description", "")).strip(),
                 int(t.get("priority", 2)),
                 json.dumps(list(t.get("labels", [])), ensure_ascii=False),
-                json.dumps(_task_metadata(t), ensure_ascii=False, sort_keys=True),
+                json.dumps(_task_metadata_payload(t), ensure_ascii=False, sort_keys=True),
                 sorted(d.strip() for d in t.get("depends_on", [])),
             )
             for t in tasks
@@ -489,7 +519,7 @@ class _SqliteBeadsBackend:
 
             for task in tasks:
                 tid = task["id"].strip()
-                metadata = _task_metadata(task)
+                metadata = _task_metadata_payload(task)
                 conn.execute(
                     "INSERT INTO issues "
                     "(id, title, description, status, priority, issue_type, labels_json, metadata_json, notes, created_at, updated_at, closed_at) "
@@ -563,6 +593,73 @@ class _SqliteBeadsBackend:
             conn.commit()
         return self.get_issue_ro(issue_id)
 
+    def replace_issue_with_subtasks(
+        self,
+        cap: _HostWriteCapability,
+        expected_root: Path,
+        actor: str,
+        parent_issue_id: str,
+        subtasks: Sequence[dict],
+        rewired_downstream: dict[str, list[str]],
+        *,
+        reason: str,
+    ) -> None:
+        _require_HostCapability(cap, expected_root, actor)
+        now = _utc_now_iso()
+        split_note = f"Split from {parent_issue_id}: {reason.strip()}"
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status FROM issues WHERE id = ?", (parent_issue_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Task {parent_issue_id!r} not found in Beads")
+            if row["status"] not in {"open", "blocked", "stale"}:
+                raise ValueError(
+                    f"Only open, blocked, or stale tasks can be split (got {parent_issue_id!r}: {row['status']!r})"
+                )
+            conn.execute(
+                "DELETE FROM dependencies WHERE issue_id = ? OR depends_on_id = ?",
+                (parent_issue_id, parent_issue_id),
+            )
+            conn.execute("DELETE FROM issues WHERE id = ?", (parent_issue_id,))
+            for task in subtasks:
+                tid = task["id"].strip()
+                metadata = _task_metadata_payload(task)
+                conn.execute(
+                    "INSERT INTO issues "
+                    "(id, title, description, status, priority, issue_type, labels_json, metadata_json, notes, created_at, updated_at, closed_at) "
+                    "VALUES (?, ?, ?, 'open', ?, 'task', ?, ?, ?, ?, ?, NULL)",
+                    (
+                        tid,
+                        task["title"].strip(),
+                        str(task.get("description", "")).strip(),
+                        int(task.get("priority", 2)),
+                        json.dumps(list(task.get("labels", [])), ensure_ascii=False),
+                        json.dumps(metadata, ensure_ascii=False, sort_keys=True),
+                        split_note,
+                        now,
+                        now,
+                    ),
+                )
+            for task in subtasks:
+                tid = task["id"].strip()
+                for dep_id in task.get("depends_on", []):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO dependencies (issue_id, depends_on_id, dep_type) VALUES (?, ?, 'blocks')",
+                        (tid, dep_id.strip()),
+                    )
+            for downstream_id, new_deps in rewired_downstream.items():
+                for dep_id in new_deps:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO dependencies (issue_id, depends_on_id, dep_type) VALUES (?, ?, 'blocks')",
+                        (downstream_id, dep_id),
+                    )
+                conn.execute(
+                    "UPDATE issues SET updated_at = ? WHERE id = ?",
+                    (now, downstream_id),
+                )
+            conn.commit()
+
 
 class _BdCliBackend:
     """Host-only adapter for an external `bd` CLI binary, gated by `_HostWriteCapability`."""
@@ -623,16 +720,7 @@ class _BdCliBackend:
             raise ValueError("Beads database already contains a different task set or definition")
         for task in tasks:
             tid = task["id"].strip()
-            primary_claims = (
-                list(task["primary_claims"]) if "primary_claims" in task else list(task.get("claims", []))
-            )
-            metadata = json.dumps({
-                "claims": list(task.get("claims", [])),
-                "primary_claims": primary_claims,
-                "checks": list(task.get("checks", [])),
-                "owned_files": list(task.get("owned_files", [])),
-                "contract_slices": list(task.get("contract_slices", [])),
-            }, ensure_ascii=False, sort_keys=True)
+            metadata = json.dumps(_task_metadata_payload(task), ensure_ascii=False, sort_keys=True)
             self._run_bd(
                 [
                     "create", "--id", tid, "--title", task["title"].strip(),
@@ -814,6 +902,164 @@ class HostBeadsStore:
         return self._backend.update_issue_status(
             self._capability, self.run_root, actor, task_id, new_status, note=note
         )
+
+    def split_task(
+        self,
+        plan: dict,
+        parent_task_id: str,
+        subtasks: Sequence[dict],
+        *,
+        handoff_task_ids: Sequence[str] | None = None,
+        reason: str,
+        actor: str = "host",
+        primitives_path: Path | str | None = None,
+        spec_path: Path | str | None = None,
+    ) -> dict:
+        """Atomically replace a non-frozen task with 2..6 validated subtasks while keeping initial_code_plan.json immutable."""
+        _require_HostCapability(self._capability, self.run_root, actor)
+        if not isinstance(self._backend, _SqliteBeadsBackend):
+            raise ValueError("Dynamic split_task is only supported on the SQLite Beads backend")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("split_task requires a non-empty reason")
+        if not isinstance(subtasks, Sequence) or isinstance(subtasks, (str, bytes)) or not (2 <= len(subtasks) <= 6):
+            raise ValueError("split_task requires between 2 and 6 subtasks")
+
+        clean_parent = str(parent_task_id or "").strip()
+        existing = self.read_only_view().list_tasks()
+        by_id = {t["id"]: t for t in existing}
+        if clean_parent not in by_id:
+            raise KeyError(f"Task {clean_parent!r} not found in Beads")
+        parent = by_id[clean_parent]
+        if parent["status"] not in {"open", "blocked", "stale"}:
+            raise ValueError(
+                f"Only open, blocked, or stale tasks can be split (got {clean_parent!r}: {parent['status']!r}); "
+                "invalidate frozen tasks before splitting"
+            )
+
+        freeze_manifest_path = self.run_root / "execution" / "freeze_manifest.json"
+        frozen_files: dict[str, dict] = {}
+        if freeze_manifest_path.is_file():
+            doc = read_json(freeze_manifest_path)
+            if isinstance(doc, dict) and isinstance(doc.get("files"), dict):
+                frozen_files = doc["files"]
+        parent_frozen = sorted(
+            path for path, meta in frozen_files.items()
+            if isinstance(meta, dict) and meta.get("task_id") == clean_parent
+        )
+        if parent_frozen:
+            raise ValueError(
+                f"Task {clean_parent!r} still owns frozen files {parent_frozen}; invalidate before splitting"
+            )
+
+        existing_ids = set(by_id.keys())
+        sub_ids: list[str] = []
+        normalized_subtasks: list[dict] = []
+        for idx, raw in enumerate(subtasks):
+            if not isinstance(raw, dict):
+                raise ValueError(f"subtasks[{idx}] must be an object")
+            sid = raw.get("id")
+            if not isinstance(sid, str) or not TASK_ID_RE.fullmatch(sid.strip()):
+                raise ValueError(f"subtasks[{idx}].id must match {TASK_ID_RE.pattern}, got {sid!r}")
+            sid = sid.strip()
+            if sid in existing_ids:
+                raise ValueError(f"Subtask id {sid!r} collides with an existing or parent task id")
+            if sid in sub_ids:
+                raise ValueError(f"Duplicate subtask id {sid!r}")
+            sub_ids.append(sid)
+            task_copy = copy.deepcopy(raw)
+            task_copy["id"] = sid
+            owned = _distinct_str_list(task_copy.get("owned_files", []), f"subtask[{sid}].owned_files")
+            overlap_frozen = sorted(set(owned) & set(frozen_files.keys()))
+            if overlap_frozen:
+                raise ValueError(f"Subtask {sid!r} owned_files overlap already-frozen files: {overlap_frozen}")
+            slices = task_copy.get("contract_slices")
+            if slices:
+                validate_assembler_slice_specs(
+                    self.run_root,
+                    slices,
+                    primitives_path=primitives_path,
+                    spec_path=spec_path,
+                )
+            normalized_subtasks.append(task_copy)
+
+        sub_id_set = set(sub_ids)
+        if handoff_task_ids is not None:
+            handoff = _distinct_str_list(list(handoff_task_ids), "handoff_task_ids")
+            if not handoff or any(h not in sub_id_set for h in handoff):
+                raise ValueError(f"handoff_task_ids {handoff} must be a non-empty subset of {sub_ids}")
+        else:
+            depended_inside: set[str] = set()
+            for st in normalized_subtasks:
+                for dep in st.get("depends_on", []):
+                    if dep in sub_id_set:
+                        depended_inside.add(dep)
+            handoff = [sid for sid in sub_ids if sid not in depended_inside]
+            if not handoff:
+                raise ValueError("Subtasks have no sink task to hand off dependencies (possible cycle)")
+
+        resulting_tasks: list[dict] = []
+        rewired_downstream: dict[str, list[str]] = {}
+        for issue in existing:
+            if issue["id"] == clean_parent:
+                continue
+            deps = list(issue.get("depends_on") or [])
+            if clean_parent in deps:
+                if issue["status"] in {"frozen", "closed"}:
+                    raise ValueError(
+                        f"Downstream task {issue['id']!r} is {issue['status']!r}; invalidate before splitting {clean_parent!r}"
+                    )
+                new_deps: list[str] = []
+                for dep in deps:
+                    targets = handoff if dep == clean_parent else [dep]
+                    for tgt in targets:
+                        if tgt not in new_deps:
+                            new_deps.append(tgt)
+                rewired_downstream[issue["id"]] = list(handoff)
+                resulting_tasks.append(_issue_to_plan_task(issue, depends_on_override=new_deps))
+            else:
+                resulting_tasks.append(_issue_to_plan_task(issue))
+        resulting_tasks.extend(normalized_subtasks)
+
+        coverage = validate_plan_coverage(plan, {"tasks": resulting_tasks})
+
+        self._backend.replace_issue_with_subtasks(
+            self._capability,
+            self.run_root,
+            actor,
+            clean_parent,
+            normalized_subtasks,
+            rewired_downstream,
+            reason=reason,
+        )
+
+        exec_dir = self.run_root / "execution"
+        exec_dir.mkdir(parents=True, exist_ok=True)
+        rev_path = exec_dir / TASK_GRAPH_REVISIONS_FILENAME
+        if rev_path.is_symlink():
+            raise ValueError(f"Refusing symlink {rev_path}")
+        record = {
+            "revision_id": uuid.uuid4().hex,
+            "timestamp": _utc_now_iso(),
+            "kind": "split_task",
+            "parent_task_id": clean_parent,
+            "subtask_ids": sub_ids,
+            "handoff_task_ids": handoff,
+            "rewired_downstream": sorted(rewired_downstream.keys()),
+            "reason": reason.strip(),
+            "task_order": coverage["task_order"],
+        }
+        with rev_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+        return {
+            "ok": True,
+            "parent_task_id": clean_parent,
+            "subtask_ids": sub_ids,
+            "handoff_task_ids": handoff,
+            "rewired_downstream": sorted(rewired_downstream.keys()),
+            "coverage": coverage,
+            "revision_id": record["revision_id"],
+        }
 
 
 def open_host_beads(

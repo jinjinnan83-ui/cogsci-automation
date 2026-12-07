@@ -1479,17 +1479,96 @@ class FitStageFailure(ValueError):
     """The host observed a failure in the isolated upstream fit invocation."""
 
 
+class StageExecutionFailure(FitStageFailure):
+    """The host observed a failure in an isolated upstream artifact stage."""
+
+    def __init__(self, message: str, *, task_id: str = "fit") -> None:
+        super().__init__(message)
+        self.task_id = task_id
+
+
+STAGE_DIR_RE = re.compile(r"^(?:fit|stages/[A-Za-z0-9_.-]{1,64})$")
+
+
+def get_stage_task_spec(root: Path, task_id: str) -> dict | None:
+    """Read authoritative task spec from Beads DB if present, else fall back to initial_code_plan.json."""
+    resolved = Path(root).resolve()
+    db_path = resolved / BEADS_DIRNAME / "beads.db"
+    if db_path.is_file():
+        try:
+            from beads_host import _SqliteBeadsBackend
+
+            issue = _SqliteBeadsBackend(db_path).get_issue_ro(task_id)
+            meta = issue.get("metadata") or {}
+            return {
+                "id": issue["id"],
+                "title": issue.get("title", ""),
+                "status": issue.get("status", "open"),
+                "kind": meta.get("kind"),
+                "stage_dir": meta.get("stage_dir"),
+                "claims": list(meta.get("claims") or []),
+                "primary_claims": list(meta.get("primary_claims") or []),
+                "checks": list(meta.get("checks") or []),
+                "owned_files": list(meta.get("owned_files") or []),
+                "depends_on": list(issue.get("depends_on") or []),
+            }
+        except (KeyError, OSError, ValueError):
+            pass
+    path = resolved / "initial_code_plan.json"
+    if not path.is_file():
+        return None
+    for t in read_json(path).get("tasks", []):
+        if isinstance(t, dict) and t.get("id") == task_id:
+            return dict(t)
+    return None
+
+
+def get_intermediate_stage_info(root: Path, task_id: str) -> dict | None:
+    """Return stage metadata for any host-locked intermediate artifact stage (legacy `fit` or `artifact_stage`)."""
+    spec = get_stage_task_spec(root, task_id)
+    if not isinstance(spec, dict):
+        return None
+    kind = spec.get("kind")
+    claims = spec.get("claims") or []
+    checks = spec.get("checks") or []
+    owned = [p for p in (spec.get("owned_files") or []) if isinstance(p, str)]
+    if claims or checks or not owned:
+        return None
+    if (
+        task_id == "fit"
+        and kind == "fit_artifacts"
+        and {"fit/reproduce.sh", "fit/model.py"} <= set(owned)
+        <= {"fit/reproduce.sh", "fit/model.py", "fit/helpers.py"}
+    ):
+        return {
+            "task_id": "fit",
+            "stage_dir": "fit",
+            "entry": "fit/reproduce.sh",
+            "mount_name": "fit",
+            "legacy_fit": True,
+        }
+    if kind == "artifact_stage":
+        raw_dir = spec.get("stage_dir")
+        stage_dir = str(raw_dir).strip().rstrip("/") if isinstance(raw_dir, str) and raw_dir.strip() else f"stages/{task_id}"
+        if not STAGE_DIR_RE.fullmatch(stage_dir):
+            return None
+        prefix = stage_dir + "/"
+        entry = prefix + "reproduce.sh"
+        if entry not in owned or any(not p.startswith(prefix) or ".." in p.split("/") for p in owned):
+            return None
+        return {
+            "task_id": task_id,
+            "stage_dir": stage_dir,
+            "entry": entry,
+            "mount_name": task_id,
+            "legacy_fit": stage_dir == "fit" and task_id == "fit",
+        }
+    return None
+
+
 def is_fit_prerequisite(root: Path, task_id: str) -> bool:
-    """Only the host-locked, claim-free upstream fit task can submit fit artifacts."""
-    path = root / "initial_code_plan.json"
-    if task_id != "fit" or not path.is_file():
-        return False
-    tasks = read_json(path)["tasks"]
-    return any(t["id"] == "fit" and t.get("kind") == "fit_artifacts"
-               and not t.get("claims") and not t.get("checks")
-               and {"fit/reproduce.sh", "fit/model.py"} <= set(t["owned_files"])
-               <= {"fit/reproduce.sh", "fit/model.py", "fit/helpers.py"}
-               for t in tasks)
+    """True for any host-locked, claim-free upstream artifact stage (legacy `fit` or `artifact_stage`)."""
+    return get_intermediate_stage_info(root, task_id) is not None
 
 
 def validate_and_test_staged_tree(
@@ -1530,12 +1609,13 @@ def validate_and_test_staged_tree(
     staged_files = _local_file_map(staging_dir)
     if canonical_sha256(staged_files) != staged_tree_hash:
         raise GuardValidationError("STAGED_HASH_DRIFT", "Staged tree changed before test execution")
-    fit_only = is_fit_prerequisite(run_root, task_id)
-    entry = "fit/reproduce.sh" if fit_only else "reproduce.sh"
+    stage_info = get_intermediate_stage_info(run_root, task_id)
+    fit_only = stage_info is not None
+    entry = stage_info["entry"] if stage_info else "reproduce.sh"
     if entry not in staged_files:
         raise GuardValidationError(
             "MISSING_REPRODUCE_SH",
-            "Staged tree lacks reproduce.sh; T04-B requires executing `bash reproduce.sh check`",
+            f"Staged tree lacks {entry}; T04-B requires executing `bash reproduce.sh check`",
         )
 
     # 2) Execute `bash reproduce.sh check` via existing `run_container` or `LocalSubprocessRunner`.
@@ -1591,8 +1671,11 @@ def validate_and_test_staged_tree(
 
     scoped_plan = copy.deepcopy(plan)
     scoped_plan["checks"] = effective_checks
+    inter_stage = stage_info is not None and not stage_info["legacy_fit"]
     try:
-        verified_guards = ra.verify_guards(guards_path, scoped_plan, full=False, code_dir=staging_dir)
+        verified_guards = ra.verify_guards(
+            guards_path, scoped_plan, full=False, code_dir=staging_dir, intermediate_stage=inter_stage
+        )
     except Exception as exc:  # noqa: BLE001
         raise GuardValidationError("PRIM_GUARD_FAILED", str(exc)) from exc
 

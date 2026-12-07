@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import collections
 import copy
 import csv
 import datetime
@@ -22,7 +23,7 @@ import time
 import uuid
 from pathlib import Path
 
-from stage_validation import FitStageFailure
+from stage_validation import FitStageFailure, StageExecutionFailure
 from llm import LLMClient, LLMContextLimit, LLMError
 from primitives import (
     FACE_ROIS, MAIN_ROIS, SUPPORTED_TESTS, atomic_json, atomic_text, brain_bundle_digest, canonical_sha256,
@@ -323,11 +324,21 @@ def _compact_failed_write_reply(reply: dict, results: list) -> dict:
 def execution_messages(
     prefix: list,
     turns: list,
-    max_bytes: int,
+    max_bytes: int | None,
     *,
     nudge: str = "Call tools until run_experiment succeeds.",
 ) -> list:
-    """Build a bounded request from a fixed prefix and complete recent tool turns."""
+    """Build a request from a fixed prefix and tool turns (pure append-only when max_bytes is None)."""
+    if max_bytes is None:
+        out = list(prefix)
+        for turn in turns:
+            reply = _compact_failed_write_reply(turn["reply"], turn["results"])
+            out.append(reply)
+            out.extend(turn["results"])
+            if not reply.get("tool_calls"):
+                out.append({"role": "user", "content": nudge})
+        return out
+
     def size(value):
         return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
@@ -694,20 +705,33 @@ def check_no_raw_data_io(code_dir: Path) -> None:
             raise ValueError(f"{sh.name} invokes raw numpy/pickle/h5py loader directly")
 
 
-def verify_guards(guards_path: Path, plan: dict, *, full: bool, code_dir: Path | None = None) -> dict:
+def verify_guards(
+    guards_path: Path,
+    plan: dict,
+    *,
+    full: bool,
+    code_dir: Path | None = None,
+    intermediate_stage: bool = False,
+) -> dict:
     if code_dir is not None:
         check_no_raw_data_io(code_dir)
     source = plan.get("response_source", "measured")
     guards = read_json(guards_path) if guards_path.is_file() else {}
     uses_measured = source in {"measured", "both"}
     protocols = guards.get("protocols_used") or []
-    if protocols != ([plan["protocol"]] if uses_measured else []):
+    expected_protocols = [plan["protocol"]] if uses_measured else []
+    if intermediate_stage:
+        if protocols and protocols != expected_protocols:
+            raise ValueError(f"Loaded response protocols {protocols} disagree with locked protocol or response_source")
+    elif protocols != expected_protocols:
         raise ValueError(f"Loaded response protocols {protocols} disagree with locked protocol or response_source")
     events = guards.get("events", {})
     predicted_rois = {event.get("roi") for event in events.get("predict_roi", [])}
     if predicted_rois - set(plan["rois"]) or (predicted_rois and source in {"measured", "none"}):
         raise ValueError("Brain predictions disagree with locked ROIs or response_source")
-    if source in {"model", "both"} and (not predicted_rois or full and predicted_rois != set(plan["rois"])):
+    if not intermediate_stage and source in {"model", "both"} and (
+        not predicted_rois or full and predicted_rois != set(plan["rois"])
+    ):
         raise ValueError("Run must call predict_roi for the locked ROI(s)")
     passed_checks = {event.get("check") for event in events.get("analysis_check", [])}
     missing_checks = set(plan.get("checks", [])) - passed_checks
@@ -773,6 +797,33 @@ def resolve_runtime(backend: str, runtime_arg: str) -> tuple[str, Path | None, s
     return "docker", None, image_id
 
 
+def merge_guards_files(upstream_dirs, target_output: Path) -> None:
+    """Merge upstream stage guards.json records deterministically into target_output/guards.json."""
+    merged = {"called": [], "checks": {}, "protocols_used": [], "events": {}}
+    found = False
+    for dep_dir in upstream_dirs:
+        gpath = Path(dep_dir) / "guards.json"
+        if not gpath.is_file():
+            continue
+        found = True
+        state = read_json(gpath)
+        for name in state.get("called") or []:
+            if name not in merged["called"]:
+                merged["called"].append(name)
+        for proto in state.get("protocols_used") or []:
+            if proto not in merged["protocols_used"]:
+                merged["protocols_used"].append(proto)
+        for k, v in (state.get("checks") or {}).items():
+            merged["checks"][k] = v
+        for ev_name, items in (state.get("events") or {}).items():
+            bucket = merged["events"].setdefault(ev_name, [])
+            for item in items or []:
+                if item not in bucket:
+                    bucket.append(item)
+    if found:
+        atomic_json(target_output / "guards.json", merged)
+
+
 class Reproduction:
     def __init__(self, args):
         if args.paper.suffix.lower() == ".pdf" and not shutil.which("pdftotext"):
@@ -780,6 +831,8 @@ class Reproduction:
         self.args = args
         self.execution_mode = getattr(args, "execution_mode", "legacy")
         self.staged_coder = getattr(args, "staged_coder", "deepseek")
+        self.staged_scheduler = getattr(args, "staged_scheduler", "kimi")
+        self.worker_turns = getattr(args, "worker_turns", 12)
         self.backend, self.env_root, runtime_id = resolve_runtime(
             getattr(args, "backend", "auto"), args.runtime
         )
@@ -850,10 +903,11 @@ class Reproduction:
                for name, path in self.assets.items()},
             "primitives.py": sha256_file(ROOT / "primitives.py"),
             "execution_mode": self.execution_mode,
-            **({"staged_coder": self.staged_coder} if self.execution_mode == "staged" else {}),
+            **({"staged_coder": self.staged_coder, "staged_scheduler": self.staged_scheduler}
+               if self.execution_mode == "staged" else {}),
             "stage_modules": {name: sha256_file(ROOT / name) for name in (
-                "staged_execution.py", "stage_review.py", "stage_validation.py", "task_staging.py",
-                "beads_host.py", "prompt_assembler.py", "repo_contract.py",
+                "kimi_coordinator.py", "staged_execution.py", "stage_review.py", "stage_validation.py",
+                "task_staging.py", "beads_host.py", "prompt_assembler.py", "repo_contract.py",
             )},
             "runner": sha256_file(Path(__file__).resolve()),
             "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),
@@ -1154,8 +1208,128 @@ class Reproduction:
             feedback = {"kind": "review", "issues": compact_issues, "paths": paths}
             checkpoint()
 
+    def _beads_pipeline_stages(self) -> tuple[list[dict], dict | None] | None:
+        """Return (topo_sorted_intermediate_stages, final_task) from Beads if multi-stage DAG is present."""
+        db_path = self.root / ".beads" / "beads.db"
+        if not db_path.is_file():
+            return None
+        from beads_host import _SqliteBeadsBackend
+        from stage_validation import get_intermediate_stage_info
+
+        issues = _SqliteBeadsBackend(db_path).list_issues_ro()
+        if not issues:
+            return None
+        inter_by_id: dict[str, dict] = {}
+        final_task: dict | None = None
+        for issue in issues:
+            info = get_intermediate_stage_info(self.root, issue["id"])
+            if info is not None:
+                inter_by_id[issue["id"]] = {
+                    **info,
+                    "depends_on": list(issue.get("depends_on") or []),
+                }
+            else:
+                final_task = issue
+        if len(inter_by_id) == 1 and "fit" in inter_by_id and inter_by_id["fit"]["legacy_fit"]:
+            return None
+        in_deg = {tid: 0 for tid in inter_by_id}
+        children: dict[str, list[str]] = {tid: [] for tid in inter_by_id}
+        for tid, info in inter_by_id.items():
+            for dep in info["depends_on"]:
+                if dep in inter_by_id:
+                    children[dep].append(tid)
+                    in_deg[tid] += 1
+        queue = collections.deque(tid for tid in inter_by_id if in_deg[tid] == 0)
+        ordered: list[dict] = []
+        while queue:
+            cur = queue.popleft()
+            ordered.append(inter_by_id[cur])
+            for nxt in children[cur]:
+                in_deg[nxt] -= 1
+                if in_deg[nxt] == 0:
+                    queue.append(nxt)
+        if len(ordered) != len(inter_by_id):
+            raise ValueError("Cycle detected among intermediate artifact stages in Beads")
+        return ordered, final_task
+
     def run_pipeline(self, code: Path, output: Path, shards: Path, mode: str, *, clean=False) -> dict:
-        """Run the upstream fit in isolation and expose its verified output read-only."""
+        """Run upstream artifact stages in topological isolation and expose verified outputs read-only."""
+        dag = self._beads_pipeline_stages()
+        if dag is not None:
+            inter_stages, final_task = dag
+            if not inter_stages:
+                return self.run_container(code, output, shards, mode, read_only=True)
+            plan_path = self.root / "plan.locked.json"
+            plan_sha = sha256_file(plan_path)
+            fit_plan = {**read_json(plan_path), "checks": []}
+            cache = self.work / (f"clean-stages-{uuid.uuid4().hex}" if clean else "stage_outputs")
+            cache.mkdir(exist_ok=True)
+            stage_out_map: dict[str, Path] = {}
+            stage_files_map: dict[str, dict] = {}
+            for stage in inter_stages:
+                tid = stage["task_id"]
+                stage_dir = code / stage["stage_dir"]
+                if not (stage_dir / "reproduce.sh").is_file():
+                    raise ValueError(f"{stage['entry']} is required for stage {tid!r}")
+                upstream_outs = {dep: stage_out_map[dep] for dep in stage["depends_on"] if dep in stage_out_map}
+                upstream_hashes = {dep: stage_files_map[dep] for dep in upstream_outs}
+                key = canonical_sha256({
+                    "stage": tid, "code": file_map(stage_dir), "upstream": upstream_hashes,
+                    "mode": mode, "inputs": self.inputs, "gpu": self.args.gpu, "plan": plan_sha,
+                })
+                record = cache / (key + ".json")
+                if record.exists() and not clean:
+                    saved = read_json(record)
+                    stage_out = cache / saved["directory"]
+                    if stage_out.parent != cache or stage_out.is_symlink() or file_map(stage_out) != saved["files"]:
+                        raise ValueError(f"Frozen artifacts for stage {tid!r} differ from the host record")
+                    files = saved["files"]
+                else:
+                    attempt = f"{tid}-{uuid.uuid4().hex[:12]}"
+                    stage_out = cache / attempt
+                    stage_out.mkdir()
+                    stage_shards = cache / (attempt + "-shards")
+                    stage_shards.mkdir()
+                    if upstream_outs:
+                        merge_guards_files(upstream_outs.values(), stage_out)
+                    kwargs = {"stage_outputs": upstream_outs} if upstream_outs else {}
+                    result = self.run_container(stage_dir, stage_out, stage_shards, mode, read_only=True, **kwargs)
+                    if result["exit_code"]:
+                        raise StageExecutionFailure(
+                            f"Stage {tid!r} failed ({result.get('log')}): {result.get('tail', '')}",
+                            task_id=tid,
+                        )
+                    files = file_map(stage_out)
+                    if not (files.keys() - {"guards.json"}):
+                        raise StageExecutionFailure(
+                            f"Stage {tid!r} produced no intermediate artifacts",
+                            task_id=tid,
+                        )
+                    try:
+                        verify_guards(
+                            stage_out / "guards.json",
+                            fit_plan,
+                            full=False,
+                            code_dir=stage_dir,
+                            intermediate_stage=not stage["legacy_fit"],
+                        )
+                    except (ValueError, OSError) as exc:
+                        raise StageExecutionFailure(
+                            f"Stage {tid!r} artifact validation failed: {exc}",
+                            task_id=tid,
+                        ) from exc
+                    if not clean:
+                        atomic_json(record, {"directory": attempt, "files": files})
+                stage_out_map[tid] = stage_out
+                stage_files_map[tid] = files
+            final_deps = list((final_task or {}).get("depends_on") or [])
+            final_upstream = (
+                {dep: stage_out_map[dep] for dep in final_deps if dep in stage_out_map}
+                if final_deps
+                else dict(stage_out_map)
+            )
+            return self.run_analysis(code, output, shards, mode, stage_outputs=final_upstream)
+
         fit = code / "fit"
         if not fit.exists():
             return self.run_container(code, output, shards, mode, read_only=True)
@@ -1194,12 +1368,31 @@ class Reproduction:
                 atomic_json(record, {"directory": attempt, "files": files})
         return self.run_analysis(code, output, shards, mode, fit_out)
 
-    def run_analysis(self, code, output, shards, mode, fit_out):
-        if (fit_out / "guards.json").exists():
+    def run_analysis(self, code, output, shards, mode, fit_out=None, *, stage_outputs=None):
+        if stage_outputs:
+            merge_guards_files(stage_outputs.values(), output)
+            non_fit = {k: v for k, v in stage_outputs.items() if k != "fit"}
+            if not non_fit and "fit" in stage_outputs:
+                return self.run_container(code, output, shards, mode, read_only=True, fit_output=stage_outputs["fit"])
+            kwargs = {"stage_outputs": stage_outputs}
+            if fit_out is not None:
+                kwargs["fit_output"] = fit_out
+            return self.run_container(code, output, shards, mode, read_only=True, **kwargs)
+        if fit_out is not None and (fit_out / "guards.json").exists():
             shutil.copyfile(fit_out / "guards.json", output / "guards.json")
         return self.run_container(code, output, shards, mode, read_only=True, fit_output=fit_out)
 
-    def run_container(self, code: Path, output: Path, shards: Path, mode: str, *, read_only=False, fit_output=None) -> dict:
+    def run_container(
+        self,
+        code: Path,
+        output: Path,
+        shards: Path,
+        mode: str,
+        *,
+        read_only=False,
+        fit_output=None,
+        stage_outputs=None,
+    ) -> dict:
         remaining = int(self.args.seconds - (time.monotonic() - self.started))
         if remaining < 5:
             raise RuntimeError("Run time budget exhausted")
@@ -1220,6 +1413,13 @@ class Reproduction:
         ]
         if fit_output is not None:
             mounts.append((fit_output, "/fit", True))
+        if stage_outputs:
+            for dep_id, dep_out in sorted(stage_outputs.items()):
+                if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(dep_id)):
+                    raise ValueError(f"Unsafe upstream stage_id mount name: {dep_id!r}")
+                mounts.append((dep_out, f"/stages/{dep_id}", True))
+                if dep_id == "fit" and fit_output is None:
+                    mounts.append((dep_out, "/fit", True))
         clean_env = None
         if self.backend == "bwrap":
             assert self.env_root is not None
@@ -1432,7 +1632,7 @@ class Reproduction:
             verify_guards(directory / "guards.json", plan, full=(mode == "full"), code_dir=self.code)
             if mode == "check":
                 load_results(directory / "smoke.csv", plan, full=False)
-                if (self.code / "fit").exists():
+                if (self.code / "fit").exists() or (self.code / "stages").exists():
                     verify_statistical_events(directory / "guards.json", plan)
                 self.known_code = code
             else:
@@ -1669,8 +1869,8 @@ class Reproduction:
             path = frozen / name
             if path.suffix not in {".py", ".sh", ".r", ".R", ".jl", ".m"}:
                 continue
-            if total_chars + path.stat().st_size > 80_000:
-                raise ValueError("Frozen analysis source exceeds the 80 KB review limit")
+            if total_chars + path.stat().st_size > 240_000:
+                raise ValueError("Frozen analysis source exceeds the 240 KB review limit")
             code_for_review[name] = path.read_text(encoding="utf-8")
             total_chars += path.stat().st_size
         review_evidence = json.dumps({
@@ -1762,6 +1962,10 @@ def main() -> int:
     parser.add_argument("--execution-mode", choices=("staged", "legacy"), default="staged")
     parser.add_argument("--staged-coder", choices=("deepseek", "kimi"), default="deepseek",
                         help="Coding executor in staged mode (default: deepseek; Kimi coordinates & reviews)")
+    parser.add_argument("--staged-scheduler", choices=("kimi", "static"), default="kimi",
+                        help="Staged orchestrator mode (default: kimi coordinator; static for fixed fit->analysis)")
+    parser.add_argument("--worker-turns", type=int, default=12,
+                        help="Max turns per single coding worker dispatch in Kimi coordinator mode (default: 12)")
     parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
     if getattr(args, "context_bytes", None) is None:

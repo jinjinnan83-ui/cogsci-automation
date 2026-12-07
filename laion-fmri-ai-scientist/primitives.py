@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -103,6 +104,40 @@ def load_shard(name: str) -> dict[str, np.ndarray]:
     target = _shard_path(name)
     with np.load(target, allow_pickle=False) as raw:
         return {k: np.asarray(raw[k]) for k in raw.files}
+
+
+def save_stage_artifact(name: str, **arrays) -> Path:
+    """Persist intermediate numpy arrays to /out/<name>.npz for downstream artifact stages."""
+    base = Path(os.environ.get("LAION_OUT_DIR", "/out")).resolve()
+    filename = name if name.endswith(".npz") else f"{name}.npz"
+    target = (base / filename).resolve()
+    if not target.is_relative_to(base) or target == base:
+        raise ValueError("Stage artifact must stay inside LAION_OUT_DIR (/out)")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(target, **arrays)
+    record_guard("save_stage_artifact", artifact=target.relative_to(base).as_posix())
+    return target
+
+
+def load_stage_artifact(stage_id: str, name: str) -> dict[str, np.ndarray]:
+    """Load read-only intermediate numpy arrays from /stages/<stage_id>/<name>.npz (or /fit)."""
+    if not isinstance(stage_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", stage_id.strip()):
+        raise ValueError(f"Invalid stage_id: {stage_id!r}")
+    sid = stage_id.strip()
+    stages_root = Path(os.environ.get("LAION_STAGES_DIR", "/stages")).resolve()
+    base = (stages_root / sid).resolve()
+    if sid == "fit" and not base.is_dir():
+        base = Path(os.environ.get("LAION_FIT_DIR", "/fit")).resolve()
+    if not base.is_dir():
+        raise FileNotFoundError(f"Stage output directory not mounted for stage {sid!r}")
+    filename = name if name.endswith(".npz") else f"{name}.npz"
+    target = (base / filename).resolve()
+    if not target.is_relative_to(base) or target == base:
+        raise ValueError("Stage artifact path must stay inside mounted stage directory")
+    with np.load(target, allow_pickle=False) as raw:
+        data = {k: np.asarray(raw[k]) for k in raw.files}
+    record_guard("load_stage_artifact", stage=sid, artifact=target.relative_to(base).as_posix())
+    return data
 
 
 def assert_aligned(ids_a, ids_b) -> None:

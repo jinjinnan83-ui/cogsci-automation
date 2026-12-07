@@ -56,7 +56,7 @@ TECHNICAL_DECISIONS = frozenset({
 })
 _SUMMARY_NUMBER_RE = re.compile(r"(?<!\w)[+-]?\d+(?:\.\d+|%)")
 _SOURCE_SUFFIXES = {".py", ".sh", ".r", ".R", ".jl", ".m"}
-_SOURCE_CHAR_BUDGET = 80_000
+_SOURCE_CHAR_BUDGET = 240_000
 _OPEN_TXN_STATES = frozenset({"prepared", "backed_up", "installed"})
 
 # Appended to the existing FINAL_REVIEW checklist. It does not replace that contract.
@@ -293,7 +293,7 @@ def _source_map(staging_dir: Path) -> dict[str, str]:
         if total + size > _SOURCE_CHAR_BUDGET:
             raise ReviewRejected(
                 "SOURCE_TOO_LARGE",
-                "Staged analysis source exceeds the 80 KB review limit",
+                f"Staged analysis source exceeds the {_SOURCE_CHAR_BUDGET // 1000} KB review limit",
             )
         files[path.relative_to(staging_dir).as_posix()] = path.read_text(encoding="utf-8")
         total += size
@@ -341,9 +341,14 @@ def build_stage_review_packet(
     ra_checks = list(task_checks) if task_checks is not None else list(plan.get("checks") or [])
     scoped = copy.deepcopy(plan)
     scoped["checks"] = ra_checks
+    from stage_validation import get_intermediate_stage_info
+    stage_info = get_intermediate_stage_info(root, sub["task_id"])
+    inter_stage = stage_info is not None and not stage_info["legacy_fit"]
     ra = _load_guard_module()
     try:
-        guards = ra.verify_guards(out_dir / "guards.json", scoped, full=False, code_dir=staging_dir)
+        guards = ra.verify_guards(
+            out_dir / "guards.json", scoped, full=False, code_dir=staging_dir, intermediate_stage=inter_stage
+        )
     except (OSError, ValueError) as exc:
         raise ReviewRejected("GUARD_RECHECK_FAILED", str(exc)) from exc
     smoke_path = out_dir / "smoke.csv"
@@ -369,16 +374,16 @@ def build_stage_review_packet(
         "not_testable_evidence": _evidence_records(out_dir, nt_ids),
         "touched_files": touched,
     }
-    from stage_validation import is_fit_prerequisite
-    if is_fit_prerequisite(root, sub["task_id"]):
-        packet["task_scope"] = "upstream_fit"
+    if stage_info is not None:
+        packet["task_scope"] = "upstream_fit" if stage_info["legacy_fit"] else f"artifact_stage:{sub['task_id']}"
+        packet["stage_dir"] = stage_info["stage_dir"]
         packet["intermediate_artifacts"] = {}
         for name, digest in report["execution"]["out_artifacts"].items():
             if name in {"guards.json", "smoke.csv"}:
                 continue
             path = out_dir / name
             artifact = {"sha256": digest, "bytes": path.stat().st_size}
-            if len(packet["intermediate_artifacts"]) < 12 and path.suffix.lower() in {".csv", ".json", ".tsv"}:
+            if len(packet["intermediate_artifacts"]) < 12 and path.suffix.lower() in {".csv", ".json", ".tsv", ".txt"}:
                 with path.open("rb") as handle:
                     artifact["preview"] = handle.read(1024).decode("utf-8", errors="replace")
             packet["intermediate_artifacts"][name] = artifact
@@ -1190,12 +1195,16 @@ def _require_ready_for_full(
 ) -> dict:
     """Review PASS does not promote a smoke-only tree. Evaluate the T04-B gate before committing."""
     out_dir = _report_out_dir(root, sub)
-    from stage_validation import is_fit_prerequisite
-    if is_fit_prerequisite(root, sub["task_id"]):
+    from stage_validation import get_intermediate_stage_info
+    stage_info = get_intermediate_stage_info(root, sub["task_id"])
+    if stage_info is not None:
         artifacts = _local_file_map(out_dir)
         if not (artifacts.keys() - {"guards.json", "smoke.csv"}):
-            raise ReviewRejected("MISSING_FIT_ARTIFACT", "Fit check produced no intermediate data")
-        return {"ready": False, "fit_artifacts_verified": True}
+            raise ReviewRejected(
+                "MISSING_FIT_ARTIFACT",
+                f"Stage {sub['task_id']!r} check produced no intermediate data",
+            )
+        return {"ready": False, "fit_artifacts_verified": True, "stage_artifacts_verified": True}
     confirmed_claims = (
         list(delta7["confirmed_claims"])
         if delta7.get("accepted") and delta7.get("confirmed_claims")
