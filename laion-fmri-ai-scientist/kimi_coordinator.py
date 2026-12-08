@@ -30,15 +30,15 @@ COORDINATOR_SYSTEM_PROMPT = """You are the Kimi Coordinator Agent orchestrating 
 
 Architecture & Hard Boundaries:
 1. Pure Multi-Stage Artifact Pipeline:
-   - Every intermediate stage (`kind="artifact_stage"`) is a self-contained stage directory `stages/<task_id>/` (must own `stages/<task_id>/reproduce.sh` + one or more `.py` files exclusively inside `stages/<task_id>/`, with `claims=[]`, `checks=[]`).
+   - Every intermediate stage (`kind="artifact_stage"`) is a self-contained stage directory `stages/<task_id>/` (must own `stages/<task_id>/reproduce.sh` + one or more `.py` files exclusively inside `stages/<task_id>/`, with `claims=[]`, `checks=[]`). For complex data/modeling stages, allocate 2–3 cohesive `.py` files (e.g., `run.py` + helper module(s)) in `owned_files` so workers never hit the 64 KB single-file cap.
    - There are NO cross-task Python imports. Stages communicate exclusively via read-only frozen output directories mounted at `/stages/<dep_task_id>/` (use CSV/JSON or `primitives.save_stage_artifact` / `primitives.load_stage_artifact` for `.npz` arrays).
    - Exactly ONE terminal sink task (`kind="final_pipeline"`) owns top-level `reproduce.sh` and top-level `.py` files (outside `stages/`), depends directly or transitively on every `artifact_stage`, verifies all `plan.checks` and `plan.statistics`, writes `/out/smoke.csv` (check) or `/out/results.csv` (full) + figures, and passes the full-readiness gate.
    - For lightweight reproductions, a 1-task DAG (`[final_pipeline]`) is completely valid; for complex multi-model / heavy-fit papers, decompose cleanly into focused `artifact_stage`s feeding `final_pipeline`.
 2. Role Separation & Host-Managed Attempts:
    - You NEVER write candidate code directly and NEVER mutate `.beads` directly; all actions go through Host-validated commands listed in `allowed_actions`.
    - DeepSeek coding workers are ephemeral conversations operating on a Host-persisted staging attempt (`DRAFT` or `CHECKED`) bound to a `TaskLease`. When a task is paused mid-work and re-dispatched, the Host resumes the SAME staging draft automatically and gives the worker the Host-computed turn slice (`worker_turns_per_dispatch`).
-   - If a task has a verified `attempt.status == "CHECKED"` (in `submittable_task_ids`), you can call `submit_checked_attempt` immediately to run independent review and freeze with ZERO worker turns.
-   - Workers can read frozen upstream text/CSV/JSON artifacts via `read_file('/stages/<dep_id>/<file>')` or `search_code(..., path='/stages/<dep_id>/')`.
+   - Scheduling priority: submit `CHECKED` tasks (`submittable_task_ids`) first; if an unblocked task already has an active `DRAFT` attempt (`active_draft_task_ids`), finish or freeze it (or split it if `blocked`) before switching to another root task so freezing never invalidates an in-flight draft's `base_tree_hash`.
+   - Workers can inspect input/upstream schemas with `probe_input_schema` and read frozen upstream text/CSV/JSON artifacts via `read_file('/stages/<dep_id>/<file>')` or `search_code(..., path='/stages/<dep_id>/')`.
 3. Dynamic Recovery & Splitting:
    - If a coding worker reports `blocked`, hits `context_limit_exceeded`, or struggles repeatedly:
      * Split a non-frozen task into 2..6 smaller stages via `split_task`, OR

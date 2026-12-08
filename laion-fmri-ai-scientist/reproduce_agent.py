@@ -632,6 +632,129 @@ def validate_plan(plan: dict, *, legacy_identifiers=False) -> None:
                 raise ValueError(f"data_access[{asset_name}] must use relative paths without '..': {entry!r}")
 
 
+def _asset_capabilities(assets: dict[str, Path] | None, repo_contract: dict | None) -> dict[str, bool]:
+    """Inspect mounted assets / repo_contract for per-trial normalization masks or raw voxel data."""
+    tokens: list[str] = []
+    if isinstance(repo_contract, dict):
+        for asset_data in (repo_contract.get("assets") or {}).values():
+            if not isinstance(asset_data, dict):
+                continue
+            for key in ("declared_subpaths", "top_entries"):
+                tokens.extend(str(x).lower() for x in (asset_data.get(key) or []))
+            for key in ("manifests", "tables"):
+                submap = asset_data.get(key)
+                if isinstance(submap, dict):
+                    tokens.extend(str(k).lower() for k in submap)
+    if isinstance(assets, dict):
+        for root in assets.values():
+            if isinstance(root, Path) and root.is_dir():
+                for p in root.iterdir():
+                    if not p.name.startswith("."):
+                        tokens.append(p.name.lower())
+                        if p.is_dir():
+                            for sub in p.iterdir():
+                                if not sub.name.startswith("."):
+                                    tokens.append(f"{p.name}/{sub.name}".lower())
+    has_mask = any(
+        any(kw in tok for kw in ("normalization_mask", "pool_mask", "trial_pool", "norm_pool_mask"))
+        for tok in tokens
+    )
+    has_raw_voxel = any(
+        any(kw in tok for kw in ("unnormalized_voxel", "raw_bold", "unnormalized_response"))
+        for tok in tokens
+    )
+    return {
+        "has_per_trial_normalization_mask": has_mask,
+        "has_raw_unnormalized_responses": has_raw_voxel,
+    }
+
+
+def validate_plan_evidence_feasibility(
+    plan: dict,
+    *,
+    assets: dict[str, Path] | None = None,
+    repo_contract: dict | None = None,
+) -> list[dict]:
+    """Verify planned checks and preprocessing assertions have achievable evidence in the mounted bundle."""
+    response_source = plan.get("response_source", "measured")
+    protocol = plan.get("protocol")
+    if response_source not in {"measured", "both"} or protocol not in {"main", "face"}:
+        return []
+
+    caps = _asset_capabilities(assets, repo_contract)
+    if caps["has_per_trial_normalization_mask"]:
+        return []
+
+    steps = [str(s) for s in (plan.get("preprocessing_chain") or [])]
+    assumptions = [str(s) for s in (plan.get("undisclosed_assumptions") or [])]
+    claims_text = " ".join(str(c.get("prediction") or "") for c in (plan.get("claims") or []) if isinstance(c, dict))
+    checks = [str(c) for c in (plan.get("checks") or [])]
+    combined = "\n".join(steps + assumptions + [claims_text]).lower()
+    steps_low = "\n".join(steps).lower()
+
+    acknowledges_boundary = any(
+        phrase in combined
+        for phrase in (
+            "cannot be independently verified",
+            "cannot independently verify",
+            "not independently verifiable",
+            "does not provide per-trial",
+            "no per-trial normalization",
+            "protocol-level normalization_pool",
+            "protocol-level string label",
+            "protocol-level label",
+            "unverifiable boundary",
+            "不可独立验证",
+        )
+    )
+
+    demands_trial_pool_derivation = any(
+        kw in steps_low
+        for kw in (
+            "never as a substitute for the normalization-pool",
+            "never as a substitute for normalization",
+            "obtain each subject's actual main-protocol training-trial set from the load_responses",
+            "obtain each subject's actual",
+            "training-trial/normalization-pool",
+        )
+    ) or (
+        "load_responses" in steps_low
+        and ("training-trial" in steps_low or "trial-level normalization" in steps_low)
+        and ("define training images from that set" in steps_low or "normalization-pool mapping" in steps_low)
+    )
+
+    demands_recompute_or_trial_absence = (
+        "recomputed with normalization" in steps_low
+        or "recompute responses with normalization" in steps_low
+        or (
+            "absent from the normalization pool" in steps_low
+            and ("all its trials" in steps_low or "test_excluded_from_normalization_pool" in checks)
+            and not acknowledges_boundary
+        )
+    )
+
+    issues: list[dict] = []
+    if demands_trial_pool_derivation or demands_recompute_or_trial_absence:
+        issues.append({
+            "code": "UNFULFILLABLE_PLAN_EVIDENCE",
+            "paths": ["plan.preprocessing_chain", "plan.checks", "plan.undisclosed_assumptions"],
+            "problem": (
+                "plan.preprocessing_chain / plan.checks requires per-trial normalization-pool membership proof "
+                "or response re-normalization, but mounted LAION ROI-mean bundles via primitives.load_responses() "
+                "only expose ROI-level eligibility and a protocol-level meta['normalization_pool'] string label "
+                "(no per-trial normalization mask or unnormalized voxel responses)."
+            ),
+            "fix": (
+                "Either provide verifiable per-trial normalization-pool mask assets, OR revise "
+                "plan.preprocessing_chain, plan.checks, and plan.undisclosed_assumptions so the stage verifies "
+                "image-level unique_or_shared train/test disjointness, records the protocol-level "
+                "meta['normalization_pool'] label and ROI eligibility assertion, and explicitly declares "
+                "upstream per-trial exclusion as an unverifiable boundary."
+            ),
+        })
+    return issues
+
+
 def load_results(path: Path, plan: dict, *, full=True) -> list[dict]:
     if not path.is_file() or path.is_symlink():
         raise ValueError(f"Missing or invalid results file: {path.name}")
@@ -1056,6 +1179,10 @@ class Reproduction:
                 raise ValueError("Audit and locked plan disagree")
             validate_plan(plan, legacy_identifiers=True)
             self._validate_data_access(plan)
+            feasibility_issues = validate_plan_evidence_feasibility(plan, assets=self.assets)
+            if feasibility_issues:
+                detail = "; ".join(f"{it['code']}: {it['problem']} Fix: {it['fix']}" for it in feasibility_issues)
+                raise ValueError(detail)
             preflight = check_stat_reachability(plan)
             if preflight["blocking_issues"]:
                 raise ValueError(str(preflight["blocking_issues"]))
@@ -1175,6 +1302,10 @@ class Reproduction:
                 validate_plan(plan)
                 uses_brain = plan.get("response_source", "measured") in {"model", "both"}
                 self._validate_data_access(plan)
+                feasibility_issues = validate_plan_evidence_feasibility(plan, assets=self.assets)
+                if feasibility_issues:
+                    detail = "; ".join(f"{it['code']}: {it['problem']} Fix: {it['fix']}" for it in feasibility_issues)
+                    raise ValueError(detail)
                 preflight = check_stat_reachability(plan)
                 if preflight["blocking_issues"]:
                     raise ValueError(str(preflight["blocking_issues"]))
@@ -2018,6 +2149,8 @@ def main() -> int:
                         help="Staged orchestrator mode (default: kimi coordinator; static for fixed fit->analysis)")
     parser.add_argument("--worker-turns", type=int, default=12,
                         help="Max turns per single coding worker dispatch in Kimi coordinator mode (default: 12)")
+    parser.add_argument("--revise-plan", default="",
+                        help="Revise an existing plan.locked.json locally with the given reason and re-audit before executing")
     parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
     if getattr(args, "context_bytes", None) is None:
@@ -2036,7 +2169,7 @@ def main() -> int:
     run = None
     try:
         run = Reproduction(args)
-        plan, preflight = run.plan_and_audit()
+        plan, preflight = run.plan_and_audit(revision_reason=args.revise_plan)
         if run.completed():
             (run.root / "failure.json").unlink(missing_ok=True)
             return 0

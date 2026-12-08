@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import fcntl
 import json
+import re
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from beads_host import open_host_beads
 from host_execution import (
@@ -13,6 +14,7 @@ from host_execution import (
     demote_attempt_to_draft,
     demote_attempt_to_draft_unlocked,
     get_worker_turns_used,
+    normalize_review_outcome,
     reconcile_host_state_unlocked,
     record_attempt_checked,
     register_active_attempt,
@@ -43,8 +45,62 @@ from stage_validation import get_intermediate_stage_info
 from task_staging import TaskLease, prepare_scheduled_task_session
 
 
-_READ_ONLY_TOOLS = frozenset({"read_file", "search_code"})
+_READ_ONLY_TOOLS = frozenset({"read_file", "search_code", "probe_input_schema"})
 _MAX_READONLY_STREAK = 4
+_TRACEBACK_LOC_RE = re.compile(r'File "([^"]+)", line (\d+)(?:, in ([^\n]+))?')
+
+
+def _extract_error_locations(*texts: object, limit: int = 6) -> list[dict[str, Any]]:
+    seen: set[tuple[str, int, str]] = set()
+    locations: list[dict[str, Any]] = []
+    for raw in texts:
+        if not raw:
+            continue
+        for match in _TRACEBACK_LOC_RE.finditer(str(raw)):
+            fpath = match.group(1)
+            line_no = int(match.group(2))
+            func = str(match.group(3) or "").strip()
+            key = (fpath, line_no, func)
+            if key in seen:
+                continue
+            seen.add(key)
+            locations.append({"file": fpath, "line": line_no, **({"func": func} if func else {})})
+            if len(locations) >= limit:
+                return locations
+    return locations
+
+
+def _build_primitive_schema_hint(run_root: Path, plan: Mapping[str, Any]) -> str:
+    """Summarize locked primitives return contracts and discovered table columns for Turn 1."""
+    lines = [
+        "Verified `/support/primitives.py` return schemas (do NOT guess alternative field names):",
+        "- `load_metadata()` -> `{'path': str, 'n': int, 'image_name': ndarray(str), 'dataset': ndarray(str), 'participant': ndarray(str), 'unique_or_shared': ndarray(str), 'n_reps': ndarray(str), 'index': dict}`.",
+        "- `load_responses(subject, roi, protocol='main')` -> `{'y': float64(N,), 'image_id': str(N,), 'session': str(N,), 'run': str(N,), 'beta_index': ndarray, 'meta': {'subject', 'roi', 'protocol', 'target_key', 'n_support', 'n_trials', 'normalization', 'normalization_pool'}}` (`meta['normalization_pool']` is a protocol-level string label; no per-trial mask).",
+        "- `load_noise_ceiling(roi=None)` -> `{'path': str, 'units': 'correlation', 'rows': [{'roi': str, 'across_subject_nc_mean': float, ...}]}`.",
+        "- `load_nc_values(subject, roi, protocol='main')` -> `{'nc_all': float64, 'support_index': int64, 'nc_support': float64, 'n_support': int, 'n_mask': int, 'nc_threshold': float, 'units': 'percent_variance'}`.",
+        "- Use `probe_input_schema(path)` on authorized `/inputs/<asset>/...` or `/stages/<dep_id>/...` JSON/CSV/NPZ artifacts whenever you need exact keys, columns, or array shapes/dtypes without reading full files.",
+    ]
+    rc_path = Path(run_root) / "repo_contract.locked.json"
+    if rc_path.is_file() and not rc_path.is_symlink():
+        try:
+            rc = read_json(rc_path)
+            laion_tables = ((rc.get("assets") or {}).get("laion") or {}).get("tables") or {}
+            meta_tbl = laion_tables.get("stimuli/task-images_metadata.csv")
+            if isinstance(meta_tbl, Mapping):
+                n_reps_schema = (meta_tbl.get("schema") or {}).get("n_reps") or {}
+                vals = list((n_reps_schema.get("value_counts") or {}).keys())
+                if vals:
+                    lines.append(
+                        f"- Locked metadata table `n_reps` values are encoded strings {vals} (parse with digits/str, never direct float cast)."
+                    )
+            nc_tbl = laion_tables.get("noise_ceiling/noise_ceiling_summary.csv")
+            if isinstance(nc_tbl, Mapping):
+                cols = list((nc_tbl.get("schema") or {}).keys())
+                if cols:
+                    lines.append(f"- Locked `noise_ceiling_summary.csv` columns: {cols}.")
+        except (ValueError, OSError):
+            pass
+    return "\n".join(lines)
 
 REPORT_BLOCKER_SCHEMA = {
     "type": "function",
@@ -294,17 +350,30 @@ def implement_task(
         if resume_lease is not None
         else "Your newly owned files start absent in staging—do NOT probe nonexistent owned files or `/support/primitives.py` with `read_file` (use the primitives list in the spec below). "
     )
+    owned_py = [p for p in norm_task["owned_files"] if p.endswith(".py")]
+    split_cap_note = (
+        f"Single-file write cap is 64 KB; keep helper logic cleanly organized across your owned `.py` files {owned_py} if code approaches 50 KB. "
+        if len(owned_py) >= 2
+        else (
+            f"Single-file write cap is 64 KB (you currently own only {owned_py or norm_task['owned_files']}); keep your script concise "
+            "and strictly grounded in verified schemas (avoid speculative fallback parsers), or call `report_blocker` if a module split is required. "
+        )
+    )
+    schema_hint = _build_primitive_schema_hint(run.root, plan)
     instruction = (
         "You are the coding agent for this stage; the coordinator/reviewer will inspect your patch after you submit. "
         + staging_start_note
-        + "Single-file write cap is 64 KB; split helper code across your owned files if a script approaches 50 KB. "
-        "Workflow: write your files with `stage_write_file`/`stage_edit_blocks` -> run `stage_run_check` ONCE to execute "
+        + split_cap_note
+        + "Workflow: inspect schema/upstream contracts (`probe_input_schema` / contract slices) -> write files with "
+        "`stage_write_file`/`stage_edit_blocks` -> run `stage_run_check` ONCE to execute "
         "static guards and the isolated sandbox `check` run and inspect real output/errors -> fix any error -> "
         "as soon as `stage_run_check` returns `CHECK_PASSED`, immediately call `submit_stage_patch` (do NOT loop `read_file` "
         "to desk-check). "
         + blocker_note
         + "\n"
         + stage_contract_note
+        + "\n"
+        + schema_hint
         + "\nOwned files: " + json.dumps(norm_task["owned_files"], ensure_ascii=False)
         + upstream_block
         + ("\n" + resume_context if resume_context else "")
@@ -335,21 +404,30 @@ def implement_task(
         slice_specs = merged_slices
 
     def _compact_check(res: dict) -> dict[str, Any]:
-        summary_text = str(res.get("failure_summary") or "")[:600]
-        detail_text = str(res.get("detail") or res.get("failure_summary") or res.get("error") or "")[:600]
+        summary_text = str(res.get("failure_summary") or "")[:1000]
+        detail_text = str(res.get("detail") or res.get("failure_summary") or res.get("error") or "")[:1000]
+        tail_text = str(res.get("tail") or "")[-1000:]
         return {
             "stage_status": res.get("stage_status"),
             "error_code": res.get("error_code"),
             "failure_summary": summary_text,
             "detail": detail_text,
+            "error_locations": _extract_error_locations(detail_text, summary_text, tail_text),
             "out_artifacts": res.get("out_artifacts"),
-            "tail": str(res.get("tail") or "")[-600:],
+            "tail": tail_text,
         }
+
+    gw_box: dict[str, Any] = {}
 
     def _on_staging_mutated(lease_obj: TaskLease, _rel_path: str) -> None:
         # ExecutorToolGateway.dispatch() already holds _serial_lock across staging writes/edits.
+        recent_edit = getattr(gw_box.get("gw"), "last_mutation_detail", None)
         demote_attempt_to_draft_unlocked(
-            run.root, lease_obj, clear_check_binding=True, only_if_same_lease=True
+            run.root,
+            lease_obj,
+            recent_edit=recent_edit,
+            clear_check_binding=True,
+            only_if_same_lease=True,
         )
 
     def _on_check_completed(lease_obj: TaskLease, check_res: dict) -> None:
@@ -380,7 +458,9 @@ def implement_task(
         frozen_stage_manifest=frozen_manifest,
         on_staging_mutated=_on_staging_mutated,
         on_check_completed=_on_check_completed,
+        include_probe_tool=True,
     )
+    gw_box["gw"] = session["gateway"]
     active_attempt = register_active_attempt(run.root, session["lease"], preserve_checked_if_same_lease=True)
     prefix = session["prompt"]["messages"]
     tools = list(session["tools"])
@@ -390,6 +470,19 @@ def implement_task(
     turns: list[dict] = []
     lease = session["lease"].lease_id
     log = run.work / (lease + ".turns.json")
+    prior_turns: list[dict] = []
+    if log.is_file() and not log.is_symlink():
+        try:
+            loaded_prior = read_json(log)
+            if isinstance(loaded_prior, list):
+                prior_turns = list(loaded_prior)
+        except (ValueError, OSError):
+            prior_turns = []
+    existing_dispatches = list(run.work.glob(f"{lease}.dispatch-*.turns.json"))
+    dispatch_idx = len(existing_dispatches) + 1
+    while (run.work / f"{lease}.dispatch-{dispatch_idx:02d}.turns.json").exists():
+        dispatch_idx += 1
+    dispatch_log = run.work / f"{lease}.dispatch-{dispatch_idx:02d}.turns.json"
     used = get_worker_turns_used(run.root)
     global_remaining = max(0, int(run.args.turns) - used)
     dispatch_limit = global_remaining if max_turns is None else min(global_remaining, max(1, int(max_turns)))
@@ -469,7 +562,8 @@ def implement_task(
         assert reply is not None
         results: list[dict] = []
         turns.append({"reply": reply, "results": results})
-        atomic_json(log, turns)
+        atomic_json(dispatch_log, turns)
+        atomic_json(log, prior_turns + turns)
         calls = reply.get("tool_calls") or []
         turn_tool_names = [
             call["function"]["name"]
@@ -491,7 +585,8 @@ def implement_task(
                         raise ValueError("report_blocker requires a non-empty reason")
                     ack = {"ok": True, "status": "blocker_reported"}
                     results.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(ack)})
-                    atomic_json(log, turns)
+                    atomic_json(dispatch_log, turns)
+                    atomic_json(log, prior_turns + turns)
                     return _finish_unfrozen("blocked", blocker=parsed_args)
                 result = session["gateway"].dispatch(name, parsed_args)
                 if name == "stage_run_check" or (
@@ -500,12 +595,7 @@ def implement_task(
                     last_check = _compact_check(result)
                 if result.get("stage_status") == "VALIDATED_AWAITING_REVIEW":
                     result = promote(run, store, lease)
-                    last_review = {
-                        "ok": result.get("ok"),
-                        "status": result.get("status"),
-                        "error_code": result.get("error_code"),
-                        "summary": str(result.get("summary") or "")[:600],
-                    }
+                    last_review = normalize_review_outcome(result)
                     if result.get("status") != "promoted_frozen":
                         demote_attempt_to_draft(
                             run.root,
@@ -517,7 +607,8 @@ def implement_task(
             except (KeyError, ValueError, PermissionError, OSError, TypeError, IndexError) as exc:
                 result = {"error": str(exc)}
             results.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
-            atomic_json(log, turns)
+            atomic_json(dispatch_log, turns)
+            atomic_json(log, prior_turns + turns)
             if result.get("status") == "promoted_frozen":
                 clear_task_attempts(run.root, [tid], expected_lease_id=lease)
                 report_path = run.work / "leases" / f"{lease}.test_report.json"

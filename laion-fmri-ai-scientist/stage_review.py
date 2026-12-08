@@ -72,10 +72,20 @@ PASS 必须在 JSON 里包含 `bound_hashes`，四项与证据包完全一致：
 
 
 class ReviewRejected(Exception):
-    def __init__(self, error_code: str, message: str, *, status: str = "rejected") -> None:
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        *,
+        status: str = "rejected",
+        issues: Sequence[str] | None = None,
+        bound_hashes: dict | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
         self.status = status
+        self.issues = [str(item).strip() for item in (issues or []) if str(item).strip()]
+        self.bound_hashes = dict(bound_hashes) if isinstance(bound_hashes, dict) else None
 
 
 class ReviewerUnavailable(RuntimeError):
@@ -1509,7 +1519,49 @@ def review_promote_and_freeze(
                 if recomputed != four:
                     raise ReviewRejected("HASH_BINDING_REJECTED", "Submission hashes changed during review")
                 if reply.get("verdict") == "REVISE":
-                    raise ReviewRejected("REVIEW_REVISE", f"DeepSeek returned REVISE: {reply.get('issues')}")
+                    raw_issues = reply.get("issues")
+                    if isinstance(raw_issues, list):
+                        issues_list = [
+                            (
+                                json.dumps(item, ensure_ascii=False)
+                                if isinstance(item, (dict, list))
+                                else str(item).strip()
+                            )
+                            for item in raw_issues
+                            if item is not None and str(item).strip()
+                        ]
+                    elif raw_issues is not None and str(raw_issues).strip():
+                        issues_list = [str(raw_issues).strip()]
+                    else:
+                        issues_list = []
+                    revise_summary = (
+                        "; ".join(issues_list)
+                        if issues_list
+                        else str(reply.get("summary") or "Reviewer returned REVISE without detailed issues").strip()
+                    )
+                    _write_review_record(root, lease_id, {
+                        "lease_id": lease_id,
+                        "task_id": task_id,
+                        "accepted": False,
+                        "status": "rejected",
+                        "verdict": "REVISE",
+                        "error_code": "REVIEW_REVISE",
+                        "issues": issues_list,
+                        "summary": _truncate(revise_summary, limit=2400),
+                        "failure_summary": _truncate(revise_summary, limit=2400),
+                        "bound_hashes": recomputed,
+                        "reviewer": reviewer.as_dict(),
+                        "executor": executor.as_dict(),
+                        "promoted": False,
+                        "frozen": False,
+                        "packet_sha256": packet_sha256,
+                    })
+                    raise ReviewRejected(
+                        "REVIEW_REVISE",
+                        f"Reviewer returned REVISE: {revise_summary}",
+                        issues=issues_list,
+                        bound_hashes=recomputed,
+                    )
                 if reply.get("verdict") != "PASS":
                     raise ReviewRejected("REVIEW_CONTRACT_REJECTED", "Final-review verdict must be PASS or REVISE")
                 _require_bound_hashes(reply, recomputed)
@@ -1617,9 +1669,14 @@ def review_promote_and_freeze(
                     "promoted": False,
                     "frozen": False,
                 })
+            extra_err: dict[str, Any] = {"summary": _truncate(str(exc), limit=2400)}
+            if exc.issues:
+                extra_err["issues"] = list(exc.issues)
+            if exc.bound_hashes:
+                extra_err["bound_hashes"] = dict(exc.bound_hashes)
             return _result(
                 False, promoted=False, frozen=False, status=exc.status,
-                error_code=exc.error_code, summary=str(exc),
+                error_code=exc.error_code, summary=str(exc), extra=extra_err,
             )
         except PromotionError as exc:
             return _result(

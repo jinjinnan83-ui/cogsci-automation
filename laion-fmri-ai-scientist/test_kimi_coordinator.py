@@ -2863,6 +2863,589 @@ class KimiCoordinatorTests(unittest.TestCase):
                 lease_new_2.lease_id,
             )
 
+    def test_p1_plan_evidence_feasibility_rejects_unfulfillable_reg3_plan_and_accepts_revised(self):
+        from reproduce_agent import ROOT, Reproduction, sha256_file, validate_plan_evidence_feasibility
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            laion_dir = tmp / "laion_bundle"
+            (laion_dir / "stimuli").mkdir(parents=True)
+            (laion_dir / "stimuli" / "task-images_metadata.csv").write_text(
+                "image_name,unique_or_shared,n_reps\nimg1,unique,4rep\nimg2,shared,12rep\n",
+                encoding="utf-8",
+            )
+            (laion_dir / "noise_ceiling").mkdir(parents=True)
+            (laion_dir / "noise_ceiling" / "noise_ceiling_summary.csv").write_text(
+                "roi,across_subject_nc_mean\nFFA1,0.52\n",
+                encoding="utf-8",
+            )
+            run_root = tmp / "run_seeded"
+            run_root.mkdir()
+            reg3_unfulfillable_plan = {
+                "claims": [
+                    {
+                        "id": "c1",
+                        "source": "Fig 3",
+                        "prediction": "CLIP outperforms ResNet50.",
+                        "primary_metric": "r2_diff",
+                        "control_metrics": [],
+                    }
+                ],
+                "rois": ["V1v", "FFA1", "EBA", "PPA"],
+                "conditions": ["clip", "resnet50"],
+                "preprocessing_chain": [
+                    "Before fitting anything, obtain each subject's actual main-protocol training-trial set from the load_responses metadata and verify its eligibility and normalization-pool mapping. Define training images from that set and test images from the remaining eligible measured images; use unique_or_shared labels only after verification, never as a substitute for the normalization-pool metadata.",
+                    "Lock the resulting train/test image IDs before fitting. Assert disjointness within every subject, keep all repetitions of an image in the same partition, and explicitly assert that every test image, including every shared test image and all its trials, is absent from the normalization pool. Register this assertion as test_excluded_from_normalization_pool; if it fails, do not evaluate until responses have been recomputed with normalization based only on the locked training images.",
+                ],
+                "paper_code_conflicts": [],
+                "undisclosed_assumptions": ["ROI mean responses only."],
+                "response_source": "measured",
+                "protocol": "main",
+                "statistics": [],
+                "checks": ["unique_shared_split_isolation", "test_excluded_from_normalization_pool"],
+                "data_access": {"laion": ["stimuli/task-images_metadata.csv", "noise_ceiling/noise_ceiling_summary.csv"]},
+            }
+            issues = validate_plan_evidence_feasibility(reg3_unfulfillable_plan, assets={"laion": laion_dir})
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0]["code"], "UNFULFILLABLE_PLAN_EVIDENCE")
+
+            # Seeded plan.locked.json + audit.json PASS path must fail BEFORE worker dispatch!
+            plan_path = run_root / "plan.locked.json"
+            plan_path.write_text(json.dumps(reg3_unfulfillable_plan), encoding="utf-8")
+            (run_root / "audit.json").write_text(
+                json.dumps({"verdict": "PASS", "plan_sha256": sha256_file(plan_path), "blocking_issues": []}),
+                encoding="utf-8",
+            )
+            run_obj = Reproduction.__new__(Reproduction)
+            run_obj.root = run_root
+            run_obj.assets = {"laion": laion_dir}
+            run_obj.spec = (ROOT / "prompts" / "laion_spec.md").read_text(encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "UNFULFILLABLE_PLAN_EVIDENCE"):
+                run_obj.plan_and_audit()
+
+            # Revised plan scoped to unique_or_shared + protocol-level normalization_pool + explicit boundary passes!
+            revised_plan = dict(reg3_unfulfillable_plan)
+            revised_plan["preprocessing_chain"] = [
+                "Use load_metadata()['unique_or_shared'] to partition unique training images from shared test images and assert strict image-ID disjointness.",
+                "Record primitives.load_responses(subject, roi, protocol='main')['meta']['normalization_pool'] protocol-level label and eligibility; upstream per-trial normalization pool exclusion cannot be independently verified from ROI-mean bundle responses.",
+            ]
+            revised_plan["undisclosed_assumptions"] = [
+                "Upstream per-trial exclusion from the normalization pool is an unverifiable boundary in the ROI-mean bundle."
+            ]
+            self.assertEqual(validate_plan_evidence_feasibility(revised_plan, assets={"laion": laion_dir}), [])
+
+    def test_p2a_revise_issues_persisted_and_delivered_to_resumed_worker_both_paths(self):
+        from host_execution import (
+            HOST_STATE_FILENAME,
+            HostExecutionEngine,
+            get_worker_turns_used,
+            load_task_lease,
+            record_attempt_checked,
+            register_active_attempt,
+        )
+        from repo_contract import lock_repo_contract, read_json
+        from stage_review import review_promote_and_freeze
+        from staged_execution import implement_task
+        from task_staging import ExecutorToolGateway, create_task_lease
+
+        reg3_issues = [
+            "The locked split is derived directly from the metadata unique/shared labels (`train_mask = is_unique`, `test_mask = is_shared`).",
+            "The normalization-pool exclusion guard is circular and does not establish test trials are absent from upstream normalization pool.",
+        ]
+
+        def _setup(root: Path):
+            run = _make_run(root, turns=10, worker_turns=4)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "s2_response_splits",
+                            "kind": "final_pipeline",
+                            "title": "Response splits",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["reproduce.sh", "prepare_responses.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        }
+                    ]
+                },
+            )
+            run.run_container = lambda code, out, shards, mode, *, read_only: (
+                out.mkdir(parents=True, exist_ok=True),
+                (out / "guards.json").write_text(
+                    json.dumps({"called": [], "protocols_used": [], "events": {}}),
+                    encoding="utf-8",
+                ),
+                (out / "smoke.csv").write_text("claim_id,metric,value\nc1,r_main,0.4\n", encoding="utf-8"),
+                {"exit_code": 0, "tail": "ok"},
+            )[-1]
+            return run, plan, store
+
+        # Path 1: Ordinary submit_stage_patch -> promote() -> REVISE -> next dispatch sees both issues!
+        with tempfile.TemporaryDirectory() as d1:
+            root1 = Path(d1)
+            run1, plan1, store1 = _setup(root1)
+            step = {"n": 0}
+            resumed_messages: list[list[dict]] = []
+
+            def model1(client, messages, **kwargs):
+                if _is_review_call(messages):
+                    packet = json.loads(messages[-1]["content"])
+                    return {
+                        "verdict": "REVISE",
+                        "reviewer_host": client.hostname,
+                        "reviewer_model": client.model,
+                        "issues": reg3_issues,
+                        "bound_hashes": packet["bound_hashes"],
+                    }
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "w1",
+                                "type": "function",
+                                "function": {
+                                    "name": "stage_write_file",
+                                    "arguments": json.dumps({"path": "reproduce.sh", "content": "true\n"}),
+                                },
+                            },
+                            {
+                                "id": "w2",
+                                "type": "function",
+                                "function": {
+                                    "name": "stage_write_file",
+                                    "arguments": json.dumps({"path": "prepare_responses.py", "content": "def build():\n    return 1\n"}),
+                                },
+                            },
+                            {
+                                "id": "w3",
+                                "type": "function",
+                                "function": {"name": "submit_stage_patch", "arguments": "{}"},
+                            },
+                        ],
+                    }
+                resumed_messages.append(messages)
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "b0",
+                            "type": "function",
+                            "function": {
+                                "name": "report_blocker",
+                                "arguments": json.dumps({"blocker_type": "upstream_contract_mismatch", "reason": "stop"}),
+                            },
+                        }
+                    ],
+                }
+
+            run1.model = model1
+            res1 = implement_task(
+                run1, store1, plan1, store1.read_only_view().get_task("s2_response_splits"), "Run s2", max_turns=1, allow_report_blocker=True, raise_on_failure=False
+            )
+            self.assertEqual(res1["status"], "turn_limit_reached", msg=res1)
+            self.assertIsNotNone(res1.get("last_review"), msg=res1)
+            lid1 = res1["lease_id"]
+            rev_doc = read_json(root1 / "execution" / "leases" / f"{lid1}.review.json")
+            self.assertFalse(rev_doc["accepted"])
+            self.assertEqual(rev_doc["verdict"], "REVISE")
+            self.assertEqual(rev_doc["issues"], reg3_issues)
+            hs1 = read_json(root1 / "execution" / HOST_STATE_FILENAME)
+            att1 = hs1["attempts"]["s2_response_splits"]
+            self.assertEqual(att1["last_review"]["issues"], reg3_issues)
+            self.assertTrue(att1["last_review"]["summary"])
+
+            engine1 = HostExecutionEngine(run1, store1, plan1, {"version": 1, "milestones": [], "notes": []})
+            engine1.apply("dispatch_coder", {"task_id": "s2_response_splits", "brief": "Fix review issues"})
+            joined_msg = "\n".join(str(m.get("content") or "") for m in resumed_messages[0])
+            for issue in reg3_issues:
+                self.assertIn(issue, joined_msg)
+
+        # Path 2: submit_checked_attempt -> promote() -> REVISE -> next dispatch sees both issues!
+        with tempfile.TemporaryDirectory() as d2:
+            root2 = Path(d2)
+            run2, plan2, store2 = _setup(root2)
+            lease2 = create_task_lease(root2, task_id="s2_response_splits", write_set=["reproduce.sh", "prepare_responses.py"], read_set=[])
+            register_active_attempt(root2, lease2)
+            gw2 = ExecutorToolGateway(
+                lease2,
+                beads_view=store2.read_only_view(),
+                container_runner=run2.run_container,
+                on_check_completed=lambda l_obj, chk: record_attempt_checked(root2, l_obj, chk) if chk.get("stage_status") == "CHECK_PASSED" else None,
+            )
+            gw2.dispatch("stage_write_file", {"path": "reproduce.sh", "content": "true\n"})
+            gw2.dispatch("stage_write_file", {"path": "prepare_responses.py", "content": "def split():\n    return 2\n"})
+            chk2 = gw2.dispatch("stage_run_check", {})
+            self.assertEqual(chk2["stage_status"], "CHECK_PASSED")
+
+            resumed_msgs2: list[list[dict]] = []
+
+            def model2(client, messages, **kwargs):
+                if _is_review_call(messages):
+                    packet = json.loads(messages[-1]["content"])
+                    return {
+                        "verdict": "REVISE",
+                        "reviewer_host": client.hostname,
+                        "reviewer_model": client.model,
+                        "issues": reg3_issues,
+                        "bound_hashes": packet["bound_hashes"],
+                    }
+                resumed_msgs2.append(messages)
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "b0",
+                            "type": "function",
+                            "function": {
+                                "name": "report_blocker",
+                                "arguments": json.dumps({"blocker_type": "upstream_contract_mismatch", "reason": "stop"}),
+                            },
+                        }
+                    ],
+                }
+
+            run2.model = model2
+            engine2 = HostExecutionEngine(run2, store2, plan2, {"version": 1, "milestones": [], "notes": []})
+            sub_res = engine2.apply("submit_checked_attempt", {"task_id": "s2_response_splits"})
+            self.assertFalse(sub_res["ok"])
+            hs2 = read_json(root2 / "execution" / HOST_STATE_FILENAME)
+            self.assertEqual(hs2["attempts"]["s2_response_splits"]["status"], "DRAFT")
+            self.assertEqual(hs2["attempts"]["s2_response_splits"]["last_review"]["issues"], reg3_issues)
+            engine2.apply("dispatch_coder", {"task_id": "s2_response_splits", "brief": "Address REVISE"})
+            joined_msg2 = "\n".join(str(m.get("content") or "") for m in resumed_msgs2[0])
+            for issue in reg3_issues:
+                self.assertIn(issue, joined_msg2)
+
+    def test_p2b_per_dispatch_logs_and_hash_bound_ast_resume_handoff(self):
+        from host_execution import HOST_STATE_FILENAME, HostExecutionEngine, build_attempt_resume_context, load_task_lease
+        from repo_contract import lock_repo_contract, read_json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root, turns=6, worker_turns=1)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "final_only",
+                            "kind": "final_pipeline",
+                            "title": "Final",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        }
+                    ]
+                },
+            )
+            step = {"n": 0}
+            seen_prompts: list[str] = []
+
+            def model(client, messages, **kwargs):
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "w1",
+                                "type": "function",
+                                "function": {
+                                    "name": "stage_write_file",
+                                    "arguments": json.dumps({
+                                        "path": "analysis.py",
+                                        "content": "def helper_one():\n    return 1\n\ndef compute_ceiling():\n    return 2\n",
+                                    }),
+                                },
+                            }
+                        ],
+                    }
+                seen_prompts.append("\n".join(str(m.get("content") or "") for m in messages))
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "b0",
+                            "type": "function",
+                            "function": {
+                                "name": "report_blocker",
+                                "arguments": json.dumps({"blocker_type": "runtime_error", "reason": "done"}),
+                            },
+                        }
+                    ],
+                }
+
+            run.model = model
+            engine = HostExecutionEngine(run, store, plan, {"version": 1, "milestones": [], "notes": []})
+            r1 = engine.apply("dispatch_coder", {"task_id": "final_only", "brief": "Dispatch 1"})
+            lid = r1["lease_id"]
+            r2 = engine.apply("dispatch_coder", {"task_id": "final_only", "brief": "Dispatch 2"})
+            self.assertEqual(r2["lease_id"], lid)
+            self.assertTrue((run.work / f"{lid}.dispatch-01.turns.json").is_file())
+            self.assertTrue((run.work / f"{lid}.dispatch-02.turns.json").is_file())
+            self.assertEqual(len(read_json(run.work / f"{lid}.turns.json")), 2)
+            self.assertIn("def helper_one L1-2", seen_prompts[0])
+            self.assertIn("def compute_ceiling L4-5", seen_prompts[0])
+
+            # If file hash changes directly on disk, stale recent_edits are filtered while fresh AST symbols update!
+            lease = load_task_lease(root, lid, actor="host")
+            (lease.staging_dir / "analysis.py").write_text("def completely_rewritten():\n    return 99\n", encoding="utf-8")
+            hs = read_json(root / "execution" / HOST_STATE_FILENAME)
+            ctx = build_attempt_resume_context(lease, hs["attempts"]["final_only"])
+            self.assertIn("def completely_rewritten L1-2", ctx)
+            self.assertNotIn("Recent edits matching current file hashes", ctx)
+
+    def test_p2c_auto_schema_injection_and_probe_input_schema_tool(self):
+        from host_execution import _normalize_single_stage_task
+        from repo_contract import lock_repo_contract
+        from staged_execution import implement_task
+        from task_staging import ExecutorToolGateway, MVP_TOOL_NAMES, create_task_lease, mvp_tool_schemas
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            laion_dir = tmp / "laion_bundle"
+            (laion_dir / "stimuli").mkdir(parents=True)
+            (laion_dir / "stimuli" / "task-images_metadata.csv").write_text(
+                "image_name,dataset,participant,unique_or_shared,n_reps\nimg1,laion,sub-01,unique,4rep\nimg2,nsd,all,shared,12rep\n",
+                encoding="utf-8",
+            )
+            (laion_dir / "noise_ceiling").mkdir(parents=True)
+            (laion_dir / "noise_ceiling" / "noise_ceiling_summary.csv").write_text(
+                "roi,across_subject_nc_mean\nFFA1,0.5267\n",
+                encoding="utf-8",
+            )
+            (laion_dir / "stage_extra.json").write_text(json.dumps({"a": [1, 2], "b": {"k": "v"}}), encoding="utf-8")
+            import numpy as np
+            np.savez(laion_dir / "sample.npz", y=np.zeros((5, 3), dtype=np.float32))
+
+            root = tmp / "run"
+            root.mkdir()
+            run = _make_run(root, turns=4, worker_turns=2)
+            run.assets = {"laion": laion_dir}
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {"laion": ["stimuli/task-images_metadata.csv", "noise_ceiling/noise_ceiling_summary.csv", "stage_extra.json", "sample.npz"]},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={"laion": laion_dir}, plan=plan)
+
+            norm = _normalize_single_stage_task(
+                {
+                    "id": "s2_prep",
+                    "kind": "final_pipeline",
+                    "title": "Prep",
+                    "depends_on": [],
+                    "owned_files": ["reproduce.sh", "run.py"],
+                },
+                plan,
+                run_root=root,
+            )
+            selectors = [s["selector"] for s in norm["contract_slices"]]
+            self.assertIn("table:laion/noise_ceiling/noise_ceiling_summary.csv", selectors)
+            self.assertIn("table:laion/stimuli/task-images_metadata.csv", selectors)
+
+            store = open_host_beads(root)
+            store.import_initial_code_plan(plan, {"tasks": [norm]})
+            captured_tools: list[str] = []
+            captured_prompts: list[str] = []
+
+            def model(client, messages, tools=None, **kwargs):
+                captured_tools.extend(t["function"]["name"] for t in (tools or []))
+                captured_prompts.append("\n".join(str(m.get("content") or "") for m in messages))
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "b0",
+                            "type": "function",
+                            "function": {
+                                "name": "report_blocker",
+                                "arguments": json.dumps({"blocker_type": "runtime_error", "reason": "done"}),
+                            },
+                        }
+                    ],
+                }
+
+            run.model = model
+            implement_task(run, store, plan, store.read_only_view().get_task("s2_prep"), "Check hints", allow_report_blocker=True, raise_on_failure=False)
+            self.assertIn("probe_input_schema", captured_tools)
+            self.assertIn("across_subject_nc_mean", captured_prompts[0])
+            self.assertIn("4rep", captured_prompts[0])
+
+            # Default mvp_tool_schemas() stays unchanged for T04-A!
+            self.assertEqual(tuple(t["function"]["name"] for t in mvp_tool_schemas()), MVP_TOOL_NAMES)
+
+            # Gateway probe_input_schema returns bounded schemas & blocks unauthorized paths.
+            lease = create_task_lease(
+                root,
+                task_id="probe_only",
+                write_set=["run.py"],
+                read_set=["inputs/laion/"],
+            )
+            gw = ExecutorToolGateway(lease, assets={"laion": laion_dir}, plan=plan, include_probe_tool=True)
+            csv_probe = gw.dispatch("probe_input_schema", {"path": "/inputs/laion/stimuli/task-images_metadata.csv"})
+            self.assertEqual(csv_probe["kind"], "csv")
+            self.assertIn("n_reps", csv_probe["columns"])
+            npz_probe = gw.dispatch("probe_input_schema", {"path": "/inputs/laion/sample.npz"})
+            self.assertEqual(npz_probe["kind"], "npz")
+            self.assertEqual(npz_probe["arrays"]["y"], {"shape": [5, 3], "dtype": "float32"})
+            json_probe = gw.dispatch("probe_input_schema", {"path": "/inputs/laion/stage_extra.json"})
+            self.assertEqual(json_probe["kind"], "json")
+            self.assertEqual(sorted(json_probe["schema"].keys()), ["a", "b"])
+            (laion_dir / "secret_undeclared.csv").write_text("x\n1\n", encoding="utf-8")
+            with self.assertRaises(Exception):
+                gw.dispatch("probe_input_schema", {"path": "/inputs/laion/secret_undeclared.csv"})
+
+    def test_p3_scheduling_priority_and_checked_evidence_reuse_skips_duplicate_sandbox(self):
+        from host_execution import HostExecutionEngine, record_attempt_checked, register_active_attempt
+        from repo_contract import lock_repo_contract
+        from task_staging import ExecutorToolGateway, create_task_lease
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root, turns=10, worker_turns=3)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "stage_a",
+                            "kind": "artifact_stage",
+                            "title": "Stage A",
+                            "claims": [],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        },
+                        {
+                            "id": "stage_b",
+                            "kind": "artifact_stage",
+                            "title": "Stage B",
+                            "claims": [],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["stages/stage_b/reproduce.sh", "stages/stage_b/run.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        },
+                        {
+                            "id": "final_eval",
+                            "kind": "final_pipeline",
+                            "title": "Final",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": ["stage_a", "stage_b"],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        },
+                    ]
+                },
+            )
+
+            sandbox_runs = {"n": 0}
+
+            def container(code, out, shards, mode, *, read_only, stage_outputs=None):
+                sandbox_runs["n"] += 1
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "guards.json").write_text(
+                    json.dumps({"called": ["load_a"], "protocols_used": [], "events": {}}),
+                    encoding="utf-8",
+                )
+                (out / "a.txt").write_text("ok\n", encoding="utf-8")
+                return {"exit_code": 0, "tail": "ok"}
+
+            run.run_container = container
+            lease_a = create_task_lease(
+                root, task_id="stage_a", write_set=["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"], read_set=[]
+            )
+            register_active_attempt(root, lease_a)
+            engine = HostExecutionEngine(run, store, plan, {"version": 1, "milestones": [], "notes": []})
+            snap = engine.snapshot()
+            self.assertEqual(snap["active_draft_task_ids"], ["stage_a"])
+            self.assertEqual(snap["preferred_dispatch_task_ids"], ["stage_a"])
+            with self.assertRaisesRegex(ValueError, "Resume active unblocked DRAFT"):
+                engine.apply("dispatch_coder", {"task_id": "stage_b", "brief": "Skip ahead"})
+
+            # Switching becomes valid once stage_a is marked blocked.
+            store.transition_task("stage_a", "blocked", note="waiting split", actor="host")
+            snap2 = engine.snapshot()
+            self.assertEqual(snap2["active_draft_task_ids"], [])
+            self.assertIn("stage_b", snap2["preferred_dispatch_task_ids"])
+
+            # Verify stage_run_check -> submit_stage_patch reuses verified CHECKED evidence without 2nd sandbox call!
+            store.transition_task("stage_a", "in_progress", note="reopened for check", actor="host")
+            gw_a = ExecutorToolGateway(
+                lease_a,
+                beads_view=store.read_only_view(),
+                container_runner=container,
+                on_check_completed=lambda l_obj, chk: record_attempt_checked(root, l_obj, chk) if chk.get("stage_status") == "CHECK_PASSED" else None,
+            )
+            gw_a.dispatch("stage_write_file", {"path": "stages/stage_a/reproduce.sh", "content": "true\n"})
+            gw_a.dispatch("stage_write_file", {"path": "stages/stage_a/run.py", "content": "A = 1\n"})
+            chk_res = gw_a.dispatch("stage_run_check", {})
+            self.assertEqual(chk_res["stage_status"], "CHECK_PASSED", msg=chk_res)
+            self.assertEqual(sandbox_runs["n"], 1)
+
+            sub_res = gw_a.dispatch("submit_stage_patch", {})
+            self.assertTrue(sub_res["ok"])
+            self.assertTrue(sub_res.get("reused_checked_evidence"))
+            self.assertEqual(sandbox_runs["n"], 1)
+
+            # Mutating staged code between check and submit invalidates CHECKED binding -> runs sandbox a 2nd time!
+            gw_a.dispatch("stage_write_file", {"path": "stages/stage_a/run.py", "content": "A = 2\n"})
+            sub_res2 = gw_a.dispatch("submit_stage_patch", {})
+            self.assertTrue(sub_res2["ok"])
+            self.assertFalse(sub_res2.get("reused_checked_evidence", False))
+            self.assertEqual(sandbox_runs["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

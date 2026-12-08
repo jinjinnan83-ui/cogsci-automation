@@ -13,6 +13,7 @@ Enforces single host authority over:
 """
 from __future__ import annotations
 
+import ast
 import collections
 import datetime
 import json
@@ -485,8 +486,10 @@ def register_active_attempt(
                 pass
 
         staged_hash = canonical_sha256(file_map(lease.staging_dir))
-        prev_check = existing.get("last_check") if isinstance(existing, dict) and existing.get("lease_id") == lease.lease_id else None
-        prev_review = existing.get("last_review") if isinstance(existing, dict) and existing.get("lease_id") == lease.lease_id else None
+        same_prev = isinstance(existing, dict) and existing.get("lease_id") == lease.lease_id
+        prev_check = existing.get("last_check") if same_prev else None
+        prev_review = existing.get("last_review") if same_prev else None
+        prev_edits = list(existing.get("recent_edits") or []) if same_prev else []
         record = {
             "task_id": lease.task_id,
             "lease_id": lease.lease_id,
@@ -497,11 +500,52 @@ def register_active_attempt(
             "staged_tree_hash": staged_hash,
             "last_check": prev_check,
             "last_review": prev_review,
+            "recent_edits": prev_edits,
             "updated_at": _utc_now_iso(),
         }
         attempts[lease.task_id] = record
         _save_host_state_unlocked(resolved_root, state)
         return dict(record)
+
+
+def normalize_review_outcome(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract unified, non-empty review status, issues list, summary, and bound hashes."""
+    raw_issues = result.get("issues")
+    issues: list[str] = []
+    if isinstance(raw_issues, Sequence) and not isinstance(raw_issues, (str, bytes)):
+        for item in raw_issues:
+            text = (
+                json.dumps(item, ensure_ascii=False)
+                if isinstance(item, (dict, list))
+                else str(item).strip()
+            )
+            if text:
+                issues.append(text)
+    elif isinstance(raw_issues, str) and raw_issues.strip():
+        issues.append(raw_issues.strip())
+
+    raw_summary = (
+        result.get("summary")
+        or result.get("failure_summary")
+        or result.get("detail")
+        or ("; ".join(issues) if issues else "")
+    )
+    summary = str(raw_summary or "").strip()[:2400]
+    if not issues and summary:
+        if "REVISE:" in summary:
+            tail = summary.split("REVISE:", 1)[1].strip()
+            if tail:
+                issues.append(tail)
+    out: dict[str, Any] = {
+        "ok": bool(result.get("ok")),
+        "status": result.get("status"),
+        "error_code": result.get("error_code"),
+        "summary": summary,
+        "issues": issues,
+    }
+    if isinstance(result.get("bound_hashes"), Mapping):
+        out["bound_hashes"] = dict(result["bound_hashes"])
+    return out
 
 
 def demote_attempt_to_draft_unlocked(
@@ -510,6 +554,7 @@ def demote_attempt_to_draft_unlocked(
     *,
     last_check: Mapping[str, Any] | None = None,
     last_review: Mapping[str, Any] | None = None,
+    recent_edit: Mapping[str, Any] | None = None,
     clear_check_binding: bool = True,
     only_if_same_lease: bool = True,
 ) -> dict[str, Any] | None:
@@ -550,6 +595,18 @@ def demote_attempt_to_draft_unlocked(
         existing["last_check"] = dict(last_check)
     if last_review is not None:
         existing["last_review"] = dict(last_review)
+    if isinstance(recent_edit, Mapping) and recent_edit.get("file"):
+        edits = [
+            e for e in (existing.get("recent_edits") or [])
+            if isinstance(e, Mapping) and e.get("file") != recent_edit.get("file")
+        ]
+        edits.append({
+            "file": str(recent_edit.get("file")),
+            "file_sha256": str(recent_edit.get("file_sha256") or ""),
+            "line_ranges": list(recent_edit.get("line_ranges") or [])[:6],
+            "symbols": list(recent_edit.get("symbols") or [])[:10],
+        })
+        existing["recent_edits"] = edits[-6:]
     attempts[lease.task_id] = existing
     _save_host_state_unlocked(resolved_root, state)
     return dict(existing)
@@ -561,6 +618,7 @@ def demote_attempt_to_draft(
     *,
     last_check: Mapping[str, Any] | None = None,
     last_review: Mapping[str, Any] | None = None,
+    recent_edit: Mapping[str, Any] | None = None,
     clear_check_binding: bool = True,
     only_if_same_lease: bool = True,
 ) -> dict[str, Any] | None:
@@ -572,6 +630,7 @@ def demote_attempt_to_draft(
             lease,
             last_check=last_check,
             last_review=last_review,
+            recent_edit=recent_edit,
             clear_check_binding=clear_check_binding,
             only_if_same_lease=only_if_same_lease,
         )
@@ -595,6 +654,7 @@ def record_attempt_checked_unlocked(
     if not isinstance(prev, dict) or prev.get("lease_id") != lease.lease_id:
         return None
     prev_review = prev.get("last_review")
+    prev_edits = list(prev.get("recent_edits") or [])
 
     candidate_att = {
         "task_id": lease.task_id,
@@ -618,6 +678,7 @@ def record_attempt_checked_unlocked(
             "tail": str(check_result.get("tail") or "")[-600:],
         },
         "last_review": prev_review,
+        "recent_edits": prev_edits,
         "updated_at": _utc_now_iso(),
     }
     verify_checked_attempt_binding(resolved_root, lease, candidate_att)
@@ -700,8 +761,26 @@ def clear_task_attempts(
         return changed
 
 
+def _python_symbol_outline(raw_text: str, *, max_symbols: int = 24) -> list[str]:
+    """Extract bounded top-level Python class/function definitions with 1-based line spans."""
+    try:
+        tree = ast.parse(raw_text)
+    except SyntaxError:
+        return []
+    outline: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            s_ln = int(getattr(node, "lineno", 1))
+            e_ln = int(getattr(node, "end_lineno", s_ln) or s_ln)
+            kind = "class" if isinstance(node, ast.ClassDef) else "def"
+            outline.append(f"{kind} {node.name} L{s_ln}-{e_ln}")
+            if len(outline) >= max_symbols:
+                break
+    return outline
+
+
 def build_attempt_resume_context(lease: TaskLease, attempt: Mapping[str, Any]) -> str:
-    """Summarize existing staged files and last check/review results for a resumed worker."""
+    """Summarize existing staged files, hash-bound symbol outlines, recent edits, and check/review feedback."""
     staged_map = file_map(lease.staging_dir)
     base_map = dict(lease.base_file_map)
     added = sorted(p for p in staged_map if p not in base_map)
@@ -711,18 +790,25 @@ def build_attempt_resume_context(lease: TaskLease, attempt: Mapping[str, Any]) -
     for rel in added + modified:
         fpath = lease.staging_dir / rel
         tag = "added" if rel in added else "modified"
+        fhash = staged_map.get(rel, "")[:12]
         try:
             raw = fpath.read_text(encoding="utf-8", errors="replace")
             n_lines = len(raw.splitlines())
             n_bytes = len(raw.encode("utf-8"))
-            file_notes.append(f"- {rel} ({tag}, {n_lines} lines, {n_bytes} bytes)")
+            line_desc = f"- {rel} ({tag}, {n_lines} lines, {n_bytes} bytes, sha256={fhash})"
+            if rel.endswith(".py"):
+                symbols = _python_symbol_outline(raw)
+                if symbols:
+                    line_desc += "\n  symbols: " + ", ".join(symbols)
+            file_notes.append(line_desc)
         except OSError:
-            file_notes.append(f"- {rel} ({tag})")
+            file_notes.append(f"- {rel} ({tag}, sha256={fhash})")
 
     lines = [
         f"RESUMING EXISTING STAGING DRAFT (lease_id={lease.lease_id}, status={attempt.get('status', 'DRAFT')}).",
-        "Your previous staged files are ALREADY on disk in staging; inspect with `read_file` and edit cleanly "
-        "with `stage_edit_blocks` (or overwrite newly created files with `stage_write_file`) instead of restarting from scratch.",
+        "Your previous staged files are ALREADY on disk in staging. Do NOT re-read large files sequentially "
+        "from line 1; use the symbol line ranges below for targeted `read_file(path, start_line, end_line)` "
+        "and `stage_edit_blocks` instead of restarting from scratch.",
     ]
     if file_notes:
         lines.append("Modified/added files currently in staging:")
@@ -730,13 +816,111 @@ def build_attempt_resume_context(lease: TaskLease, attempt: Mapping[str, Any]) -
     else:
         lines.append("No modified/added files are currently in staging yet.")
 
+    raw_edits = attempt.get("recent_edits")
+    valid_edits: list[str] = []
+    if isinstance(raw_edits, list):
+        for entry in raw_edits:
+            if not isinstance(entry, Mapping):
+                continue
+            rel = str(entry.get("file") or "")
+            ehash = str(entry.get("file_sha256") or "")
+            if not rel or not ehash or staged_map.get(rel) != ehash:
+                continue
+            ranges = ",".join(f"L{r[0]}-{r[1]}" for r in (entry.get("line_ranges") or []) if isinstance(r, list) and len(r) == 2)
+            syms = ", ".join(str(s) for s in (entry.get("symbols") or [])[:5])
+            valid_edits.append(f"- {rel} [{ehash[:12]}] {ranges}" + (f" ({syms})" if syms else ""))
+    if valid_edits:
+        lines.append("Recent edits matching current file hashes:")
+        lines.extend(valid_edits[-4:])
+
     last_check = attempt.get("last_check")
     if isinstance(last_check, Mapping) and last_check:
-        lines.append("Last check result: " + json.dumps(dict(last_check), ensure_ascii=False)[:800])
+        locs = last_check.get("error_locations") or []
+        loc_note = (
+            "Error locations: " + "; ".join(
+                f"{it.get('file')}:L{it.get('line')}" + (f" ({it.get('func')})" if it.get("func") else "")
+                for it in locs[:6] if isinstance(it, Mapping)
+            )
+            if isinstance(locs, list) and locs
+            else ""
+        )
+        compact_check = {
+            "stage_status": last_check.get("stage_status"),
+            "error_code": last_check.get("error_code"),
+            "failure_summary": str(last_check.get("failure_summary") or "")[:900],
+            "out_artifacts": last_check.get("out_artifacts"),
+        }
+        lines.append("Last check result: " + json.dumps(compact_check, ensure_ascii=False)[:1100])
+        if loc_note:
+            lines.append(loc_note)
+        tail = str(last_check.get("tail") or "").strip()
+        if tail and compact_check["stage_status"] != "CHECK_PASSED":
+            lines.append("Last check tail: " + tail[-500:])
+
     last_review = attempt.get("last_review")
     if isinstance(last_review, Mapping) and last_review:
-        lines.append("Last review result: " + json.dumps(dict(last_review), ensure_ascii=False)[:600])
+        lines.append(
+            f"Pending review feedback (status={last_review.get('status')}, error_code={last_review.get('error_code')}):"
+        )
+        issues = last_review.get("issues")
+        if isinstance(issues, list) and issues:
+            budget = 2400
+            for idx, item in enumerate(issues, start=1):
+                entry_line = f"  {idx}. {str(item).strip()}"
+                if budget - len(entry_line) < 0 and idx > 1:
+                    lines.append("  ... [remaining review issues truncated]")
+                    break
+                lines.append(entry_line[:max(200, budget)])
+                budget -= len(entry_line)
+        else:
+            summary = str(last_review.get("summary") or "").strip()
+            if summary:
+                lines.append("  Summary: " + summary[:2400])
     return "\n".join(lines)
+
+
+def _default_contract_slices(run_root: Path, plan: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Derive compact `repo_contract` table schema slices for declared asset tables when available."""
+    rc_path = Path(run_root) / "repo_contract.locked.json"
+    if not rc_path.is_file() or rc_path.is_symlink():
+        return []
+    try:
+        rc_doc = read_json(rc_path)
+    except (ValueError, OSError):
+        return []
+    assets_obj = rc_doc.get("assets")
+    if not isinstance(assets_obj, Mapping):
+        return []
+    data_access = plan.get("data_access") if isinstance(plan.get("data_access"), Mapping) else {}
+    slices: list[dict[str, str]] = []
+    added_analysis_unit = False
+    for asset_name in sorted(assets_obj):
+        if data_access and not data_access.get(asset_name):
+            continue
+        asset_data = assets_obj.get(asset_name)
+        if not isinstance(asset_data, Mapping):
+            continue
+        tables = asset_data.get("tables")
+        if not isinstance(tables, Mapping):
+            continue
+        for rel_path in sorted(tables):
+            low = rel_path.lower()
+            include = False
+            if "noise_ceiling_summary" in low or "task-images_metadata" in low or "metadata" in low:
+                include = True
+            elif "analysis_units/" in low and not added_analysis_unit:
+                include = True
+                added_analysis_unit = True
+            if not include:
+                continue
+            payload = tables[rel_path]
+            try:
+                if len(json.dumps(payload, ensure_ascii=False)) > 12_000:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            slices.append({"source": "repo_contract", "selector": f"table:{asset_name}/{rel_path}"})
+    return slices
 
 
 def _normalize_single_stage_task(raw: dict, plan: dict, *, run_root: Path) -> dict:
@@ -816,6 +1000,11 @@ def _normalize_single_stage_task(raw: dict, plan: dict, *, run_root: Path) -> di
 
     slices = [{"source": "plan", "selector": "claim:" + c["id"]} for c in plan["claims"]]
     seen_slices = {(s["source"], s["selector"]) for s in slices}
+    for default_slice in _default_contract_slices(run_root, plan):
+        key = (default_slice["source"], default_slice["selector"])
+        if key not in seen_slices:
+            seen_slices.add(key)
+            slices.append(default_slice)
     for extra in raw.get("contract_slices") or []:
         if isinstance(extra, dict) and isinstance(extra.get("source"), str) and isinstance(extra.get("selector"), str):
             key = (extra["source"], extra["selector"])
@@ -970,6 +1159,13 @@ class HostExecutionEngine:
             if t["status"] in {"open", "stale", "blocked"}
             and all(status_by_id.get(dep) in COMPLETED_STATUSES for dep in (t.get("depends_on") or []))
         )
+        active_draft_ids = sorted(
+            tid
+            for tid in dispatchable_ids
+            if isinstance(attempts.get(tid), dict)
+            and attempts[tid].get("status") == "DRAFT"
+            and status_by_id.get(tid) != "blocked"
+        )
         frozen_inv = self._frozen_inventory(issues)
 
         worker_used = int(host_state.get("worker_turns_used") or 0)
@@ -1072,6 +1268,8 @@ class HostExecutionEngine:
             "beads_dag": dag_view,
             "ready_task_ids": ready_ids,
             "submittable_task_ids": sorted(submittable_ids),
+            "active_draft_task_ids": active_draft_ids,
+            "preferred_dispatch_task_ids": active_draft_ids if active_draft_ids else dispatchable_ids,
             "all_tasks_frozen": all_frozen,
             "candidate_matches_freeze_manifest": candidate_matches,
             "execution_done_current": done_current,
@@ -1149,6 +1347,12 @@ class HostExecutionEngine:
             if tid not in ready_ids:
                 raise ValueError(
                     f"Task {tid!r} is not ready (status={cur_issue['status']!r}, ready={sorted(ready_ids)})"
+                )
+            active_draft_ids = list(snap.get("active_draft_task_ids") or [])
+            if active_draft_ids and tid not in active_draft_ids:
+                raise ValueError(
+                    f"Resume active unblocked DRAFT task(s) {active_draft_ids} before dispatching {tid!r} "
+                    "(completing an active draft prevents freezing/invalidating candidate/ base_tree_hash)"
                 )
             worker_limit = int(snap["budgets"]["worker_turns_per_dispatch"])
             if worker_limit <= 0:
@@ -1319,12 +1523,7 @@ class HostExecutionEngine:
                     "artifact_previews": previews,
                 }
 
-            review_summary = {
-                "ok": promo_res.get("ok"),
-                "status": promo_res.get("status"),
-                "error_code": promo_res.get("error_code"),
-                "summary": str(promo_res.get("summary") or "")[:600],
-            }
+            review_summary = normalize_review_outcome(promo_res)
             with _serial_lock(self.run.root):
                 post_state, _ = _load_or_migrate_host_state_unlocked(self.run.root)
                 post_att = (post_state.get("attempts") or {}).get(tid)

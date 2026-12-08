@@ -875,10 +875,35 @@ def load_task_lease(run_root: Path | str, lease_id: str, *, actor: str = "host")
     return lease
 
 
-def mvp_tool_schemas(*, match_window_lines: int = DEFAULT_MATCH_WINDOW_LINES) -> list[dict]:
+PROBE_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "probe_input_schema",
+        "description": (
+            "Read-only schema probe for an authorized /inputs/<asset>/<file> or frozen upstream "
+            "/stages/<dep_id>/<file>. Returns only keys, types, column names, shapes, and bounded "
+            "value patterns (<= 4 KB; never raw `.npz` arrays or protected `guards.json`)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def mvp_tool_schemas(
+    *,
+    match_window_lines: int = DEFAULT_MATCH_WINDOW_LINES,
+    include_probe_tool: bool = False,
+) -> list[dict]:
     """Return the exact 5 MVP tool schemas (no direct candidate write, chunk, plan, or shell tools)."""
     win = int(match_window_lines)
-    return [
+    schemas = [
         {
             "type": "function",
             "function": {
@@ -1010,6 +1035,36 @@ def mvp_tool_schemas(*, match_window_lines: int = DEFAULT_MATCH_WINDOW_LINES) ->
             },
         },
     ]
+    if include_probe_tool:
+        schemas.append(PROBE_TOOL_SCHEMA)
+    return schemas
+
+
+def _build_mutation_detail(norm_path: str, text: str, line_ranges: list[tuple[int, int]] | None = None) -> dict:
+    """Capture hash-bound edit locations and affected top-level Python symbols for handoff."""
+    file_hash = sha256_text(text)
+    n_lines = len(text.splitlines())
+    ranges = line_ranges if line_ranges else ([(1, min(n_lines, 40))] if n_lines else [])
+    symbols: list[str] = []
+    if norm_path.endswith(".py"):
+        import ast
+
+        try:
+            tree = ast.parse(text)
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    s_ln = int(getattr(node, "lineno", 1))
+                    e_ln = int(getattr(node, "end_lineno", s_ln) or s_ln)
+                    if not line_ranges or any(not (r_end < s_ln or r_start > e_ln) for r_start, r_end in ranges):
+                        symbols.append(f"{node.name}@L{s_ln}-{e_ln}")
+        except SyntaxError:
+            pass
+    return {
+        "file": norm_path,
+        "file_sha256": file_hash,
+        "line_ranges": [[int(a), int(b)] for a, b in ranges[:6]],
+        "symbols": symbols[:10],
+    }
 
 
 def _atomic_write_staged_text(target: Path, text: str) -> None:
@@ -1147,6 +1202,7 @@ class ExecutorToolGateway:
         frozen_stage_manifest: Mapping[str, Mapping[str, object]] | None = None,
         on_staging_mutated: Callable[[TaskLease, str], None] | None = None,
         on_check_completed: Callable[[TaskLease, dict], None] | None = None,
+        include_probe_tool: bool = False,
     ) -> None:
         if not isinstance(lease, TaskLease):
             raise LeaseViolationError("ExecutorToolGateway requires a host-minted TaskLease")
@@ -1185,6 +1241,8 @@ class ExecutorToolGateway:
         # on_check_completed runs from _tool_stage_run_check OUTSIDE _serial_lock.
         self._on_staging_mutated = on_staging_mutated
         self._on_check_completed = on_check_completed
+        self._include_probe_tool = bool(include_probe_tool)
+        self.last_mutation_detail: dict | None = None
 
     @property
     def lease(self) -> TaskLease:
@@ -1195,7 +1253,10 @@ class ExecutorToolGateway:
         return self._beads_view
 
     def tool_schemas(self) -> list[dict]:
-        return mvp_tool_schemas(match_window_lines=self._lease.match_window_lines)
+        return mvp_tool_schemas(
+            match_window_lines=self._lease.match_window_lines,
+            include_probe_tool=self._include_probe_tool,
+        )
 
     def _get_frozen_stage_manifest(self) -> dict[str, dict]:
         if self._frozen_stage_manifest is not None:
@@ -1223,9 +1284,12 @@ class ExecutorToolGateway:
         self._verify_lease_untampered()
         guard_model_tool_call(role, tool_name, arguments)
 
-        if tool_name not in MVP_TOOL_NAMES:
+        allowed = set(MVP_TOOL_NAMES)
+        if self._include_probe_tool:
+            allowed.add("probe_input_schema")
+        if tool_name not in allowed:
             raise LeaseViolationError(
-                f"Tool {tool_name!r} is not available in MVP executor; allowed tools: {list(MVP_TOOL_NAMES)}"
+                f"Tool {tool_name!r} is not available in MVP executor; allowed tools: {sorted(allowed)}"
             )
         if arguments is None:
             args: dict = {}
@@ -1236,6 +1300,8 @@ class ExecutorToolGateway:
 
         if tool_name == "read_file":
             return self._tool_read_file(args)
+        if tool_name == "probe_input_schema":
+            return self._tool_probe_input_schema(args)
         if tool_name == "search_code":
             return self._tool_search_code(args)
         if tool_name in {"stage_write_file", "stage_edit_blocks"}:
@@ -1334,6 +1400,134 @@ class ExecutorToolGateway:
             "text": raw_block[:self._max_read_chars],
             "truncated": truncated,
         }
+
+    def _tool_probe_input_schema(self, args: dict) -> dict:
+        if not self._include_probe_tool:
+            raise LeaseViolationError("probe_input_schema is not enabled for this session")
+        if set(args.keys()) != {"path"}:
+            extra = sorted(set(args.keys()) - {"path"})
+            raise ValueError(f"probe_input_schema requires only 'path'; extra={extra}")
+        raw_path = args["path"]
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("path must be a nonempty string")
+
+        if is_inputs_path(raw_path):
+            norm_label, target = self._resolve_authorized_input_file(raw_path)
+            source_space = "inputs"
+        elif is_stage_output_path(raw_path):
+            from host_execution import resolve_frozen_stage_file
+
+            _, dep_id, rel_stage, _ = normalize_stage_output_path(raw_path, allow_dir_prefix=False)
+            if not rel_stage or Path(rel_stage).name == "guards.json":
+                raise LeaseViolationError("Protected guards.json cannot be probed")
+            manifest = self._get_frozen_stage_manifest()
+            view_mode = "sandbox" if Path(rel_stage).suffix.lower() == ".npz" else "worker"
+            norm_label, target, _ = resolve_frozen_stage_file(
+                manifest, dep_id=dep_id, rel_path=rel_stage, view=view_mode
+            )
+            source_space = "stage_output"
+        else:
+            raise LeaseViolationError(
+                "probe_input_schema only inspects authorized /inputs/<asset>/ or /stages/<dep_id>/ artifacts; "
+                "use read_file for staged code files"
+            )
+
+        if not target.is_file():
+            raise FileNotFoundError(f"Artifact not found: {norm_label}")
+
+        import csv
+        from repo_contract import value_pattern
+
+        suffix = target.suffix.lower()
+        file_bytes = target.stat().st_size
+        out: dict = {
+            "path": norm_label,
+            "source": source_space,
+            "bytes": file_bytes,
+            "file_hash": sha256_file(target),
+        }
+
+        if suffix == ".npz":
+            import numpy as np
+
+            arrays_meta: dict[str, dict] = {}
+            with np.load(target, allow_pickle=False) as archive:
+                for key in sorted(archive.files)[:32]:
+                    try:
+                        arr = archive[key]
+                        arrays_meta[str(key)] = {
+                            "shape": [int(x) for x in arr.shape],
+                            "dtype": str(arr.dtype),
+                        }
+                    except ValueError as exc:
+                        arrays_meta[str(key)] = {"error": str(exc)[:120]}
+                out["total_keys"] = len(archive.files)
+            out["kind"] = "npz"
+            out["arrays"] = arrays_meta
+        elif suffix in {".csv", ".tsv"}:
+            delim = "\t" if suffix == ".tsv" else ","
+            columns: list[str] = []
+            col_patterns: dict[str, list[str]] = {}
+            n_rows = 0
+            with target.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+                reader = csv.DictReader(handle, delimiter=delim)
+                columns = list(reader.fieldnames or [])
+                seen: dict[str, set[str]] = {c: set() for c in columns[:24]}
+                for row in reader:
+                    n_rows += 1
+                    for c in columns[:24]:
+                        if len(seen[c]) < 5:
+                            seen[c].add(value_pattern(str(row.get(c) or ""))[:48])
+                    if n_rows >= 50_000:
+                        break
+                col_patterns = {c: sorted(seen[c]) for c in columns[:24]}
+            out["kind"] = suffix.lstrip(".")
+            out["columns"] = columns[:32]
+            out["rows_scanned"] = n_rows
+            out["column_patterns"] = col_patterns
+        elif suffix == ".json":
+            if file_bytes > self._max_input_text_bytes:
+                raise ValueError(f"JSON file too large to probe ({file_bytes} bytes)")
+            doc = json.loads(target.read_text(encoding="utf-8"))
+            out["kind"] = "json"
+            out["top_type"] = type(doc).__name__
+            if isinstance(doc, dict):
+                schema: dict[str, dict] = {}
+                for k in list(doc.keys())[:32]:
+                    v = doc[k]
+                    entry: dict = {"type": type(v).__name__}
+                    if isinstance(v, (list, dict, str)):
+                        entry["len"] = len(v)
+                    if isinstance(v, dict):
+                        entry["keys"] = [str(sk) for sk in list(v.keys())[:12]]
+                    elif isinstance(v, list) and v and isinstance(v[0], dict):
+                        entry["item_keys"] = [str(sk) for sk in list(v[0].keys())[:12]]
+                    schema[str(k)] = entry
+                out["keys_count"] = len(doc)
+                out["schema"] = schema
+            elif isinstance(doc, list):
+                out["len"] = len(doc)
+                if doc:
+                    out["item_type"] = type(doc[0]).__name__
+                    if isinstance(doc[0], dict):
+                        out["item_keys"] = [str(sk) for sk in list(doc[0].keys())[:24]]
+        else:
+            out["kind"] = "text" if not _has_binary_extension(norm_label) else "binary"
+            if out["kind"] == "text" and file_bytes <= self._max_input_text_bytes:
+                lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+                out["total_lines"] = len(lines)
+                out["head_preview"] = "\n".join(lines[:5])[:400]
+
+        serialized = json.dumps(out, ensure_ascii=False)
+        if len(serialized) > 4096:
+            out.pop("column_patterns", None)
+            out.pop("head_preview", None)
+            if isinstance(out.get("schema"), dict):
+                out["schema"] = {k: out["schema"][k] for k in list(out["schema"].keys())[:16]}
+            if isinstance(out.get("arrays"), dict):
+                out["arrays"] = {k: out["arrays"][k] for k in list(out["arrays"].keys())[:16]}
+            out["truncated"] = True
+        return out
 
     def _tool_search_code(self, args: dict) -> dict:
         allowed_keys = {"query", "path", "max_results"}
@@ -1517,6 +1711,7 @@ class ExecutorToolGateway:
             )
 
         _atomic_write_staged_text(target, args["content"])
+        self.last_mutation_detail = _build_mutation_detail(norm_path, args["content"])
         if self._on_staging_mutated is not None:
             self._on_staging_mutated(self._lease, norm_path)
         return {
@@ -1614,7 +1809,18 @@ class ExecutorToolGateway:
                 f"({self._lease.max_write_bytes} bytes); split into smaller modules"
             )
 
+        updated_ranges: list[tuple[int, int]] = []
+        line_delta = 0
+        for item in ordered_asc:
+            old_seg_lines = max(1, item["matched_end"] - item["matched_start"] + 1)
+            new_seg_lines = max(1, len(item["new_text"].splitlines()))
+            new_start = max(1, item["matched_start"] + line_delta)
+            new_end = max(new_start, new_start + new_seg_lines - 1)
+            updated_ranges.append((new_start, new_end))
+            line_delta += new_seg_lines - old_seg_lines
+
         _atomic_write_staged_text(target, updated_text)
+        self.last_mutation_detail = _build_mutation_detail(norm_path, updated_text, updated_ranges)
         if self._on_staging_mutated is not None:
             self._on_staging_mutated(self._lease, norm_path)
         return {
@@ -1883,6 +2089,43 @@ class ExecutorToolGateway:
                     str(hook_result.get("error_code") or "POST_STAGE_REJECTED"),
                     str(hook_result.get("detail") or "Post-stage hook rejected patch"),
                 )
+
+        # P3: Reuse verified CHECKED check_report when host_state matches the exact staged tree and diff.
+        host_state_path = self._lease.run_root / "execution" / "host_state.json"
+        if host_state_path.is_file():
+            try:
+                from host_execution import _host_state_path, _load_or_migrate_host_state_unlocked
+                from stage_review import _serial_lock
+
+                with _serial_lock(self._lease.run_root):
+                    if _host_state_path(self._lease.run_root).is_file():
+                        hs, _ = _load_or_migrate_host_state_unlocked(self._lease.run_root)
+                        cur_att = (hs.get("attempts") or {}).get(self._lease.task_id)
+                        can_reuse = (
+                            isinstance(cur_att, dict)
+                            and cur_att.get("lease_id") == self._lease.lease_id
+                            and cur_att.get("status") == "CHECKED"
+                            and cur_att.get("checked_tree_hash") == staged_tree_hash
+                            and cur_att.get("checked_diff_sha256") == diff_sha256
+                            and bool(cur_att.get("checked_report_sha256"))
+                        )
+                        report_sha = str(cur_att.get("checked_report_sha256") or "") if can_reuse else ""
+                    else:
+                        can_reuse = False
+                        report_sha = ""
+                if can_reuse:
+                    reused = self.submit_verified_checked_attempt(
+                        expected_staged_tree_hash=staged_tree_hash,
+                        expected_check_report_sha256=report_sha,
+                        expected_diff_sha256=diff_sha256,
+                        actor="host",
+                    )
+                    if reused.get("stage_status") == "VALIDATED_AWAITING_REVIEW":
+                        return {**reused, "reused_checked_evidence": True}
+                    if reused.get("error_code") in {"STALE_LEASE", "ATTEMPT_LEASE_SUPERSEDED"}:
+                        return reused
+            except (ValueError, OSError, LeaseViolationError):
+                pass
 
         task_checks, task_primary_claims, is_loader_only = self._resolve_task_validation_meta()
 
@@ -2165,6 +2408,7 @@ def prepare_scheduled_task_session(
     frozen_stage_manifest: Mapping[str, Mapping[str, object]] | None = None,
     on_staging_mutated: Callable[[TaskLease, str], None] | None = None,
     on_check_completed: Callable[[TaskLease, dict], None] | None = None,
+    include_probe_tool: bool = False,
 ) -> dict:
     """Host orchestration entry point wiring T03 (`beads_host` + `prompt_assembler`) to T04-A.
 
@@ -2241,6 +2485,7 @@ def prepare_scheduled_task_session(
         frozen_stage_manifest=frozen_stage_manifest,
         on_staging_mutated=on_staging_mutated,
         on_check_completed=on_check_completed,
+        include_probe_tool=include_probe_tool,
     )
     assembled = assemble_prompt(
         lease.run_root,
