@@ -1126,6 +1126,7 @@ class KimiCoordinatorTests(unittest.TestCase):
                     ]
                 },
             )
+            (root / "candidate").mkdir(parents=True, exist_ok=True)
             (root / "candidate" / "legacy_parent_only.py").write_text("OLD = 1\n", encoding="utf-8")
             atomic_json(root / "execution.done.json", {"code": {"legacy_parent_only.py": "deadbeef"}})
 
@@ -1412,6 +1413,98 @@ class KimiCoordinatorTests(unittest.TestCase):
             self.assertEqual(res["status"], "blocked")
             self.assertIn("RAW_DATA_IO_FORBIDDEN", res["last_check"]["failure_summary"])
             self.assertIn("RAW_DATA_IO_FORBIDDEN", res["last_check"]["detail"])
+
+    def test_split_task_recovery_heals_truncated_revision_jsonl_tail(self):
+        from unittest.mock import patch
+        import beads_host
+        from repo_contract import lock_repo_contract
+        from stage_review import resume_staged_transactions
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "big_final",
+                            "kind": "final_pipeline",
+                            "title": "Big final",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["reproduce.sh", "analysis.py", "legacy_parent_only.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        }
+                    ]
+                },
+            )
+            (root / "candidate").mkdir(parents=True, exist_ok=True)
+            (root / "candidate" / "legacy_parent_only.py").write_text("OLD = 1\n", encoding="utf-8")
+            rev_path = root / "execution" / TASK_GRAPH_REVISIONS_FILENAME
+            rev_path.parent.mkdir(parents=True, exist_ok=True)
+            prior_rec = {"revision_id": "prior-001", "kind": "split_task", "parent_task_id": "earlier"}
+            rev_path.write_text(
+                json.dumps(prior_rec, sort_keys=True) + '\n{"kind": "split_task", "parent_task_id": "half',
+                encoding="utf-8",
+            )
+
+            with patch.object(beads_host, "finalize_pending_split", side_effect=RuntimeError("crash after sqlite commit")):
+                with self.assertRaisesRegex(RuntimeError, "crash after sqlite commit"):
+                    store.split_task(
+                        plan,
+                        "big_final",
+                        [
+                            {
+                                "id": "prep_u",
+                                "kind": "artifact_stage",
+                                "stage_dir": "stages/prep_u",
+                                "title": "Prep",
+                                "claims": [],
+                                "checks": [],
+                                "depends_on": [],
+                                "owned_files": ["stages/prep_u/reproduce.sh", "stages/prep_u/prep.py"],
+                                "contract_slices": [("plan", "claim:c1")],
+                            },
+                            {
+                                "id": "final_s",
+                                "kind": "final_pipeline",
+                                "title": "Final",
+                                "claims": ["c1"],
+                                "checks": [],
+                                "depends_on": ["prep_u"],
+                                "owned_files": ["reproduce.sh", "analysis.py"],
+                                "contract_slices": [("plan", "claim:c1")],
+                            },
+                        ],
+                        handoff_task_ids=["final_s"],
+                        reason="Truncated tail healing test",
+                        actor="host",
+                    )
+
+            resume_staged_transactions(root, store)
+            resume_staged_transactions(root, store)
+
+            self.assertFalse((root / "execution" / beads_host.PENDING_SPLIT_FILENAME).exists())
+            self.assertFalse((root / "candidate" / "legacy_parent_only.py").exists())
+            raw_lines = rev_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(raw_lines), 2)
+            parsed = [json.loads(line) for line in raw_lines]
+            self.assertEqual(parsed[0]["revision_id"], "prior-001")
+            self.assertEqual(parsed[1]["parent_task_id"], "big_final")
 
 
 if __name__ == "__main__":

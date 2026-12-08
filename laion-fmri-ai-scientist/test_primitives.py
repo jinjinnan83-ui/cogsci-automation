@@ -1639,3 +1639,23 @@ def test_stage_artifact_rejects_inputs_and_ignores_env_in_support_mount(tmp_path
     if not Path("/out").exists():
         with pytest.raises(OSError):
             primitives.save_stage_artifact("blocked", x=np.array([2.0]))
+
+
+def test_data_root_enforces_inputs_confinement_in_sandbox_mount(tmp_path, monkeypatch):
+    import primitives
+
+    code_data = tmp_path / "code_data"
+    code_data.mkdir()
+    (code_data / "run_manifest.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(primitives, "_is_sandbox_support_mount", lambda: True)
+    monkeypatch.setenv("LAION_DATA_ROOT", str(code_data))
+    with pytest.raises(ValueError, match="must reside inside /inputs"):
+        primitives.data_root()
+
+    monkeypatch.setenv("LAION_DATA_ROOT", "/inputs")
+    with pytest.raises(ValueError, match="must reside inside /inputs"):
+        primitives.data_root()
+
+    with pytest.raises(ValueError, match="must reside inside /inputs"):
+        primitives.describe(root=str(code_data))

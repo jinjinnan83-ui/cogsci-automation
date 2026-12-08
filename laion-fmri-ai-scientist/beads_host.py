@@ -29,6 +29,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Sequence
@@ -1087,8 +1088,28 @@ class HostBeadsStore:
         }
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def append_task_graph_revision_idempotent(run_root: Path | str, record: dict) -> bool:
-    """Append a task-graph revision record once, keyed by revision_id."""
+    """Append a task-graph revision record atomically once, healing any truncated tail line."""
     root = Path(run_root).resolve()
     exec_dir = root / "execution"
     exec_dir.mkdir(parents=True, exist_ok=True)
@@ -1096,21 +1117,50 @@ def append_task_graph_revision_idempotent(run_root: Path | str, record: dict) ->
     if rev_path.is_symlink():
         raise ValueError(f"Refusing symlink {rev_path}")
     rev_id = str(record.get("revision_id") or "").strip()
-    if rev_path.is_file() and rev_id:
-        for line in rev_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
+
+    parsed_records: list[dict] = []
+    healed_truncated_tail = False
+    if rev_path.is_file():
+        non_empty_lines = [
+            ln.strip()
+            for ln in rev_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        last_idx = len(non_empty_lines) - 1
+        for idx, line in enumerate(non_empty_lines):
             try:
                 existing = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(existing, dict) and existing.get("revision_id") == rev_id:
-                return False
-    with rev_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+            except ValueError as exc:
+                if idx == last_idx:
+                    healed_truncated_tail = True
+                    continue
+                raise ValueError(
+                    f"Corrupt non-tail line {idx + 1} in {TASK_GRAPH_REVISIONS_FILENAME}"
+                ) from exc
+            if not isinstance(existing, dict):
+                if idx == last_idx:
+                    healed_truncated_tail = True
+                    continue
+                raise ValueError(
+                    f"Non-object line {idx + 1} in {TASK_GRAPH_REVISIONS_FILENAME}"
+                )
+            parsed_records.append(existing)
+
+    if rev_id and any(r.get("revision_id") == rev_id for r in parsed_records):
+        if healed_truncated_tail:
+            payload = "".join(
+                json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n"
+                for r in parsed_records
+            )
+            _atomic_write_text(rev_path, payload)
+        return False
+
+    parsed_records.append(dict(record))
+    payload = "".join(
+        json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n"
+        for r in parsed_records
+    )
+    _atomic_write_text(rev_path, payload)
     return True
 
 

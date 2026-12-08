@@ -1125,16 +1125,34 @@ class T04BGuardsAndHashesTests(unittest.TestCase):
             self.assertNotIn("scipy", sys.modules)
 
     def test_env_tamper_forbidden_and_multistage_check_scope_isolation(self):
-        py_tamper = self.tmp / "py_tamper"
-        py_tamper.mkdir()
-        (py_tamper / "reproduce.sh").write_text("#!/bin/bash\npython3 bad.py\n", encoding="utf-8")
-        (py_tamper / "bad.py").write_text(
+        for idx, bad_snippet in enumerate((
             "import os\nos.environ['LAION_STAGES_DIR'] = '/inputs'\n",
+            "import os\nos.environ.update(dict(LAION_DATA_ROOT='/code/data'))\n",
+            "import os\nos.environ.update([('LAION_DATA_ROOT', '/code/data')])\n",
+            "import os\nd = dict(LAION_DATA_ROOT='/code/data')\nos.environ.update(d)\n",
+            "import os\nk = 'LAION_' + 'DATA_ROOT'\nos.environ[k] = '/code/data'\n",
+        )):
+            py_tamper = self.tmp / f"py_tamper_{idx}"
+            py_tamper.mkdir()
+            (py_tamper / "reproduce.sh").write_text("#!/bin/bash\npython3 bad.py\n", encoding="utf-8")
+            (py_tamper / "bad.py").write_text(bad_snippet, encoding="utf-8")
+            with self.assertRaises(GuardValidationError, msg=bad_snippet) as ctx:
+                run_host_static_guards(py_tamper)
+            self.assertEqual(ctx.exception.error_code, "ENV_TAMPER_FORBIDDEN")
+
+        safe_env = self.tmp / "py_safe_env"
+        safe_env.mkdir()
+        (safe_env / "reproduce.sh").write_text("#!/bin/bash\npython3 ok.py\n", encoding="utf-8")
+        (safe_env / "ok.py").write_text(
+            "import os\n"
+            "os.environ['OMP_NUM_THREADS'] = '1'\n"
+            "os.environ.update({'MPLBACKEND': 'Agg'})\n"
+            "os.environ.update(dict(OPENBLAS_NUM_THREADS='1'))\n"
+            "print(os.environ.get('LAION_OUT_DIR', '/out'))\n",
             encoding="utf-8",
         )
-        with self.assertRaises(GuardValidationError) as ctx:
-            run_host_static_guards(py_tamper)
-        self.assertEqual(ctx.exception.error_code, "ENV_TAMPER_FORBIDDEN")
+        safe_res = run_host_static_guards(safe_env)
+        self.assertEqual(safe_res["ast_parse"], "PASS")
 
         sh_tamper = self.tmp / "sh_tamper"
         sh_tamper.mkdir()

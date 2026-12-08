@@ -627,14 +627,30 @@ def _check_root_allowlist(root: Path) -> None:
         )
 
 
+def _require_sandbox_inputs_root(path: Path, label: str) -> Path:
+    raw_abs = Path(os.path.abspath(os.fspath(path)))
+    resolved = path.resolve()
+    inputs_roots = (Path("/inputs"), Path("/inputs").resolve())
+    for candidate in (raw_abs, resolved):
+        if not any(candidate.is_relative_to(r) and candidate != r for r in inputs_roots):
+            raise ValueError(f"{label} must reside inside /inputs in sandbox execution, got {path}")
+    return resolved
+
+
 def data_root() -> Path:
     """定位已挂载的 LAION 数据包根目录（LAION_DATA_ROOT 或 /inputs/*），执行顶层白名单校验。"""
+    in_sandbox = _is_sandbox_support_mount()
+    env = os.environ.get("LAION_DATA_ROOT", "").strip()
+    if in_sandbox and env:
+        _require_sandbox_inputs_root(Path(env), "LAION_DATA_ROOT")
     bucket = _bucket()
     if "root" in bucket:
-        return bucket["root"]
-    env = os.environ.get("LAION_DATA_ROOT", "").strip()
+        cached = bucket["root"]
+        if in_sandbox:
+            _require_sandbox_inputs_root(Path(cached), "LAION_DATA_ROOT")
+        return cached
     if env:
-        root = Path(env)
+        root = _require_sandbox_inputs_root(Path(env), "LAION_DATA_ROOT") if in_sandbox else Path(env)
         if not root.is_dir():
             raise FileNotFoundError(f"LAION_DATA_ROOT={root} 不是目录")
     else:
@@ -643,7 +659,7 @@ def data_root() -> Path:
             candidates = [d for d in sorted(inputs.iterdir()) if d.is_dir() and any(
                 (d / marker).exists() for marker in
                 ("run_manifest.json", "bundle_manifest.json", "laion_voxelz_v1", "all_nc20", "laion"))]
-        candidates += [Path("/inputs/laion_main"), Path("/data")]
+        candidates += [Path("/inputs/laion_main")] if in_sandbox else [Path("/inputs/laion_main"), Path("/data")]
         root = _first_existing(candidates, "LAION 数据包根目录", unique=True)
     _check_root_allowlist(root)
     bucket["root"] = root
@@ -670,7 +686,10 @@ def _role(path: Path) -> str:
 
 def describe(role: str | None = None, *, full: bool = False, root=None):
     """运行时枚举数据包内容（永不与磁盘失同步）。默认按目录聚合以节省上下文。"""
-    root = Path(root) if root is not None else data_root()
+    if root is not None:
+        root = _require_sandbox_inputs_root(Path(root), "describe root") if _is_sandbox_support_mount() else Path(root)
+    else:
+        root = data_root()
     if not root.is_dir():
         raise FileNotFoundError(f"describe 的根目录不存在：{root}")
     _check_root_allowlist(root)

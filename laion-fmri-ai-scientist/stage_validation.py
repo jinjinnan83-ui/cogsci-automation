@@ -615,9 +615,13 @@ _PROTECTED_LAION_ENV_VARS = frozenset({
 })
 
 
+def _is_protected_env_name(name: str) -> bool:
+    return name in _PROTECTED_LAION_ENV_VARS or name.startswith("LAION_")
+
+
 def _is_protected_env_key(expr: ast.AST) -> str | None:
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        if expr.value in _PROTECTED_LAION_ENV_VARS or expr.value.startswith("LAION_"):
+        if _is_protected_env_name(expr.value):
             return expr.value
     return None
 
@@ -656,6 +660,11 @@ def _audit_env_tampering(
                         "ENV_TAMPER_FORBIDDEN",
                         f"{rel} mutates protected environment variable {key!r}",
                     )
+                if not (isinstance(tgt.slice, ast.Constant) and isinstance(tgt.slice.value, str)):
+                    raise GuardValidationError(
+                        "ENV_TAMPER_FORBIDDEN",
+                        f"{rel} uses dynamic key to mutate os.environ",
+                    )
         if isinstance(node, ast.Call):
             if (
                 isinstance(node.func, ast.Attribute)
@@ -664,40 +673,78 @@ def _audit_env_tampering(
                 and node.func.attr in {"putenv", "unsetenv"}
                 and node.args
             ):
-                key = _is_protected_env_key(node.args[0])
+                arg0 = node.args[0]
+                key = _is_protected_env_key(arg0)
                 if key is not None:
                     raise GuardValidationError(
                         "ENV_TAMPER_FORBIDDEN",
                         f"{rel} calls {node.func.value.id}.{node.func.attr}({key!r})",
+                    )
+                if not (isinstance(arg0, ast.Constant) and isinstance(arg0.value, str)):
+                    raise GuardValidationError(
+                        "ENV_TAMPER_FORBIDDEN",
+                        f"{rel} calls {node.func.value.id}.{node.func.attr} with dynamic key",
                     )
             if isinstance(node.func, ast.Attribute) and _is_environ_ref(
                 node.func.value, os_aliases=os_aliases, environ_aliases=environ_aliases
             ):
                 if node.func.attr in {"update", "setdefault", "pop"}:
                     for kw in node.keywords:
-                        if kw.arg and (kw.arg in _PROTECTED_LAION_ENV_VARS or kw.arg.startswith("LAION_")):
+                        if kw.arg is None or _is_protected_env_name(kw.arg):
                             raise GuardValidationError(
                                 "ENV_TAMPER_FORBIDDEN",
-                                f"{rel} mutates protected environment variable {kw.arg!r} via environ.{node.func.attr}",
+                                f"{rel} mutates protected or unpacked environment key {kw.arg!r} via environ.{node.func.attr}",
                             )
-                    if node.args:
+                    if node.func.attr in {"setdefault", "pop"} and node.args:
                         arg0 = node.args[0]
-                        if node.func.attr in {"setdefault", "pop"}:
-                            key = _is_protected_env_key(arg0)
-                            if key is not None:
+                        key = _is_protected_env_key(arg0)
+                        if key is not None:
+                            raise GuardValidationError(
+                                "ENV_TAMPER_FORBIDDEN",
+                                f"{rel} mutates protected environment variable {key!r} via environ.{node.func.attr}",
+                            )
+                        if not (isinstance(arg0, ast.Constant) and isinstance(arg0.value, str)):
+                            raise GuardValidationError(
+                                "ENV_TAMPER_FORBIDDEN",
+                                f"{rel} calls environ.{node.func.attr} with dynamic key",
+                            )
+                    elif node.func.attr == "update":
+                        for arg in node.args:
+                            for inner in ast.walk(arg):
+                                if isinstance(inner, ast.keyword) and inner.arg and _is_protected_env_name(inner.arg):
+                                    raise GuardValidationError(
+                                        "ENV_TAMPER_FORBIDDEN",
+                                        f"{rel} mutates protected environment variable {inner.arg!r} via environ.update",
+                                    )
+                                if isinstance(inner, ast.Constant) and isinstance(inner.value, str) and _is_protected_env_name(inner.value):
+                                    raise GuardValidationError(
+                                        "ENV_TAMPER_FORBIDDEN",
+                                        f"{rel} mutates protected environment variable {inner.value!r} via environ.update",
+                                    )
+                            is_safe_literal_dict = (
+                                isinstance(arg, ast.Dict)
+                                and all(
+                                    isinstance(k, ast.Constant)
+                                    and isinstance(k.value, str)
+                                    and not _is_protected_env_name(k.value)
+                                    for k in arg.keys
+                                )
+                            )
+                            is_safe_dict_call = (
+                                isinstance(arg, ast.Call)
+                                and isinstance(arg.func, ast.Name)
+                                and arg.func.id == "dict"
+                                and not arg.args
+                                and all(
+                                    kw.arg is not None and not _is_protected_env_name(kw.arg)
+                                    for kw in arg.keywords
+                                )
+                            )
+                            if not (is_safe_literal_dict or is_safe_dict_call):
                                 raise GuardValidationError(
                                     "ENV_TAMPER_FORBIDDEN",
-                                    f"{rel} mutates protected environment variable {key!r} via environ.{node.func.attr}",
+                                    f"{rel} calls environ.update with non-literal or non-static mapping",
                                 )
-                        elif node.func.attr == "update" and isinstance(arg0, ast.Dict):
-                            for k in arg0.keys:
-                                if k is not None:
-                                    key = _is_protected_env_key(k)
-                                    if key is not None:
-                                        raise GuardValidationError(
-                                            "ENV_TAMPER_FORBIDDEN",
-                                            f"{rel} mutates protected environment variable {key!r} via environ.update",
-                                        )
 
 
 def run_host_static_guards(
