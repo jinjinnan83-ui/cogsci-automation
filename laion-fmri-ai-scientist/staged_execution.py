@@ -7,6 +7,18 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from beads_host import open_host_beads
+from host_execution import (
+    STAGED_MATCH_WINDOW_LINES,
+    clear_task_attempts,
+    demote_attempt_to_draft,
+    demote_attempt_to_draft_unlocked,
+    get_worker_turns_used,
+    reconcile_host_state_unlocked,
+    record_attempt_checked,
+    register_active_attempt,
+    reserve_worker_turn,
+    resolve_frozen_stage_manifest,
+)
 from llm import LLMContextLimit
 from repo_contract import lock_repo_contract
 from reproduce_agent import (
@@ -18,17 +30,17 @@ from reproduce_agent import (
     file_map,
     merge_guards_files,
     read_json,
-    sha256_file,
     verify_statistical_events,
 )
 from stage_review import (
     ModelEndpoint,
+    _serial_lock,
     invalidate_task_and_propagate_stale,
     review_promote_and_freeze,
     resume_staged_transactions,
 )
 from stage_validation import get_intermediate_stage_info
-from task_staging import prepare_scheduled_task_session
+from task_staging import TaskLease, prepare_scheduled_task_session
 
 
 _READ_ONLY_TOOLS = frozenset({"read_file", "search_code"})
@@ -109,6 +121,21 @@ def preview_stage_artifacts(out_dir: Path, out_artifacts: dict[str, str], *, max
     return summary
 
 
+def _inventory_from_frozen_manifest(manifest: dict[str, dict]) -> tuple[dict[str, Path], dict[str, dict]]:
+    upstream_dirs: dict[str, Path] = {}
+    upstream_inventory: dict[str, dict] = {}
+    for dep_id, entry in manifest.items():
+        dep_out = Path(entry["out_dir"])
+        out_artifacts = dict(entry.get("out_artifacts") or {})
+        upstream_dirs[dep_id] = dep_out
+        upstream_inventory[dep_id] = {
+            "mount_path": entry["mount_path"],
+            "stage_dir": entry.get("stage_dir") or "",
+            "artifacts": preview_stage_artifacts(dep_out, out_artifacts),
+        }
+    return upstream_dirs, upstream_inventory
+
+
 def resolve_frozen_upstream_outputs(
     run,
     task: dict,
@@ -117,36 +144,8 @@ def resolve_frozen_upstream_outputs(
     deps = list(task.get("depends_on") or [])
     if not deps:
         return {}, {}
-    manifest_path = run.work / "freeze_manifest.json"
-    manifest_files = read_json(manifest_path)["files"] if manifest_path.is_file() else {}
-    upstream_dirs: dict[str, Path] = {}
-    upstream_inventory: dict[str, dict] = {}
-    for dep_id in deps:
-        stage_info = get_intermediate_stage_info(run.root, dep_id)
-        entry_path = stage_info["entry"] if stage_info is not None else None
-        frozen = manifest_files.get(entry_path) if entry_path else None
-        if frozen is None:
-            for meta in manifest_files.values():
-                if isinstance(meta, dict) and meta.get("task_id") == dep_id:
-                    frozen = meta
-                    break
-        if frozen is None:
-            raise ValueError(f"Upstream dependency {dep_id!r} has no frozen record in freeze_manifest.json")
-        report_path = run.work / "leases" / (frozen["lease_id"] + ".test_report.json")
-        if sha256_file(report_path) != frozen["bound_hashes"]["test_report_sha256"]:
-            raise ValueError(f"Frozen check report changed for upstream stage {dep_id!r}")
-        execution = read_json(report_path)["execution"]
-        dep_out = run.root / execution["out_dir"]
-        if file_map(dep_out) != execution["out_artifacts"]:
-            raise ValueError(f"Frozen check artifacts changed for upstream stage {dep_id!r}")
-        upstream_dirs[dep_id] = dep_out
-        mount_note = f"/stages/{dep_id}" + (" (and /fit)" if dep_id == "fit" else "")
-        upstream_inventory[dep_id] = {
-            "mount_path": mount_note,
-            "stage_dir": stage_info["stage_dir"] if stage_info else "",
-            "artifacts": preview_stage_artifacts(dep_out, execution["out_artifacts"]),
-        }
-    return upstream_dirs, upstream_inventory
+    manifest = resolve_frozen_stage_manifest(run.root, deps)
+    return _inventory_from_frozen_manifest(manifest)
 
 
 def promote(run, store, lease):
@@ -194,25 +193,10 @@ def _normalize_task_record(task: dict) -> dict:
     return dict(task)
 
 
-def implement_task(
-    run,
-    store,
-    plan: dict,
-    task: dict,
-    feedback: str = "",
-    *,
-    extra_slices: Sequence[dict | tuple[str, str]] | None = None,
-    max_turns: int | None = None,
-    allow_report_blocker: bool = False,
-    raise_on_failure: bool = True,
-) -> dict:
-    """Run a single bounded, append-only (no proactive sliding window) coding worker session."""
+def _make_stage_runner(run, plan: dict, task: dict):
     norm_task = _normalize_task_record(task)
-    tid = norm_task["id"]
-    stage_info = get_intermediate_stage_info(run.root, tid)
+    stage_info = get_intermediate_stage_info(run.root, norm_task["id"])
     is_intermediate = stage_info is not None
-
-    upstream_dirs_initial, upstream_inventory = resolve_frozen_upstream_outputs(run, norm_task)
 
     def runner(code, output, shards, mode, *, read_only):
         live_upstream, _ = resolve_frozen_upstream_outputs(run, norm_task)
@@ -235,6 +219,34 @@ def implement_task(
         if not result["exit_code"]:
             verify_statistical_events(output / "guards.json", plan)
         return result
+
+    return runner
+
+
+def implement_task(
+    run,
+    store,
+    plan: dict,
+    task: dict,
+    feedback: str = "",
+    *,
+    extra_slices: Sequence[dict | tuple[str, str]] | None = None,
+    max_turns: int | None = None,
+    allow_report_blocker: bool = False,
+    raise_on_failure: bool = True,
+    resume_lease: TaskLease | None = None,
+    resume_context: str = "",
+    match_window_lines: int = STAGED_MATCH_WINDOW_LINES,
+) -> dict:
+    """Run a single bounded, append-only (no proactive sliding window) coding worker session."""
+    norm_task = _normalize_task_record(task)
+    tid = norm_task["id"]
+    stage_info = get_intermediate_stage_info(run.root, tid)
+    is_intermediate = stage_info is not None
+
+    frozen_manifest = resolve_frozen_stage_manifest(run.root, norm_task.get("depends_on") or [])
+    upstream_dirs_initial, upstream_inventory = _inventory_from_frozen_manifest(frozen_manifest)
+    runner = _make_stage_runner(run, plan, norm_task)
 
     stage_contract_note = (
         f"This task is an intermediate artifact stage at `{stage_info['stage_dir']}/`. "
@@ -270,16 +282,22 @@ def implement_task(
         else ""
     )
     upstream_block = (
-        "\nFrozen upstream stage mounts (read-only): "
+        "\nFrozen upstream stage mounts (read-only; you may read text/CSV/JSON outputs directly with "
+        "`read_file('/stages/<dep_id>/<file>')` or `search_code(..., path='/stages/<dep_id>/')`, "
+        "excluding binary `.npz` and protected `guards.json`): "
         + json.dumps(upstream_inventory, ensure_ascii=False)
         if upstream_inventory
         else ""
     )
+    staging_start_note = (
+        "Inspect existing staged files with `read_file` before editing with `stage_edit_blocks`. "
+        if resume_lease is not None
+        else "Your newly owned files start absent in staging—do NOT probe nonexistent owned files or `/support/primitives.py` with `read_file` (use the primitives list in the spec below). "
+    )
     instruction = (
         "You are the coding agent for this stage; the coordinator/reviewer will inspect your patch after you submit. "
-        "Your newly owned files start absent in staging—do NOT probe nonexistent owned files or `/support/primitives.py` "
-        "with `read_file` (use the primitives list in the spec below). Single-file write cap is 64 KB; split helper "
-        "code across your owned files if a script approaches 50 KB. "
+        + staging_start_note
+        + "Single-file write cap is 64 KB; split helper code across your owned files if a script approaches 50 KB. "
         "Workflow: write your files with `stage_write_file`/`stage_edit_blocks` -> run `stage_run_check` ONCE to execute "
         "static guards and the isolated sandbox `check` run and inspect real output/errors -> fix any error -> "
         "as soon as `stage_run_check` returns `CHECK_PASSED`, immediately call `submit_stage_patch` (do NOT loop `read_file` "
@@ -289,6 +307,7 @@ def implement_task(
         + stage_contract_note
         + "\nOwned files: " + json.dumps(norm_task["owned_files"], ensure_ascii=False)
         + upstream_block
+        + ("\n" + resume_context if resume_context else "")
         + "\n" + run.spec
         + "\nEnvironment: " + json.dumps(run.environment_note(plan), ensure_ascii=False)
         + "\nLocked plan: " + json.dumps({k: v for k, v in plan.items() if k != "claims"}, ensure_ascii=False)
@@ -315,6 +334,36 @@ def implement_task(
                 merged_slices.append(item)
         slice_specs = merged_slices
 
+    def _compact_check(res: dict) -> dict[str, Any]:
+        summary_text = str(res.get("failure_summary") or "")[:600]
+        detail_text = str(res.get("detail") or res.get("failure_summary") or res.get("error") or "")[:600]
+        return {
+            "stage_status": res.get("stage_status"),
+            "error_code": res.get("error_code"),
+            "failure_summary": summary_text,
+            "detail": detail_text,
+            "out_artifacts": res.get("out_artifacts"),
+            "tail": str(res.get("tail") or "")[-600:],
+        }
+
+    def _on_staging_mutated(lease_obj: TaskLease, _rel_path: str) -> None:
+        # ExecutorToolGateway.dispatch() already holds _serial_lock across staging writes/edits.
+        demote_attempt_to_draft_unlocked(
+            run.root, lease_obj, clear_check_binding=True, only_if_same_lease=True
+        )
+
+    def _on_check_completed(lease_obj: TaskLease, check_res: dict) -> None:
+        if check_res.get("stage_status") == "CHECK_PASSED":
+            record_attempt_checked(run.root, lease_obj, check_res)
+        else:
+            demote_attempt_to_draft(
+                run.root,
+                lease_obj,
+                last_check=_compact_check(check_res),
+                clear_check_binding=True,
+                only_if_same_lease=True,
+            )
+
     session = prepare_scheduled_task_session(
         run.root,
         beads_store=store,
@@ -325,8 +374,14 @@ def implement_task(
         allow_overwrite=norm_task["owned_files"],
         slice_specs=slice_specs,
         assets=run.assets,
+        match_window_lines=match_window_lines,
         container_runner=runner,
+        resume_lease=resume_lease,
+        frozen_stage_manifest=frozen_manifest,
+        on_staging_mutated=_on_staging_mutated,
+        on_check_completed=_on_check_completed,
     )
+    active_attempt = register_active_attempt(run.root, session["lease"], preserve_checked_if_same_lease=True)
     prefix = session["prompt"]["messages"]
     tools = list(session["tools"])
     if allow_report_blocker:
@@ -335,28 +390,33 @@ def implement_task(
     turns: list[dict] = []
     lease = session["lease"].lease_id
     log = run.work / (lease + ".turns.json")
-    budget = run.work / "staged_turns.json"
-    used = read_json(budget)["used"] if budget.exists() else 0
+    used = get_worker_turns_used(run.root)
     global_remaining = max(0, int(run.args.turns) - used)
     dispatch_limit = global_remaining if max_turns is None else min(global_remaining, max(1, int(max_turns)))
 
     coder = _coder_client(run)
     readonly_streak = 0
     turns_used = 0
-    last_check: dict[str, Any] | None = None
-    last_review: dict[str, Any] | None = None
+    last_check: dict[str, Any] | None = active_attempt.get("last_check") if isinstance(active_attempt, dict) else None
+    last_review: dict[str, Any] | None = active_attempt.get("last_review") if isinstance(active_attempt, dict) else None
     fallback_max_bytes: int | None = None
     raw_ctx = getattr(run.args, "context_bytes", None)
     emergency_ctx = raw_ctx if isinstance(raw_ctx, int) and raw_ctx > 0 else STAGED_EXECUTION_CONTEXT_BYTES
 
     def _finish_unfrozen(status: str, **extra) -> dict:
-        if store.read_only_view().get_task(tid)["status"] == "in_progress":
-            store.transition_task(tid, "open", note=f"Worker returned {status}; awaiting coordinator", actor="host")
+        with _serial_lock(run.root):
+            rec = reconcile_host_state_unlocked(run.root, store)
+            att_info = (rec["state"].get("attempts") or {}).get(tid)
+            owns_task = not isinstance(att_info, dict) or att_info.get("lease_id") == lease
+            if owns_task and store.read_only_view().get_task(tid)["status"] == "in_progress":
+                store.transition_task(tid, "open", note=f"Worker returned {status}; awaiting coordinator", actor="host")
+        att_info = (rec["state"].get("attempts") or {}).get(tid) or {}
         staged_files = sorted(file_map(session["lease"].staging_dir).keys())
         return {
             "status": status,
             "task_id": tid,
             "lease_id": lease,
+            "attempt_status": att_info.get("status") or "DRAFT",
             "turns_used": turns_used,
             "files_in_staging": staged_files,
             "last_check": last_check,
@@ -365,8 +425,10 @@ def implement_task(
         }
 
     for step in range(dispatch_limit):
+        reservation = reserve_worker_turn(run.root, total_worker_turns=int(run.args.turns))
+        if not reservation["ok"]:
+            break
         turns_used = step + 1
-        atomic_json(budget, {"used": used + turns_used})
         reply = None
         for attempt in range(3):
             messages = execution_messages(
@@ -435,18 +497,7 @@ def implement_task(
                 if name == "stage_run_check" or (
                     name == "submit_stage_patch" and result.get("stage_status") != "VALIDATED_AWAITING_REVIEW"
                 ):
-                    summary_text = str(result.get("failure_summary") or "")[:600]
-                    detail_text = str(
-                        result.get("detail") or result.get("failure_summary") or result.get("error") or ""
-                    )[:600]
-                    last_check = {
-                        "stage_status": result.get("stage_status"),
-                        "error_code": result.get("error_code"),
-                        "failure_summary": summary_text,
-                        "detail": detail_text,
-                        "out_artifacts": result.get("out_artifacts"),
-                        "tail": str(result.get("tail") or "")[-600:],
-                    }
+                    last_check = _compact_check(result)
                 if result.get("stage_status") == "VALIDATED_AWAITING_REVIEW":
                     result = promote(run, store, lease)
                     last_review = {
@@ -455,11 +506,20 @@ def implement_task(
                         "error_code": result.get("error_code"),
                         "summary": str(result.get("summary") or "")[:600],
                     }
+                    if result.get("status") != "promoted_frozen":
+                        demote_attempt_to_draft(
+                            run.root,
+                            session["lease"],
+                            last_review=last_review,
+                            clear_check_binding=True,
+                            only_if_same_lease=True,
+                        )
             except (KeyError, ValueError, PermissionError, OSError, TypeError, IndexError) as exc:
                 result = {"error": str(exc)}
             results.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
             atomic_json(log, turns)
             if result.get("status") == "promoted_frozen":
+                clear_task_attempts(run.root, [tid], expected_lease_id=lease)
                 report_path = run.work / "leases" / f"{lease}.test_report.json"
                 out_artifacts: dict[str, str] = {}
                 previews: dict[str, dict] = {}

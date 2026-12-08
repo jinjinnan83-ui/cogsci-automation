@@ -925,8 +925,9 @@ class Reproduction:
             **({"staged_coder": self.staged_coder, "staged_scheduler": self.staged_scheduler}
                if self.execution_mode == "staged" else {}),
             "stage_modules": {name: sha256_file(ROOT / name) for name in (
-                "kimi_coordinator.py", "staged_execution.py", "stage_review.py", "stage_validation.py",
-                "task_staging.py", "beads_host.py", "prompt_assembler.py", "repo_contract.py",
+                "host_execution.py", "kimi_coordinator.py", "staged_execution.py", "stage_review.py",
+                "stage_validation.py", "task_staging.py", "beads_host.py", "prompt_assembler.py",
+                "repo_contract.py",
             )},
             "runner": sha256_file(Path(__file__).resolve()),
             "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),

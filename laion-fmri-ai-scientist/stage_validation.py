@@ -786,6 +786,17 @@ def run_host_static_guards(
         joblib_aliases: set[str] = set()
         os_aliases: set[str] = set()
         environ_aliases: set[str] = set()
+        docstring_node_ids: set[int] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    docstring_node_ids.add(id(node.body[0].value))
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -849,6 +860,8 @@ def run_host_static_guards(
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if id(node) in docstring_node_ids:
+                    continue
                 val = node.value
                 if "guards.json" in val or "LAION_GUARDS_PATH" in val:
                     raise GuardValidationError(
@@ -1842,6 +1855,7 @@ def validate_and_test_staged_tree(
     container_runner: Callable[..., dict] | None = None,
     timeout_seconds: int = DEFAULT_TEST_TIMEOUT_SECONDS,
     write_report: bool = True,
+    report_filename: str | None = None,
     task_owned_files: Sequence[str] | None = None,
 ) -> dict:
     """Run full T04-B static guards, real `check` execution, guard/table verification, and hash binding."""
@@ -2044,7 +2058,10 @@ def validate_and_test_staged_tree(
     if write_report:
         leases_dir = work_dir / "leases"
         leases_dir.mkdir(parents=True, exist_ok=True)
-        report_path = leases_dir / f"{lease_id}.test_report.json"
+        fname = report_filename or f"{lease_id}.test_report.json"
+        if Path(fname).name != fname or "/" in fname or "\\" in fname:
+            raise ValueError(f"Invalid report_filename: {fname!r}")
+        report_path = leases_dir / fname
         atomic_json(report_path, report_payload)
         test_report_sha256 = sha256_file(report_path)
 

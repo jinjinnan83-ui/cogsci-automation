@@ -814,14 +814,21 @@ def _recover_orphaned_in_progress_tasks_unlocked(
     store: HostBeadsStore,
     *,
     pending_promotion_tasks: set[str],
+    preserved_attempt_leases: Mapping[str, str] | None = None,
 ) -> None:
-    """Reopen in_progress tasks whose worker died before submitting/promoting a lease."""
+    """Reopen in_progress tasks whose worker died before submitting/promoting a lease.
+
+    Preserves leases belonging to verified resumable attempts (`preserved_attempt_leases`)
+    while still reopening `in_progress` tasks to `open` so scheduling can resume cleanly.
+    """
     leases_dir = _leases_dir(root)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    preserved_map = dict(preserved_attempt_leases or {})
     for issue in store.read_only_view().list_tasks():
         tid = issue["id"]
         if issue.get("status") != "in_progress" or tid in pending_promotion_tasks:
             continue
+        keep_lease_id = preserved_map.get(tid)
         if leases_dir.is_dir():
             for lease_path in sorted(leases_dir.glob("*.json")):
                 if "." in lease_path.stem or lease_path.is_symlink():
@@ -834,6 +841,7 @@ def _recover_orphaned_in_progress_tasks_unlocked(
                     isinstance(doc, dict)
                     and doc.get("lease_id")
                     and doc.get("task_id") == tid
+                    and doc.get("lease_id") != keep_lease_id
                     and not doc.get("stale")
                 ):
                     doc["stale"] = True
@@ -843,7 +851,11 @@ def _recover_orphaned_in_progress_tasks_unlocked(
         store.transition_task(
             tid,
             "open",
-            note="Recovered orphaned in_progress task after restart",
+            note=(
+                f"Recovered in_progress task with active attempt {keep_lease_id}"
+                if keep_lease_id
+                else "Recovered orphaned in_progress task after restart"
+            ),
             actor="host",
         )
 
@@ -870,10 +882,16 @@ def resume_staged_transactions(root: Path, store: HostBeadsStore) -> list[str]:
             for j in journals
             if j["lease_id"] in pending_leases
         }
+        from host_execution import reconcile_host_state_unlocked
+
+        reconciled = reconcile_host_state_unlocked(
+            root, store, pending_promotion_tasks=pending_promotion_tasks
+        )
         _recover_orphaned_in_progress_tasks_unlocked(
             root,
             store,
             pending_promotion_tasks=pending_promotion_tasks,
+            preserved_attempt_leases=reconciled["preserved_leases"],
         )
         return pending_leases
 
@@ -1416,6 +1434,14 @@ def review_promote_and_freeze(
                     raise ReviewRejected(
                         "NOT_AWAITING_REVIEW",
                         "Promotion requires a validated submission that is not yet promoted",
+                    )
+                from host_execution import find_superseding_lease_unlocked
+
+                superseding = find_superseding_lease_unlocked(root, task_id, lease_id)
+                if superseding is not None:
+                    raise ReviewRejected(
+                        "ATTEMPT_LEASE_SUPERSEDED",
+                        f"Submission {lease_id} was superseded by active attempt {superseding} and cannot be promoted",
                     )
                 four = _verify_four_before_promotion(root, lease_id)
 

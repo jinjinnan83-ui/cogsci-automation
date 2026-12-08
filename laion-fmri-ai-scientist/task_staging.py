@@ -63,7 +63,9 @@ from repo_contract import (
 from stage_validation import (
     DEFAULT_TEST_TIMEOUT_SECONDS,
     GuardValidationError,
+    compute_task_contract_slices_hash,
     validate_and_test_staged_tree,
+    verify_submission_evidence_hashes,
 )
 
 DEFAULT_MAX_WRITE_BYTES = 64 * 1024  # 64 KB configurable starting cap
@@ -277,6 +279,60 @@ def normalize_inputs_path(raw_path: str, *, allow_dir_prefix: bool = False) -> t
         return canonical, asset_name, "", is_prefix
     canonical = f"inputs/{asset_name}/{rel}" + ("/" if is_prefix else "")
     return canonical, asset_name, rel, is_prefix
+
+
+def is_stage_output_path(raw_path: str) -> bool:
+    """Return True only for frozen stage mount paths `/stages/<dep_id>/...` or `/fit/...`."""
+    return isinstance(raw_path, str) and (
+        raw_path.startswith("/stages/")
+        or raw_path.startswith("/fit/")
+        or raw_path in {"/stages", "/fit"}
+    )
+
+
+def normalize_stage_output_path(
+    raw_path: str, *, allow_dir_prefix: bool = False
+) -> tuple[str, str, str, bool]:
+    """Normalize `/stages/<dep_id>/<rel>` or `/fit/<rel>` -> `(canonical, dep_id, rel, is_prefix)`."""
+    if not isinstance(raw_path, str) or not raw_path or raw_path != raw_path.strip():
+        raise ValueError(f"Malformed stage output path: {raw_path!r}")
+    if "\x00" in raw_path or "\\" in raw_path or "\n" in raw_path or "\r" in raw_path:
+        raise ValueError(f"Malformed stage output path: {raw_path!r}")
+    _check_no_beads_component(raw_path)
+
+    is_prefix = raw_path.endswith("/")
+    if raw_path == "/fit" or raw_path.startswith("/fit/"):
+        dep_id = "fit"
+        trimmed = raw_path[5:-1] if (is_prefix and len(raw_path) > 5) else raw_path[5:] if raw_path.startswith("/fit/") else ""
+        rel_parts = trimmed.split("/") if trimmed else []
+    elif raw_path.startswith("/stages/"):
+        body = raw_path[1:-1] if is_prefix else raw_path[1:]
+        parts = body.split("/")
+        if len(parts) < 2 or not parts[1]:
+            raise ValueError(f"Stage output path must identify /stages/<dep_id>/...: {raw_path!r}")
+        dep_id = parts[1]
+        if dep_id in {".", ".."} or _is_forbidden_segment(dep_id) or not TASK_ID_RE.fullmatch(dep_id):
+            raise LeaseViolationError(f"Illegal stage id {dep_id!r} in {raw_path!r}")
+        rel_parts = parts[2:]
+    else:
+        raise ValueError(f"Stage output path must start with /stages/<dep_id>/ or /fit/: {raw_path!r}")
+
+    for part in rel_parts:
+        if not part or part in {".", ".."}:
+            raise LeaseViolationError(f"Illegal path traversal in stage output path: {raw_path!r}")
+        if _is_forbidden_segment(part):
+            raise LeaseViolationError(f"Stage output path touches forbidden segment {part!r}: {raw_path!r}")
+
+    rel = "/".join(rel_parts)
+    if is_prefix and not allow_dir_prefix:
+        raise ValueError(f"Expected stage output file path, got directory prefix: {raw_path!r}")
+    if not rel and not allow_dir_prefix:
+        raise ValueError(f"Expected stage output file path, got directory: {raw_path!r}")
+    if not rel:
+        canonical = f"/stages/{dep_id}/" if is_prefix else f"/stages/{dep_id}"
+        return canonical, dep_id, "", is_prefix
+    canonical = f"/stages/{dep_id}/{rel}" + ("/" if is_prefix else "")
+    return canonical, dep_id, rel, is_prefix
 
 
 def file_map(root: Path | str) -> dict[str, str]:
@@ -730,16 +786,107 @@ def create_task_lease(
         )
 
 
-def mvp_tool_schemas() -> list[dict]:
+def load_task_lease(run_root: Path | str, lease_id: str, *, actor: str = "host") -> TaskLease:
+    """Host-only entrypoint to reload and integrity-verify a persisted `TaskLease` from `<lease_id>.json`."""
+    if not isinstance(actor, str) or actor.strip().lower() != "host":
+        raise LeaseViolationError(f"Actor {actor!r} cannot load a TaskLease; host only")
+    if (
+        not isinstance(lease_id, str)
+        or not lease_id.strip()
+        or "/" in lease_id
+        or "\\" in lease_id
+        or ".." in lease_id
+    ):
+        raise ValueError(f"Invalid lease_id {lease_id!r}")
+    clean_lease_id = lease_id.strip()
+
+    raw_root = Path(run_root)
+    if raw_root.is_symlink():
+        raise LeaseViolationError(f"Refusing symlink run_root: {raw_root}")
+    resolved_root = raw_root.resolve()
+    leases_dir = resolved_root / "execution" / "leases"
+    lease_path = leases_dir / f"{clean_lease_id}.json"
+    _assert_no_symlink_chain(resolved_root, lease_path)
+    if not lease_path.is_file():
+        raise FileNotFoundError(f"Persisted TaskLease not found: {clean_lease_id}")
+
+    doc = read_json(lease_path)
+    if not isinstance(doc, dict) or doc.get("lease_id") != clean_lease_id:
+        raise LeaseViolationError(f"Persisted lease {clean_lease_id!r} is malformed")
+    if doc.get("stale"):
+        reason = doc.get("stale_reason") or "marked stale by host"
+        raise LeaseViolationError(f"Lease {clean_lease_id!r} is stale ({reason}); new lease required")
+
+    doc_root = Path(str(doc.get("run_root") or ""))
+    if doc_root.is_symlink() or doc_root.resolve() != resolved_root:
+        raise LeaseViolationError(f"Lease {clean_lease_id!r} belongs to a different run_root")
+
+    cand_dir = Path(str(doc.get("candidate_dir") or ""))
+    if cand_dir.is_symlink() or cand_dir.resolve() != (resolved_root / "candidate").resolve():
+        cand_resolved = cand_dir.resolve()
+        if cand_resolved != resolved_root and not cand_resolved.is_relative_to(resolved_root):
+            raise LeaseViolationError(f"Lease {clean_lease_id!r} candidate_dir escapes run_root")
+    else:
+        cand_resolved = cand_dir.resolve()
+
+    staging_root = (resolved_root / "execution" / "staging").resolve()
+    staging_dir = Path(str(doc.get("staging_dir") or ""))
+    if staging_dir.is_symlink() or not staging_dir.is_dir():
+        raise LeaseViolationError(f"Lease {clean_lease_id!r} staging_dir is missing or invalid")
+    resolved_staging = staging_dir.resolve()
+    if not resolved_staging.is_relative_to(staging_root):
+        raise LeaseViolationError(f"Lease {clean_lease_id!r} staging_dir escapes execution/staging")
+    _assert_no_symlink_chain(staging_root, resolved_staging)
+
+    spec_payload = {
+        "lease_id": clean_lease_id,
+        "task_id": str(doc["task_id"]),
+        "run_root": resolved_root,
+        "candidate_dir": cand_resolved,
+        "staging_dir": resolved_staging,
+        "lease_record_path": lease_path.resolve(),
+        "write_set": frozenset(doc["write_set"]),
+        "allow_overwrite": frozenset(doc["allow_overwrite"]),
+        "read_files": frozenset(doc["read_files"]),
+        "read_prefixes": tuple(doc["read_prefixes"]),
+        "input_read_files": frozenset(doc["input_read_files"]),
+        "input_read_prefixes": tuple(doc["input_read_prefixes"]),
+        "base_file_map": types.MappingProxyType(dict(doc["base_file_map"])),
+        "base_tree_hash": str(doc["base_tree_hash"]),
+        "contract_hashes": types.MappingProxyType(dict(doc["contract_hashes"])),
+        "contract_hash": str(doc["contract_hash"]),
+        "max_write_bytes": int(doc["max_write_bytes"]),
+        "match_window_lines": int(doc["match_window_lines"]),
+        "max_failure_summary_chars": int(doc["max_failure_summary_chars"]),
+        "lease_sha256": str(doc["lease_sha256"]),
+    }
+    lease = TaskLease(_LEASE_MINT_SECRET, spec_payload)
+    lease.verify_integrity()
+
+    _, live_contract_hash = compute_locked_contract_hashes(resolved_root)
+    if live_contract_hash != lease.contract_hash:
+        raise LeaseViolationError(
+            f"CONTRACT_DRIFT: Locked contract hash changed ({lease.contract_hash[:16]} -> {live_contract_hash[:16]})"
+        )
+    live_cand_map = file_map(lease.candidate_dir)
+    if live_cand_map != dict(lease.base_file_map) or canonical_sha256(live_cand_map) != lease.base_tree_hash:
+        raise LeaseViolationError("BASE_TREE_DRIFT: candidate/ changed since lease creation")
+    file_map(lease.staging_dir)
+    return lease
+
+
+def mvp_tool_schemas(*, match_window_lines: int = DEFAULT_MATCH_WINDOW_LINES) -> list[dict]:
     """Return the exact 5 MVP tool schemas (no direct candidate write, chunk, plan, or shell tools)."""
+    win = int(match_window_lines)
     return [
         {
             "type": "function",
             "function": {
                 "name": "read_file",
                 "description": (
-                    "Read an authorized UTF-8 text file or /inputs/ JSON/text sidecar within the "
-                    "task Read Set and return its text slice and full-file SHA256 (`file_hash`)."
+                    "Read an authorized UTF-8 text file, /inputs/ JSON/text sidecar, or frozen upstream "
+                    "/stages/<dep_id>/ text artifact within the task Read Set and return its text slice "
+                    "and full-file SHA256 (`file_hash`)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -759,7 +906,8 @@ def mvp_tool_schemas() -> list[dict]:
                 "name": "search_code",
                 "description": (
                     "Search literal text across files authorized by the task Read Set "
-                    "(staged/candidate code by default, or an authorized inputs/ prefix)."
+                    "(staged/candidate code by default, an authorized inputs/ prefix, or a frozen "
+                    "upstream /stages/<dep_id>/ prefix)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -800,7 +948,7 @@ def mvp_tool_schemas() -> list[dict]:
                 "description": (
                     "Apply non-overlapping whole-line block edits to an existing authorized file in "
                     "staging after verifying full-file `base_file_hash`. Each `old_text` must match "
-                    "complete line(s) uniquely and verbatim within ±2 lines of `[start_line, end_line]`."
+                    f"complete line(s) uniquely and verbatim within ±{win} lines of `[start_line, end_line]`."
                 ),
                 "parameters": {
                     "type": "object",
@@ -996,6 +1144,9 @@ class ExecutorToolGateway:
         container_runner: Callable[..., dict] | None = None,
         test_timeout_seconds: int = DEFAULT_TEST_TIMEOUT_SECONDS,
         post_stage_validator: Callable[[TaskLease, dict[str, str], str], dict] | None = None,
+        frozen_stage_manifest: Mapping[str, Mapping[str, object]] | None = None,
+        on_staging_mutated: Callable[[TaskLease, str], None] | None = None,
+        on_check_completed: Callable[[TaskLease, dict], None] | None = None,
     ) -> None:
         if not isinstance(lease, TaskLease):
             raise LeaseViolationError("ExecutorToolGateway requires a host-minted TaskLease")
@@ -1029,6 +1180,11 @@ class ExecutorToolGateway:
         self._container_runner = container_runner
         self._test_timeout_seconds = test_timeout_seconds
         self._post_stage_validator = post_stage_validator
+        self._frozen_stage_manifest = copy.deepcopy(dict(frozen_stage_manifest)) if frozen_stage_manifest is not None else None
+        # Lock contract: on_staging_mutated runs INSIDE dispatch()'s _serial_lock (must not re-lock);
+        # on_check_completed runs from _tool_stage_run_check OUTSIDE _serial_lock.
+        self._on_staging_mutated = on_staging_mutated
+        self._on_check_completed = on_check_completed
 
     @property
     def lease(self) -> TaskLease:
@@ -1039,7 +1195,23 @@ class ExecutorToolGateway:
         return self._beads_view
 
     def tool_schemas(self) -> list[dict]:
-        return mvp_tool_schemas()
+        return mvp_tool_schemas(match_window_lines=self._lease.match_window_lines)
+
+    def _get_frozen_stage_manifest(self) -> dict[str, dict]:
+        if self._frozen_stage_manifest is not None:
+            return {k: dict(v) for k, v in self._frozen_stage_manifest.items()}
+        if self._beads_view is None:
+            return {}
+        try:
+            task_doc = self._beads_view.get_task(self._lease.task_id)
+        except KeyError:
+            return {}
+        deps = list(task_doc.get("depends_on") or [])
+        if not deps:
+            return {}
+        from host_execution import resolve_frozen_stage_manifest
+
+        return resolve_frozen_stage_manifest(self._lease.run_root, deps)
 
     def _verify_lease_untampered(self) -> None:
         self._lease.verify_integrity()
@@ -1125,6 +1297,16 @@ class ExecutorToolGateway:
             norm_label, target = self._resolve_authorized_input_file(raw_path)
             max_bytes = self._max_input_text_bytes
             source_space = "inputs"
+        elif is_stage_output_path(raw_path):
+            from host_execution import resolve_frozen_stage_file
+
+            _, dep_id, rel_stage, _ = normalize_stage_output_path(raw_path, allow_dir_prefix=False)
+            manifest = self._get_frozen_stage_manifest()
+            norm_label, target, _ = resolve_frozen_stage_file(
+                manifest, dep_id=dep_id, rel_path=rel_stage, view="worker"
+            )
+            max_bytes = self._max_input_text_bytes
+            source_space = "stage_output"
         else:
             norm_label, target = self._resolve_authorized_candidate_read(raw_path)
             max_bytes = max(self._lease.max_write_bytes, self._max_input_text_bytes)
@@ -1206,6 +1388,38 @@ class ExecutorToolGateway:
                         except LeaseViolationError:
                             continue
                         candidates_to_scan.append((can_file, p, self._max_input_text_bytes))
+        elif scope_arg is not None and is_stage_output_path(scope_arg):
+            from host_execution import resolve_frozen_stage_file
+
+            _, dep_id, rel_stage, is_pref = normalize_stage_output_path(scope_arg, allow_dir_prefix=True)
+            manifest = self._get_frozen_stage_manifest()
+            if dep_id not in manifest:
+                raise LeaseViolationError(
+                    f"Search scope /stages/{dep_id}/ is outside authorized frozen upstream dependencies"
+                )
+            entry = manifest[dep_id]
+            dep_out = Path(entry["out_dir"])
+            expected_artifacts = dict(entry.get("out_artifacts") or {})
+            if file_map(dep_out) != expected_artifacts:
+                raise LeaseViolationError(
+                    f"Frozen stage output directory for {dep_id!r} diverged from verified manifest"
+                )
+            if not is_pref and rel_stage:
+                norm_label, target, _ = resolve_frozen_stage_file(
+                    manifest, dep_id=dep_id, rel_path=rel_stage, view="worker"
+                )
+                candidates_to_scan.append((norm_label, target, self._max_input_text_bytes))
+            else:
+                sub_prefix = rel_stage.rstrip("/") + "/" if rel_stage else ""
+                for art_rel in sorted(expected_artifacts):
+                    if Path(art_rel).name == "guards.json" or _has_binary_extension(art_rel):
+                        continue
+                    if sub_prefix and art_rel != rel_stage and not art_rel.startswith(sub_prefix):
+                        continue
+                    norm_label, target, _ = resolve_frozen_stage_file(
+                        manifest, dep_id=dep_id, rel_path=art_rel, view="worker"
+                    )
+                    candidates_to_scan.append((norm_label, target, self._max_input_text_bytes))
         else:
             filter_prefix: str | None = None
             if scope_arg is not None:
@@ -1303,6 +1517,8 @@ class ExecutorToolGateway:
             )
 
         _atomic_write_staged_text(target, args["content"])
+        if self._on_staging_mutated is not None:
+            self._on_staging_mutated(self._lease, norm_path)
         return {
             "path": norm_path,
             "created_in_lease": not in_base_tree,
@@ -1399,6 +1615,8 @@ class ExecutorToolGateway:
             )
 
         _atomic_write_staged_text(target, updated_text)
+        if self._on_staging_mutated is not None:
+            self._on_staging_mutated(self._lease, norm_path)
         return {
             "path": norm_path,
             "edits_applied": len(resolved),
@@ -1419,60 +1637,7 @@ class ExecutorToolGateway:
             "failure_summary": summary,
         }
 
-    def _tool_stage_run_check(self, args: dict) -> dict:
-        if args:
-            raise ValueError(f"stage_run_check takes no arguments; received {sorted(args.keys())}")
-        try:
-            _check_lease_not_stale(self._lease)
-        except LeaseViolationError as exc:
-            return self._fail_patch_submission("STALE_LEASE", str(exc), stage_status="CHECK_FAILED")
-
-        try:
-            _, live_contract_hash = compute_locked_contract_hashes(self._lease.run_root)
-            if live_contract_hash != self._lease.contract_hash:
-                return self._fail_patch_submission(
-                    "CONTRACT_DRIFT",
-                    f"Locked contract hash changed ({self._lease.contract_hash[:16]} -> {live_contract_hash[:16]})",
-                    stage_status="CHECK_FAILED",
-                )
-            live_cand_map = file_map(self._lease.candidate_dir)
-            if live_cand_map != dict(self._lease.base_file_map) or canonical_sha256(live_cand_map) != self._lease.base_tree_hash:
-                return self._fail_patch_submission(
-                    "BASE_TREE_DRIFT",
-                    "Stable candidate/ directory changed since lease creation; rebase/new lease required",
-                    stage_status="CHECK_FAILED",
-                )
-            staged_map = file_map(self._lease.staging_dir)
-        except (LeaseViolationError, ValueError, OSError) as exc:
-            return self._fail_patch_submission("STAGING_INTEGRITY_ERROR", str(exc), stage_status="CHECK_FAILED")
-
-        base_keys = set(self._lease.base_file_map.keys())
-        staged_keys = set(staged_map.keys())
-        deleted = sorted(base_keys - staged_keys)
-        added = sorted(staged_keys - base_keys)
-        if deleted:
-            return self._fail_patch_submission(
-                "UNAUTHORIZED_DELETION",
-                f"Unauthorized deletion of base_tree file(s): {deleted}",
-                stage_status="CHECK_FAILED",
-            )
-        modified = sorted(p for p in (base_keys & staged_keys) if staged_map[p] != self._lease.base_file_map[p])
-        touched = sorted(set(added) | set(modified))
-        if not touched:
-            return self._fail_patch_submission(
-                "EMPTY_PATCH",
-                "No staged additions or modifications found relative to base_tree",
-                stage_status="CHECK_FAILED",
-            )
-        outside_write_set = sorted(set(touched) - set(self._lease.write_set))
-        if outside_write_set:
-            return self._fail_patch_submission(
-                "WRITE_SET_VIOLATION",
-                f"Staged modifications outside lease Write Set: {outside_write_set}",
-                stage_status="CHECK_FAILED",
-            )
-
-        staged_tree_hash = canonical_sha256(staged_map)
+    def _resolve_task_validation_meta(self) -> tuple[list[str] | None, list[str] | None, bool]:
         task_checks: list[str] | None = None
         task_primary_claims: list[str] | None = None
         is_loader_only = False
@@ -1487,88 +1652,40 @@ class ExecutorToolGateway:
                 is_loader_only = len(task_primary_claims) == 0 and bool(task_checks)
             except KeyError:
                 pass
+        return task_checks, task_primary_claims, is_loader_only
 
-        try:
-            t04b_res = validate_and_test_staged_tree(
-                run_root=self._lease.run_root,
-                staging_dir=self._lease.staging_dir,
-                candidate_dir=self._lease.candidate_dir,
-                lease_id=self._lease.lease_id,
-                task_id=self._lease.task_id,
-                base_tree_hash=self._lease.base_tree_hash,
-                staged_tree_hash=staged_tree_hash,
-                diff_sha256=sha256_text(""),
-                contract_hash=self._lease.contract_hash,
-                contract_hashes=self._lease.contract_hashes,
-                plan=dict(self._plan),
-                assets=self._assets,
-                task_checks=task_checks,
-                task_primary_claims=task_primary_claims,
-                is_prerequisite_loader_only=is_loader_only,
-                container_runner=self._container_runner,
-                timeout_seconds=self._test_timeout_seconds,
-                write_report=False,
-                task_owned_files=sorted(self._lease.write_set),
-            )
-        except GuardValidationError as exc:
-            return self._fail_patch_submission(exc.error_code, str(exc), stage_status="CHECK_FAILED")
-        except (ValueError, OSError, RuntimeError) as exc:
-            return self._fail_patch_submission("VALIDATION_OR_TEST_ERROR", str(exc), stage_status="CHECK_FAILED")
-
-        return {
-            "ok": True,
-            "stage_status": "CHECK_PASSED",
-            "promoted": False,
-            "frozen": False,
-            "staged_tree_hash": staged_tree_hash,
-            "out_artifacts": sorted((t04b_res.get("out_artifacts") or {}).keys()),
-            "ready_for_full": t04b_res["ready_for_full"],
-            "log": t04b_res.get("log"),
-            "tail": t04b_res.get("tail", ""),
-        }
-
-    def _tool_submit_stage_patch(self, args: dict) -> dict:
-        forbidden_diff_keys = {"diff", "patch", "unified_diff"} & set(args.keys())
-        if forbidden_diff_keys:
-            raise LeaseViolationError(
-                f"Model-authored Unified Diff ({sorted(forbidden_diff_keys)}) is forbidden; "
-                "host generates Unified Diff exclusively via difflib"
-            )
-        extra = sorted(set(args.keys()) - {"note"})
-        if extra:
-            raise ValueError(f"submit_stage_patch received unexpected arguments: {extra}")
-        if "note" in args and not isinstance(args["note"], str):
-            raise ValueError("note must be a string when provided")
-
+    def _prepare_staged_diff_payload(
+        self, *, fail_stage_status: str = "REJECTED"
+    ) -> tuple[dict | None, dict | None]:
         try:
             _check_lease_not_stale(self._lease)
         except LeaseViolationError as exc:
-            return self._fail_patch_submission("STALE_LEASE", str(exc))
+            return self._fail_patch_submission("STALE_LEASE", str(exc), stage_status=fail_stage_status), None
 
         try:
-            # 1) Verify locked contracts and stable `candidate/` baseline did not drift.
             _, live_contract_hash = compute_locked_contract_hashes(self._lease.run_root)
             if live_contract_hash != self._lease.contract_hash:
                 return self._fail_patch_submission(
                     "CONTRACT_DRIFT",
                     f"Locked contract hash changed ({self._lease.contract_hash[:16]} -> {live_contract_hash[:16]})",
-                )
-
+                    stage_status=fail_stage_status,
+                ), None
             live_cand_map = file_map(self._lease.candidate_dir)
-            if live_cand_map != dict(self._lease.base_file_map) or canonical_sha256(live_cand_map) != self._lease.base_tree_hash:
+            if (
+                live_cand_map != dict(self._lease.base_file_map)
+                or canonical_sha256(live_cand_map) != self._lease.base_tree_hash
+            ):
                 return self._fail_patch_submission(
                     "BASE_TREE_DRIFT",
                     "Stable candidate/ directory changed since lease creation; rebase/new lease required",
-                )
-
-            # 2) Inspect complete staging tree (catching symlinks, deletions, renames, unauthorized writes).
+                    stage_status=fail_stage_status,
+                ), None
             staged_map = file_map(self._lease.staging_dir)
         except (LeaseViolationError, ValueError, OSError) as exc:
-            return self._fail_patch_submission("STAGING_INTEGRITY_ERROR", str(exc))
+            return self._fail_patch_submission("STAGING_INTEGRITY_ERROR", str(exc), stage_status=fail_stage_status), None
 
         base_keys = set(self._lease.base_file_map.keys())
         staged_keys = set(staged_map.keys())
-
         deleted = sorted(base_keys - staged_keys)
         added = sorted(staged_keys - base_keys)
         if deleted:
@@ -1582,11 +1699,13 @@ class ExecutorToolGateway:
                 return self._fail_patch_submission(
                     "UNAUTHORIZED_RENAME",
                     f"Unauthorized file rename(s) in staging: {renamed}",
-                )
+                    stage_status=fail_stage_status,
+                ), None
             return self._fail_patch_submission(
                 "UNAUTHORIZED_DELETION",
                 f"Unauthorized deletion of base_tree file(s): {deleted}",
-            )
+                stage_status=fail_stage_status,
+            ), None
 
         modified = sorted(
             p for p in (base_keys & staged_keys)
@@ -1597,14 +1716,16 @@ class ExecutorToolGateway:
             return self._fail_patch_submission(
                 "EMPTY_PATCH",
                 "No staged additions or modifications found relative to base_tree",
-            )
+                stage_status=fail_stage_status,
+            ), None
 
         outside_write_set = sorted(set(touched) - set(self._lease.write_set))
         if outside_write_set:
             return self._fail_patch_submission(
                 "WRITE_SET_VIOLATION",
                 f"Staged modifications outside lease Write Set: {outside_write_set}",
-            )
+                stage_status=fail_stage_status,
+            ), None
 
         from stage_review import FreezeViolation
 
@@ -1612,10 +1733,8 @@ class ExecutorToolGateway:
             for rel_p in touched:
                 _reject_frozen_mutation(self._lease.run_root, rel_p)
         except FreezeViolation as exc:
-            return self._fail_patch_submission("FROZEN_PATH", str(exc))
+            return self._fail_patch_submission("FROZEN_PATH", str(exc), stage_status=fail_stage_status), None
 
-        # 3) Validate plain-text UTF-8, non-binary, no-symlink, and <= max_write_bytes on all touched files,
-        #    and generate host Unified Diff via `difflib` (audit/review evidence ONLY; never replayed).
         diff_chunks: list[str] = []
         for rel_p in touched:
             try:
@@ -1630,7 +1749,7 @@ class ExecutorToolGateway:
                     label=rel_p,
                 )
             except (LeaseViolationError, ValueError, OSError) as exc:
-                return self._fail_patch_submission("TEXT_OR_SIZE_VIOLATION", str(exc))
+                return self._fail_patch_submission("TEXT_OR_SIZE_VIOLATION", str(exc), stage_status=fail_stage_status), None
 
             if rel_p in self._lease.base_file_map:
                 base_file = self._lease.candidate_dir / rel_p
@@ -1653,11 +1772,107 @@ class ExecutorToolGateway:
             diff_chunks.append(udiff)
 
         full_diff = "\n".join(chunk.rstrip("\n") for chunk in diff_chunks if chunk).rstrip("\n") + "\n"
-        diff_sha256 = sha256_text(full_diff)
-        staged_tree_hash = canonical_sha256(staged_map)
+        return None, {
+            "staged_map": staged_map,
+            "staged_tree_hash": canonical_sha256(staged_map),
+            "added": added,
+            "modified": modified,
+            "touched": touched,
+            "full_diff": full_diff,
+            "diff_sha256": sha256_text(full_diff),
+        }
 
-        # Optional custom host hook (e.g. reserved for T04-C or test injection); runs in addition to,
-        # never instead of, T04-B validation and test execution.
+    def _finish_check_result(self, res: dict) -> dict:
+        if self._on_check_completed is not None:
+            self._on_check_completed(self._lease, res)
+        return res
+
+    def _tool_stage_run_check(self, args: dict) -> dict:
+        if args:
+            raise ValueError(f"stage_run_check takes no arguments; received {sorted(args.keys())}")
+        err_res, payload = self._prepare_staged_diff_payload(fail_stage_status="CHECK_FAILED")
+        if err_res is not None:
+            return self._finish_check_result(err_res)
+        assert payload is not None
+        staged_tree_hash = payload["staged_tree_hash"]
+        diff_sha256 = payload["diff_sha256"]
+        task_checks, task_primary_claims, is_loader_only = self._resolve_task_validation_meta()
+        check_report_name = f"{self._lease.lease_id}.check_report.json"
+
+        try:
+            t04b_res = validate_and_test_staged_tree(
+                run_root=self._lease.run_root,
+                staging_dir=self._lease.staging_dir,
+                candidate_dir=self._lease.candidate_dir,
+                lease_id=self._lease.lease_id,
+                task_id=self._lease.task_id,
+                base_tree_hash=self._lease.base_tree_hash,
+                staged_tree_hash=staged_tree_hash,
+                diff_sha256=diff_sha256,
+                contract_hash=self._lease.contract_hash,
+                contract_hashes=self._lease.contract_hashes,
+                plan=dict(self._plan),
+                assets=self._assets,
+                task_checks=task_checks,
+                task_primary_claims=task_primary_claims,
+                is_prerequisite_loader_only=is_loader_only,
+                container_runner=self._container_runner,
+                timeout_seconds=self._test_timeout_seconds,
+                write_report=True,
+                report_filename=check_report_name,
+                task_owned_files=sorted(self._lease.write_set),
+            )
+        except GuardValidationError as exc:
+            return self._finish_check_result(
+                self._fail_patch_submission(exc.error_code, str(exc), stage_status="CHECK_FAILED")
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            return self._finish_check_result(
+                self._fail_patch_submission("VALIDATION_OR_TEST_ERROR", str(exc), stage_status="CHECK_FAILED")
+            )
+
+        ok_res = {
+            "ok": True,
+            "stage_status": "CHECK_PASSED",
+            "promoted": False,
+            "frozen": False,
+            "staged_tree_hash": staged_tree_hash,
+            "diff_sha256": diff_sha256,
+            "check_report_sha256": t04b_res["test_report_sha256"],
+            "check_report_artifact": check_report_name,
+            "out_dir": t04b_res["out_dir"].relative_to(self._lease.run_root).as_posix(),
+            "out_artifacts": sorted((t04b_res.get("out_artifacts") or {}).keys()),
+            "ready_for_full": t04b_res["ready_for_full"],
+            "log": t04b_res.get("log"),
+            "tail": t04b_res.get("tail", ""),
+        }
+        return self._finish_check_result(ok_res)
+
+    def _tool_submit_stage_patch(self, args: dict) -> dict:
+        forbidden_diff_keys = {"diff", "patch", "unified_diff"} & set(args.keys())
+        if forbidden_diff_keys:
+            raise LeaseViolationError(
+                f"Model-authored Unified Diff ({sorted(forbidden_diff_keys)}) is forbidden; "
+                "host generates Unified Diff exclusively via difflib"
+            )
+        extra = sorted(set(args.keys()) - {"note"})
+        if extra:
+            raise ValueError(f"submit_stage_patch received unexpected arguments: {extra}")
+        if "note" in args and not isinstance(args["note"], str):
+            raise ValueError("note must be a string when provided")
+
+        err_res, payload = self._prepare_staged_diff_payload(fail_stage_status="REJECTED")
+        if err_res is not None:
+            return err_res
+        assert payload is not None
+        staged_map = payload["staged_map"]
+        staged_tree_hash = payload["staged_tree_hash"]
+        added = payload["added"]
+        modified = payload["modified"]
+        touched = payload["touched"]
+        full_diff = payload["full_diff"]
+        diff_sha256 = payload["diff_sha256"]
+
         if self._post_stage_validator is not None:
             try:
                 hook_result = self._post_stage_validator(self._lease, staged_map, full_diff)
@@ -1669,23 +1884,7 @@ class ExecutorToolGateway:
                     str(hook_result.get("detail") or "Post-stage hook rejected patch"),
                 )
 
-        # 4) T04-B deterministic host static guards (`ast.parse`, `check_no_raw_data_io`,
-        #    `check_no_beads_access`, Δ6 anti-batch `record_analysis_check`) + real test execution
-        #    (`bash reproduce.sh check` -> `verify_guards` -> `load_results` -> `ReadyForFull`).
-        task_checks: list[str] | None = None
-        task_primary_claims: list[str] | None = None
-        is_loader_only = False
-        if self._beads_view is not None:
-            try:
-                t_info = self._beads_view.get_task(self._lease.task_id)
-                t_meta = t_info.get("metadata") or {}
-                if "checks" in t_meta:
-                    task_checks = list(t_meta.get("checks") or [])
-                raw_prim = t_meta["primary_claims"] if "primary_claims" in t_meta else t_meta.get("claims", [])
-                task_primary_claims = list(raw_prim or [])
-                is_loader_only = len(task_primary_claims) == 0 and bool(task_checks)
-            except KeyError:
-                pass
+        task_checks, task_primary_claims, is_loader_only = self._resolve_task_validation_meta()
 
         try:
             t04b_res = validate_and_test_staged_tree(
@@ -1736,6 +1935,7 @@ class ExecutorToolGateway:
             "modified_files": modified,
             "touched_file_hashes": {p: staged_map[p] for p in touched},
         }
+        from host_execution import find_superseding_lease_unlocked
         from stage_review import _serial_lock
 
         with _serial_lock(self._lease.run_root):
@@ -1743,6 +1943,14 @@ class ExecutorToolGateway:
                 _check_lease_not_stale(self._lease)
             except LeaseViolationError as exc:
                 return self._fail_patch_submission("STALE_LEASE", str(exc))
+            superseding = find_superseding_lease_unlocked(
+                self._lease.run_root, self._lease.task_id, self._lease.lease_id
+            )
+            if superseding is not None:
+                return self._fail_patch_submission(
+                    "ATTEMPT_LEASE_SUPERSEDED",
+                    f"Active host_state attempt belongs to {superseding!r}, not {self._lease.lease_id!r}",
+                )
             _atomic_write_staged_text(diff_artifact, full_diff)
             atomic_json(submission_artifact, submission_record)
 
@@ -1764,6 +1972,178 @@ class ExecutorToolGateway:
             "touched_file_hashes": {p: staged_map[p] for p in touched},
         }
 
+    def submit_verified_checked_attempt(
+        self,
+        *,
+        expected_staged_tree_hash: str,
+        expected_check_report_sha256: str,
+        expected_diff_sha256: str,
+        actor: str = "host",
+    ) -> dict:
+        """Host-only zero-worker-turn submission reusing an exact verified `CHECKED` check report.
+
+        Acquires `_serial_lock` across host_state verification, tree/report hash binding checks,
+        and atomic submission evidence writes so concurrent edits/demotions cannot race past checks.
+        """
+        if not isinstance(actor, str) or actor.strip().lower() != "host":
+            raise LeaseViolationError(f"Actor {actor!r} cannot invoke submit_verified_checked_attempt; host only")
+
+        from host_execution import _load_or_migrate_host_state_unlocked
+        from stage_review import _serial_lock
+
+        leases_dir = self._lease.lease_record_path.parent
+        check_report_path = leases_dir / f"{self._lease.lease_id}.check_report.json"
+        diff_artifact = leases_dir / f"{self._lease.lease_id}.diff"
+        test_report_artifact = leases_dir / f"{self._lease.lease_id}.test_report.json"
+        submission_artifact = leases_dir / f"{self._lease.lease_id}.submission.json"
+
+        with _serial_lock(self._lease.run_root):
+            self._verify_lease_untampered()
+            try:
+                _check_lease_not_stale(self._lease)
+            except LeaseViolationError as exc:
+                return self._fail_patch_submission("STALE_LEASE", str(exc))
+
+            # Re-read authoritative host_state under `_serial_lock` before checking tree/report bindings.
+            try:
+                host_state, _ = _load_or_migrate_host_state_unlocked(self._lease.run_root)
+            except (ValueError, OSError) as exc:
+                return self._fail_patch_submission("ATTEMPT_NOT_CHECKED", f"Failed to read host_state: {exc}")
+            cur_att = (host_state.get("attempts") or {}).get(self._lease.task_id)
+            if not isinstance(cur_att, dict) or cur_att.get("lease_id") != self._lease.lease_id:
+                return self._fail_patch_submission(
+                    "ATTEMPT_LEASE_SUPERSEDED",
+                    f"Active host_state attempt for {self._lease.task_id!r} no longer matches lease {self._lease.lease_id!r}",
+                )
+            if cur_att.get("status") != "CHECKED":
+                return self._fail_patch_submission(
+                    "ATTEMPT_NOT_CHECKED",
+                    f"Attempt for {self._lease.task_id!r} is {cur_att.get('status')!r}, not CHECKED",
+                )
+            if (
+                cur_att.get("checked_tree_hash") != expected_staged_tree_hash
+                or cur_att.get("checked_report_sha256") != expected_check_report_sha256
+                or cur_att.get("checked_diff_sha256") != expected_diff_sha256
+            ):
+                return self._fail_patch_submission(
+                    "CHECK_BINDING_MISMATCH",
+                    "host_state CHECKED binding hashes diverged from requested submission",
+                )
+
+            err_res, payload = self._prepare_staged_diff_payload(fail_stage_status="REJECTED")
+            if err_res is not None:
+                return err_res
+            assert payload is not None
+            staged_map = payload["staged_map"]
+            staged_tree_hash = payload["staged_tree_hash"]
+            added = payload["added"]
+            modified = payload["modified"]
+            touched = payload["touched"]
+            full_diff = payload["full_diff"]
+            diff_sha256 = payload["diff_sha256"]
+
+            if staged_tree_hash != expected_staged_tree_hash or diff_sha256 != expected_diff_sha256:
+                return self._fail_patch_submission(
+                    "CHECK_BINDING_MISMATCH",
+                    "Staged tree or generated diff diverged from verified CHECKED attempt",
+                )
+
+            if not check_report_path.is_file() or check_report_path.is_symlink():
+                return self._fail_patch_submission(
+                    "CHECK_BINDING_MISMATCH",
+                    f"Verified check report missing: {check_report_path.name}",
+                )
+            if sha256_file(check_report_path) != expected_check_report_sha256:
+                return self._fail_patch_submission(
+                    "CHECK_BINDING_MISMATCH",
+                    "Check report sha256 mismatch against CHECKED attempt binding",
+                )
+
+            try:
+                check_doc = read_json(check_report_path)
+                if (
+                    check_doc.get("lease_id") != self._lease.lease_id
+                    or check_doc.get("task_id") != self._lease.task_id
+                    or check_doc.get("base_tree_hash") != self._lease.base_tree_hash
+                    or check_doc.get("staged_tree_hash") != expected_staged_tree_hash
+                    or check_doc.get("diff_sha256") != expected_diff_sha256
+                    or check_doc.get("contract_hash") != self._lease.contract_hash
+                ):
+                    return self._fail_patch_submission(
+                        "CHECK_BINDING_MISMATCH",
+                        "Check report metadata does not match active lease hashes",
+                    )
+                _, live_slices_hash = compute_task_contract_slices_hash(
+                    self._lease.run_root, self._lease.task_id, self._lease.contract_hashes
+                )
+                if live_slices_hash != check_doc.get("contract_slices_sha256"):
+                    return self._fail_patch_submission(
+                        "CHECK_BINDING_MISMATCH",
+                        "contract_slices_sha256 changed since last stage_run_check",
+                    )
+                execution = check_doc.get("execution") or {}
+                out_dir = self._lease.run_root / str(execution.get("out_dir") or "")
+                _assert_no_symlink_chain(self._lease.run_root, out_dir)
+                live_out_map = file_map(out_dir)
+                if (
+                    live_out_map != execution.get("out_artifacts")
+                    or canonical_sha256(live_out_map) != execution.get("out_tree_hash")
+                ):
+                    return self._fail_patch_submission(
+                        "CHECK_BINDING_MISMATCH",
+                        "Check output directory artifacts diverged from verified check report",
+                    )
+                check_report_text = check_report_path.read_text(encoding="utf-8")
+            except (LeaseViolationError, ValueError, OSError) as exc:
+                return self._fail_patch_submission("CHECK_BINDING_MISMATCH", str(exc))
+
+            submission_record = {
+                "lease_id": self._lease.lease_id,
+                "task_id": self._lease.task_id,
+                "stage_status": "VALIDATED_AWAITING_REVIEW",
+                "promoted": False,
+                "frozen": False,
+                "pending_gates": ["T04-C:review_and_promotion"],
+                "base_tree_hash": self._lease.base_tree_hash,
+                "staged_tree_hash": staged_tree_hash,
+                "contract_hash": self._lease.contract_hash,
+                "contract_slices_sha256": check_doc["contract_slices_sha256"],
+                "diff_sha256": diff_sha256,
+                "diff_artifact": diff_artifact.name,
+                "test_report_sha256": expected_check_report_sha256,
+                "test_report_artifact": test_report_artifact.name,
+                "ready_for_full": check_doc["ready_for_full"],
+                "added_files": added,
+                "modified_files": modified,
+                "touched_file_hashes": {p: staged_map[p] for p in touched},
+            }
+            _atomic_write_staged_text(diff_artifact, full_diff)
+            _atomic_write_staged_text(test_report_artifact, check_report_text)
+            atomic_json(submission_artifact, submission_record)
+            try:
+                verify_submission_evidence_hashes(submission_artifact)
+            except (ValueError, FileNotFoundError, OSError, LeaseViolationError) as exc:
+                submission_artifact.unlink(missing_ok=True)
+                return self._fail_patch_submission("CHECK_BINDING_MISMATCH", str(exc))
+
+        return {
+            "ok": True,
+            "stage_status": "VALIDATED_AWAITING_REVIEW",
+            "promoted": False,
+            "frozen": False,
+            "pending_gates": ["T04-C:review_and_promotion"],
+            "base_tree_hash": self._lease.base_tree_hash,
+            "staged_tree_hash": staged_tree_hash,
+            "contract_hash": self._lease.contract_hash,
+            "contract_slices_sha256": check_doc["contract_slices_sha256"],
+            "diff_sha256": diff_sha256,
+            "test_report_sha256": expected_check_report_sha256,
+            "ready_for_full": check_doc["ready_for_full"],
+            "added_files": added,
+            "modified_files": modified,
+            "touched_file_hashes": {p: staged_map[p] for p in touched},
+        }
+
 
 def prepare_scheduled_task_session(
     run_root: Path | str,
@@ -1777,15 +2157,20 @@ def prepare_scheduled_task_session(
     slice_specs: Sequence[dict | tuple[str, str]] | None = None,
     assets: Mapping[str, Path | str] | None = None,
     max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
+    match_window_lines: int = DEFAULT_MATCH_WINDOW_LINES,
     container_runner: Callable[..., dict] | None = None,
     primitives_path: Path | str | None = None,
     spec_path: Path | str | None = None,
+    resume_lease: TaskLease | None = None,
+    frozen_stage_manifest: Mapping[str, Mapping[str, object]] | None = None,
+    on_staging_mutated: Callable[[TaskLease, str], None] | None = None,
+    on_check_completed: Callable[[TaskLease, dict], None] | None = None,
 ) -> dict:
     """Host orchestration entry point wiring T03 (`beads_host` + `prompt_assembler`) to T04-A.
 
     - Verifies `task_id` is ready in Beads and transitions it to `in_progress` on the host
       (never exposes `HostBeadsStore` to the returned executor gateway; only `BeadsReadOnlyView`).
-    - Mints an immutable `TaskLease` from `task.metadata.owned_files` (`Write Set`) + `read_set`.
+    - Mints (or resumes a verified non-stale) `TaskLease` from `task.metadata.owned_files` (`Write Set`) + `read_set`.
     - Assembles `[Stage Header + Verbatim Contract Slices + Tail Instruction]` using narrow
       selectors and returns `{lease, gateway, prompt, tools, beads_view}` without starting
       any container or reproduction run.
@@ -1821,10 +2206,6 @@ def prepare_scheduled_task_session(
         meta = current.get("metadata") or {}
         owned_files = list(meta.get("owned_files") or [])
         raw_slices = list(slice_specs if slice_specs is not None else (meta.get("contract_slices") or []))
-        # Beads stores metadata as JSON, so `(source, selector)` tuples come back as 2-element lists.
-        # Restore the tuple shape here (host-side, before assembly) instead of loosening T03's
-        # accepted `_normalize_slice_spec` shape check. Anything else passes through unchanged
-        # and is still validated by the assembler.
         effective_slices = [
             tuple(item)
             if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item)
@@ -1834,19 +2215,32 @@ def prepare_scheduled_task_session(
         if not effective_slices:
             raise ValueError(f"Task {clean_task_id!r} requires at least one narrow contract slice specification")
 
-        lease = _create_task_lease_unlocked(
-            resolved_root,
-            clean_task_id=clean_task_id,
-            write_set=owned_files,
-            read_set=read_set,
-            allow_overwrite=allow_overwrite,
-            max_write_bytes=max_write_bytes,
-        )
+        if resume_lease is not None:
+            if not isinstance(resume_lease, TaskLease):
+                raise LeaseViolationError("resume_lease must be a host-loaded TaskLease")
+            if resume_lease.task_id != clean_task_id or resume_lease.run_root != resolved_root:
+                raise LeaseViolationError("resume_lease does not match target task or run_root")
+            _check_lease_not_stale(resume_lease)
+            resume_lease.verify_integrity()
+            lease = resume_lease
+        else:
+            lease = _create_task_lease_unlocked(
+                resolved_root,
+                clean_task_id=clean_task_id,
+                write_set=owned_files,
+                read_set=read_set,
+                allow_overwrite=allow_overwrite,
+                max_write_bytes=max_write_bytes,
+                match_window_lines=match_window_lines,
+            )
     gateway = ExecutorToolGateway(
         lease,
         assets=assets,
         beads_view=ro_view,
         container_runner=container_runner,
+        frozen_stage_manifest=frozen_stage_manifest,
+        on_staging_mutated=on_staging_mutated,
+        on_check_completed=on_check_completed,
     )
     assembled = assemble_prompt(
         lease.run_root,
