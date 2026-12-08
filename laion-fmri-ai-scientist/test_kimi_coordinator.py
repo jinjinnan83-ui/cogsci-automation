@@ -775,6 +775,644 @@ class KimiCoordinatorTests(unittest.TestCase):
             self.assertEqual(res["exit_code"], 0, res.get("tail", ""))
             self.assertIn("0.03125", (clean_out / "results.csv").read_text(encoding="utf-8"))
 
+    def test_orphaned_in_progress_task_recovery_and_installed_journal_preservation(self):
+        from repo_contract import atomic_json, lock_repo_contract, read_json
+        from stage_review import resume_staged_transactions
+        from task_staging import prepare_scheduled_task_session
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "root_task",
+                            "kind": "final_pipeline",
+                            "title": "Root pipeline",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        }
+                    ]
+                },
+            )
+            session = prepare_scheduled_task_session(
+                root,
+                beads_store=store,
+                task_id="root_task",
+                objective="Orphaned worker session",
+                dynamic_instruction="Crash before submission",
+                read_set=[],
+                assets={},
+            )
+            lease_id = session["lease"].lease_id
+            self.assertEqual(store.read_only_view().get_task("root_task")["status"], "in_progress")
+
+            pending = resume_staged_transactions(root, store)
+            self.assertEqual(pending, [])
+            self.assertEqual(store.read_only_view().get_task("root_task")["status"], "open")
+            self.assertIn("root_task", [t["id"] for t in store.read_only_view().ready_tasks()])
+            lease_doc = read_json(root / "execution" / "leases" / f"{lease_id}.json")
+            self.assertTrue(lease_doc.get("stale"))
+            self.assertEqual(lease_doc.get("stale_reason"), "orphaned_in_progress_recovery")
+
+            split_res = store.split_task(
+                plan,
+                "root_task",
+                [
+                    {
+                        "id": "prep_step",
+                        "kind": "artifact_stage",
+                        "stage_dir": "stages/prep_step",
+                        "title": "Prep",
+                        "claims": [],
+                        "checks": [],
+                        "depends_on": [],
+                        "owned_files": ["stages/prep_step/reproduce.sh", "stages/prep_step/prep.py"],
+                        "contract_slices": [("plan", "claim:c1")],
+                    },
+                    {
+                        "id": "final_eval",
+                        "kind": "final_pipeline",
+                        "title": "Final",
+                        "claims": ["c1"],
+                        "checks": [],
+                        "depends_on": ["prep_step"],
+                        "owned_files": ["reproduce.sh", "analysis.py"],
+                        "contract_slices": [("plan", "claim:c1")],
+                    },
+                ],
+                handoff_task_ids=["final_eval"],
+                reason="Split recovered root task",
+                actor="host",
+            )
+            self.assertTrue(split_res["ok"])
+
+            prep_session = prepare_scheduled_task_session(
+                root,
+                beads_store=store,
+                task_id="prep_step",
+                objective="Prep with installed journal",
+                dynamic_instruction="Simulate installed awaiting review",
+                read_set=[],
+                assets={},
+            )
+            prep_lease = prep_session["lease"].lease_id
+            (root / "candidate" / "stages" / "prep_step").mkdir(parents=True, exist_ok=True)
+            (root / "candidate" / "stages" / "prep_step" / "reproduce.sh").write_text("true\n", encoding="utf-8")
+            (root / "candidate" / "stages" / "prep_step" / "prep.py").write_text("X = 1\n", encoding="utf-8")
+            from stage_review import _paths_for, _tree_hash
+
+            tree_hash = _tree_hash(root / "candidate")
+            incoming, backup = _paths_for(root / "candidate", prep_lease)
+            atomic_json(
+                root / "execution" / "promotion" / f"{prep_lease}.txn.json",
+                {
+                    "lease_id": prep_lease,
+                    "task_id": "prep_step",
+                    "state": "installed",
+                    "candidate_dir": str(root / "candidate"),
+                    "incoming_dir": str(incoming),
+                    "backup_dir": str(backup),
+                    "expected_tree_hash": tree_hash,
+                    "previous_tree_hash": tree_hash,
+                },
+            )
+            pending_installed = resume_staged_transactions(root, store)
+            self.assertEqual(pending_installed, [prep_lease])
+            self.assertEqual(store.read_only_view().get_task("prep_step")["status"], "in_progress")
+
+    def test_merge_guards_strips_upstream_checks_and_statistical_events(self):
+        from reproduce_agent import merge_guards_files, verify_guards, verify_statistical_events
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            up = root / "upstream"
+            out = root / "final_out"
+            up.mkdir()
+            out.mkdir()
+            (up / "guards.json").write_text(
+                json.dumps(
+                    {
+                        "called": ["load_metadata", "analysis_check", "exact_sign_flip", "holm_adjust", "predict_roi"],
+                        "protocols_used": ["main"],
+                        "checks": {
+                            "load_metadata": {"n": 5},
+                            "analysis_check": {"check": "chk_a", "passed": True},
+                            "exact_sign_flip": {"n": 5, "alternative": "greater"},
+                        },
+                        "events": {
+                            "predict_roi": [{"roi": "FFA1"}],
+                            "analysis_check": [{"check": "chk_a", "passed": True}],
+                            "exact_sign_flip": [{"n": 5, "alternative": "greater", "p_exact": 0.03125}],
+                            "holm_adjust": [{"family_size": 2}],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            merge_guards_files([up], out)
+            merged = json.loads((out / "guards.json").read_text(encoding="utf-8"))
+            self.assertEqual(merged["protocols_used"], ["main"])
+            self.assertIn("load_metadata", merged["called"])
+            self.assertNotIn("analysis_check", merged["called"])
+            self.assertNotIn("exact_sign_flip", merged["called"])
+            self.assertEqual(list(merged["events"].keys()), ["predict_roi"])
+            self.assertEqual(merged["upstream_provenance"]["protocols_used"], ["main"])
+
+            plan = {
+                "response_source": "both",
+                "protocol": "main",
+                "rois": ["FFA1"],
+                "checks": ["chk_a"],
+                "statistics": [{"test": "exact_sign_flip", "n": 5, "alternative": "greater"}],
+            }
+            with self.assertRaisesRegex(ValueError, "Missing planned analysis checks"):
+                verify_guards(out / "guards.json", plan, full=True)
+            with self.assertRaisesRegex(ValueError, "exact_sign_flip"):
+                verify_statistical_events(out / "guards.json", plan)
+
+    def test_finish_execution_halts_trailing_tool_calls_and_rechecks_invariants(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+
+            def container(code, output, shards, mode, *, read_only, fit_output=None, stage_outputs=None):
+                fname = "smoke.csv" if mode == "check" else "results.csv"
+                (output / fname).write_text("claim_id,metric,value\nc1,r_main,1.0\n", encoding="utf-8")
+                (output / "guards.json").write_text('{"called":[],"protocols_used":[],"events":{}}', encoding="utf-8")
+                return {"exit_code": 0}
+
+            coord_step = {"n": 0}
+            seen_coord_results: list[list[dict]] = []
+
+            def model(client, messages, **kwargs):
+                if client is run.kimi and _is_review_call(messages):
+                    return _auto_pass_review(client, messages)
+                if client is run.kimi:
+                    for msg in messages:
+                        if msg.get("role") == "tool":
+                            seen_coord_results.append(json.loads(msg["content"]))
+                    n = coord_step["n"]
+                    coord_step["n"] += 1
+                    if n == 0:
+                        return _tool_call(
+                            "c0",
+                            "propose_task_graph",
+                            {
+                                "rationale": "Single stage",
+                                "tasks": [
+                                    {
+                                        "id": "final_only",
+                                        "kind": "final_pipeline",
+                                        "title": "Final",
+                                        "depends_on": [],
+                                        "owned_files": ["reproduce.sh", "analysis.py"],
+                                    }
+                                ],
+                            },
+                        )
+                    if n == 1:
+                        return _tool_call("c1", "dispatch_coder", {"task_id": "final_only", "brief": "Implement"})
+                    if n == 2:
+                        return _tool_call("c2", "run_full_pipeline", {})
+                    return {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "c3_finish",
+                                "type": "function",
+                                "function": {"name": "finish_execution", "arguments": json.dumps({"summary": "Done"})},
+                            },
+                            {
+                                "id": "c3_inv",
+                                "type": "function",
+                                "function": {
+                                    "name": "invalidate_task",
+                                    "arguments": json.dumps({"task_id": "final_only", "reason": "sabotage"}),
+                                },
+                            },
+                        ],
+                    }
+
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "w0",
+                            "type": "function",
+                            "function": {"name": "stage_write_file", "arguments": json.dumps({"path": "reproduce.sh", "content": "python analysis.py \"$1\"\n"})},
+                        },
+                        {
+                            "id": "w1",
+                            "type": "function",
+                            "function": {"name": "stage_write_file", "arguments": json.dumps({"path": "analysis.py", "content": "print('ok')\n"})},
+                        },
+                        {"id": "w2", "type": "function", "function": {"name": "submit_stage_patch", "arguments": "{}"}},
+                    ],
+                }
+
+            run.run_container = container
+            run.model = model
+            execute_stages(run, plan)
+
+            import kimi_coordinator
+
+            store = open_host_beads(root)
+            self.assertEqual(store.read_only_view().get_task("final_only")["status"], "frozen")
+            self.assertTrue((root / "execution.done.json").is_file())
+            cstate = json.loads(
+                (root / "execution" / kimi_coordinator.COORDINATOR_STATE_FILENAME).read_text(encoding="utf-8")
+            )
+            last_results = [json.loads(r["content"]) for r in cstate["working_turns"][-1]["results"]]
+            self.assertTrue(last_results[0]["ok"])
+            self.assertTrue(last_results[1].get("skipped"))
+
+            # Now test exit-time invariant recheck refusing premature exit if execution.done.json disappears.
+            (root / "execution.done.json").unlink(missing_ok=True)
+            orig_verify = kimi_coordinator._verify_final_frozen_invariants
+            calls_verify = {"count": 0}
+            exit_coord_step = {"n": 0}
+
+            def flaky_verify(r, st, done_p, repair_n):
+                calls_verify["count"] += 1
+                if calls_verify["count"] == 2:
+                    done_p.unlink(missing_ok=True)
+                return orig_verify(r, st, done_p, repair_n)
+
+            def model_recheck(client, messages, **kwargs):
+                n = exit_coord_step["n"]
+                exit_coord_step["n"] += 1
+                if n == 0:
+                    return _tool_call("f0", "run_full_pipeline", {})
+                if n == 1:
+                    return _tool_call("f1", "finish_execution", {"summary": "Attempt 1"})
+                if n == 2:
+                    self.assertIn("Final frozen invariant check failed", messages[-1]["content"])
+                    return _tool_call("f2", "run_full_pipeline", {})
+                return _tool_call("f3", "finish_execution", {"summary": "Attempt 2"})
+
+            run.model = model_recheck
+            with patch.object(kimi_coordinator, "_verify_final_frozen_invariants", side_effect=flaky_verify):
+                kimi_coordinator.run_kimi_coordinator(run, plan)
+            self.assertEqual(exit_coord_step["n"], 4)
+            self.assertTrue((root / "execution.done.json").is_file())
+
+    def test_split_task_crash_recovery_via_pending_split_journal(self):
+        from unittest.mock import patch
+        import beads_host
+        from repo_contract import atomic_json, lock_repo_contract
+        from stage_review import resume_staged_transactions
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "big_final",
+                            "kind": "final_pipeline",
+                            "title": "Big final",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["reproduce.sh", "analysis.py", "legacy_parent_only.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        }
+                    ]
+                },
+            )
+            (root / "candidate" / "legacy_parent_only.py").write_text("OLD = 1\n", encoding="utf-8")
+            atomic_json(root / "execution.done.json", {"code": {"legacy_parent_only.py": "deadbeef"}})
+
+            with patch.object(beads_host, "finalize_pending_split", side_effect=RuntimeError("simulated crash after sqlite commit")):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                    store.split_task(
+                        plan,
+                        "big_final",
+                        [
+                            {
+                                "id": "prep_u",
+                                "kind": "artifact_stage",
+                                "stage_dir": "stages/prep_u",
+                                "title": "Prep",
+                                "claims": [],
+                                "checks": [],
+                                "depends_on": [],
+                                "owned_files": ["stages/prep_u/reproduce.sh", "stages/prep_u/prep.py"],
+                                "contract_slices": [("plan", "claim:c1")],
+                            },
+                            {
+                                "id": "final_s",
+                                "kind": "final_pipeline",
+                                "title": "Final",
+                                "claims": ["c1"],
+                                "checks": [],
+                                "depends_on": ["prep_u"],
+                                "owned_files": ["reproduce.sh", "analysis.py"],
+                                "contract_slices": [("plan", "claim:c1")],
+                            },
+                        ],
+                        handoff_task_ids=["final_s"],
+                        reason="Crash recovery split test",
+                        actor="host",
+                    )
+
+            self.assertTrue((root / "execution" / beads_host.PENDING_SPLIT_FILENAME).is_file())
+            self.assertTrue((root / "candidate" / "legacy_parent_only.py").is_file())
+            self.assertFalse((root / "execution" / TASK_GRAPH_REVISIONS_FILENAME).exists())
+
+            resume_staged_transactions(root, store)
+            resume_staged_transactions(root, store)  # idempotent on second call
+
+            self.assertFalse((root / "execution" / beads_host.PENDING_SPLIT_FILENAME).exists())
+            self.assertFalse((root / "candidate" / "legacy_parent_only.py").exists())
+            self.assertFalse((root / "execution.done.json").exists())
+            rev_lines = (root / "execution" / TASK_GRAPH_REVISIONS_FILENAME).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(rev_lines), 1)
+
+    def test_multistage_source_budget_omits_upstream_overflow_and_rejects_oversized_owned(self):
+        from repo_contract import canonical_sha256, lock_repo_contract
+        from stage_review import build_stage_review_packet
+        from stage_validation import GuardValidationError, validate_and_test_staged_tree
+        from task_staging import prepare_scheduled_task_session
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+
+            (root / "candidate" / "stages" / "prep").mkdir(parents=True)
+            (root / "candidate" / "stages" / "prep" / "reproduce.sh").write_text("true\n", encoding="utf-8")
+            (root / "candidate" / "stages" / "prep" / "big.py").write_text("# " + ("U" * 205_000) + "\n", encoding="utf-8")
+
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "prep",
+                            "kind": "artifact_stage",
+                            "stage_dir": "stages/prep",
+                            "title": "Prep",
+                            "claims": [],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["stages/prep/reproduce.sh", "stages/prep/big.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        },
+                        {
+                            "id": "final_task",
+                            "kind": "final_pipeline",
+                            "title": "Final",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": ["prep"],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        },
+                    ]
+                },
+            )
+            store.transition_task("prep", "in_progress", actor="host")
+            store.transition_task("prep", "frozen", actor="host")
+
+            def container(code, output, shards, mode, *, read_only):
+                (output / "smoke.csv").write_text("claim_id,metric,value\nc1,r_main,1.0\n", encoding="utf-8")
+                (output / "guards.json").write_text('{"called":[],"protocols_used":[],"events":{}}', encoding="utf-8")
+                return {"exit_code": 0}
+
+            session = prepare_scheduled_task_session(
+                root,
+                beads_store=store,
+                task_id="final_task",
+                objective="Test source budget",
+                dynamic_instruction="Stay under owned budget",
+                read_set=[],
+                assets={},
+                container_runner=container,
+                max_write_bytes=300_000,
+            )
+            gw = session["gateway"]
+            gw.dispatch("stage_write_file", {"path": "reproduce.sh", "content": "python analysis.py \"$1\"\n"})
+            gw.dispatch("stage_write_file", {"path": "analysis.py", "content": "# " + ("F" * 50_000) + "\n"})
+            sub = gw.dispatch("submit_stage_patch", {})
+            self.assertTrue(sub["ok"], sub.get("failure_summary"))
+            packet = build_stage_review_packet(root, session["lease"].lease_id)
+            self.assertIn("analysis.py", packet["frozen_source"])
+            self.assertIn("stages/prep/big.py", packet.get("omitted_frozen_sources", {}))
+
+            # Owned files themselves > 240 KB must fail early in validate_and_test_staged_tree.
+            gw.dispatch("stage_write_file", {"path": "analysis.py", "content": "# " + ("X" * 245_000) + "\n"})
+            staged_files = {
+                p.relative_to(session["lease"].staging_dir).as_posix(): sha256_file(p)
+                for p in session["lease"].staging_dir.rglob("*")
+                if p.is_file()
+            }
+            with self.assertRaises(GuardValidationError) as ctx:
+                validate_and_test_staged_tree(
+                    run_root=root,
+                    staging_dir=session["lease"].staging_dir,
+                    candidate_dir=root / "candidate",
+                    lease_id=session["lease"].lease_id,
+                    task_id="final_task",
+                    base_tree_hash=session["lease"].base_tree_hash,
+                    staged_tree_hash=canonical_sha256(staged_files),
+                    diff_sha256="0" * 64,
+                    contract_hash=session["lease"].contract_hash,
+                    contract_hashes=session["lease"].contract_hashes,
+                    plan=plan,
+                    assets={},
+                    task_checks=[],
+                    task_primary_claims=["c1"],
+                    container_runner=container,
+                    write_report=False,
+                    task_owned_files=["reproduce.sh", "analysis.py"],
+                )
+            self.assertEqual(ctx.exception.error_code, "SOURCE_TOO_LARGE")
+
+    def test_dispatch_coder_clamps_max_turns_to_worker_turns(self):
+        from unittest.mock import patch
+        import kimi_coordinator
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root, worker_turns=5)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            observed_limits: list[int] = []
+            coord_step = {"n": 0}
+
+            def fake_implement_task(r, store, pl, issue, brief, **kwargs):
+                observed_limits.append(kwargs["max_turns"])
+                return {"status": "turn_limit_reached", "task_id": issue["id"], "turns_used": kwargs["max_turns"]}
+
+            def model(client, messages, **kwargs):
+                n = coord_step["n"]
+                coord_step["n"] += 1
+                if n == 0:
+                    return _tool_call(
+                        "c0",
+                        "propose_task_graph",
+                        {
+                            "rationale": "Single",
+                            "tasks": [
+                                {
+                                    "id": "final_only",
+                                    "kind": "final_pipeline",
+                                    "title": "Final",
+                                    "depends_on": [],
+                                    "owned_files": ["reproduce.sh", "analysis.py"],
+                                }
+                            ],
+                        },
+                    )
+                if n == 1:
+                    return _tool_call(
+                        "c1",
+                        "dispatch_coder",
+                        {"task_id": "final_only", "brief": "Go", "max_turns": 20},
+                    )
+                raise StopIteration("stop after clamp check")
+
+            run.model = model
+            with patch.object(kimi_coordinator, "implement_task", side_effect=fake_implement_task):
+                with self.assertRaises(StopIteration):
+                    execute_stages(run, plan)
+            self.assertEqual(observed_limits, [5])
+
+    def test_worker_propagates_failure_summary_into_last_check(self):
+        from repo_contract import lock_repo_contract
+        from staged_execution import implement_task
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root, worker_turns=4)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "final_only",
+                            "kind": "final_pipeline",
+                            "title": "Final",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        }
+                    ]
+                },
+            )
+            step = {"n": 0}
+
+            def model(client, messages, **kwargs):
+                n = step["n"]
+                step["n"] += 1
+                if n == 0:
+                    return _tool_call(
+                        "w0",
+                        "stage_write_file",
+                        {"path": "analysis.py", "content": "import h5py\n"},
+                    )
+                if n == 1:
+                    return _tool_call("w1", "stage_run_check", {})
+                return _tool_call(
+                    "w2",
+                    "report_blocker",
+                    {"blocker_type": "check_failed", "reason": "RAW_DATA_IO_FORBIDDEN"},
+                )
+
+            run.model = model
+            res = implement_task(
+                run,
+                store,
+                plan,
+                store.read_only_view().get_task("final_only"),
+                "Check failure_summary propagation",
+                allow_report_blocker=True,
+                raise_on_failure=False,
+            )
+            self.assertEqual(res["status"], "blocked")
+            self.assertIn("RAW_DATA_IO_FORBIDDEN", res["last_check"]["failure_summary"])
+            self.assertIn("RAW_DATA_IO_FORBIDDEN", res["last_check"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

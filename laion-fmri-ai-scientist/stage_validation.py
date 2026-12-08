@@ -605,10 +605,106 @@ def _audit_scope_statements(
                     _audit_call(node)
 
 
+_PROTECTED_LAION_ENV_VARS = frozenset({
+    "LAION_STAGES_DIR",
+    "LAION_FIT_DIR",
+    "LAION_OUT_DIR",
+    "LAION_SHARDS_DIR",
+    "LAION_GUARDS_PATH",
+    "LAION_DATA_ROOT",
+})
+
+
+def _is_protected_env_key(expr: ast.AST) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        if expr.value in _PROTECTED_LAION_ENV_VARS or expr.value.startswith("LAION_"):
+            return expr.value
+    return None
+
+
+def _is_environ_ref(expr: ast.AST, *, os_aliases: set[str], environ_aliases: set[str]) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in environ_aliases:
+        return True
+    if isinstance(expr, ast.Attribute) and expr.attr == "environ":
+        if isinstance(expr.value, ast.Name) and expr.value.id in os_aliases:
+            return True
+    return False
+
+
+def _audit_env_tampering(
+    tree: ast.AST,
+    *,
+    rel: str,
+    os_aliases: set[str],
+    environ_aliases: set[str],
+) -> None:
+    for node in ast.walk(tree):
+        targets: list[ast.AST] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
+        elif isinstance(node, ast.Delete):
+            targets = list(node.targets)
+        for tgt in targets:
+            if isinstance(tgt, ast.Subscript) and _is_environ_ref(
+                tgt.value, os_aliases=os_aliases, environ_aliases=environ_aliases
+            ):
+                key = _is_protected_env_key(tgt.slice)
+                if key is not None:
+                    raise GuardValidationError(
+                        "ENV_TAMPER_FORBIDDEN",
+                        f"{rel} mutates protected environment variable {key!r}",
+                    )
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in os_aliases
+                and node.func.attr in {"putenv", "unsetenv"}
+                and node.args
+            ):
+                key = _is_protected_env_key(node.args[0])
+                if key is not None:
+                    raise GuardValidationError(
+                        "ENV_TAMPER_FORBIDDEN",
+                        f"{rel} calls {node.func.value.id}.{node.func.attr}({key!r})",
+                    )
+            if isinstance(node.func, ast.Attribute) and _is_environ_ref(
+                node.func.value, os_aliases=os_aliases, environ_aliases=environ_aliases
+            ):
+                if node.func.attr in {"update", "setdefault", "pop"}:
+                    for kw in node.keywords:
+                        if kw.arg and (kw.arg in _PROTECTED_LAION_ENV_VARS or kw.arg.startswith("LAION_")):
+                            raise GuardValidationError(
+                                "ENV_TAMPER_FORBIDDEN",
+                                f"{rel} mutates protected environment variable {kw.arg!r} via environ.{node.func.attr}",
+                            )
+                    if node.args:
+                        arg0 = node.args[0]
+                        if node.func.attr in {"setdefault", "pop"}:
+                            key = _is_protected_env_key(arg0)
+                            if key is not None:
+                                raise GuardValidationError(
+                                    "ENV_TAMPER_FORBIDDEN",
+                                    f"{rel} mutates protected environment variable {key!r} via environ.{node.func.attr}",
+                                )
+                        elif node.func.attr == "update" and isinstance(arg0, ast.Dict):
+                            for k in arg0.keys:
+                                if k is not None:
+                                    key = _is_protected_env_key(k)
+                                    if key is not None:
+                                        raise GuardValidationError(
+                                            "ENV_TAMPER_FORBIDDEN",
+                                            f"{rel} mutates protected environment variable {key!r} via environ.update",
+                                        )
+
+
 def run_host_static_guards(
     code_dir: Path | str,
     *,
     required_checks: Sequence[str] = (),
+    check_scope_files: Sequence[str] | None = None,
 ) -> dict:
     """Execute host fixed static guards on `code_dir`:
     1. `ast.parse` on `.py` and `bash -n` on `.sh`
@@ -641,6 +737,8 @@ def run_host_static_guards(
         prim_aliases: set[str] = set()
         torch_aliases: set[str] = set()
         joblib_aliases: set[str] = set()
+        os_aliases: set[str] = set()
+        environ_aliases: set[str] = set()
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -657,6 +755,8 @@ def run_host_static_guards(
                         torch_aliases.add(alias.asname or "torch")
                     elif top == "joblib":
                         joblib_aliases.add(alias.asname or "joblib")
+                    elif top == "os":
+                        os_aliases.add(alias.asname or "os")
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 top = mod.split(".")[0]
@@ -680,6 +780,10 @@ def run_host_static_guards(
                         "RAW_DATA_IO_FORBIDDEN",
                         f"{rel} imports joblib.load directly; use primitives.load_shard",
                     )
+                if top == "os":
+                    for alias in node.names:
+                        if alias.name == "environ":
+                            environ_aliases.add(alias.asname or "environ")
                 if top == "primitives":
                     for alias in node.names:
                         if alias.name == "*":
@@ -748,6 +852,13 @@ def run_host_static_guards(
                                     f"{rel} dynamically resolves forbidden symbol {arg.value!r} via {node.func.id}",
                                 )
 
+        _audit_env_tampering(
+            tree,
+            rel=rel,
+            os_aliases=os_aliases,
+            environ_aliases=environ_aliases,
+        )
+
         _audit_scope_statements(
             tree.body,
             rel_file=rel,
@@ -764,13 +875,28 @@ def run_host_static_guards(
                 "GUARD_SPOOF_FORBIDDEN",
                 f"{rel} directly touches guards.json / LAION_GUARDS_PATH",
             )
+        if re.search(r"\b(?:export\s+|env\s+)?LAION_(?:STAGES_DIR|FIT_DIR|OUT_DIR|SHARDS_DIR|DATA_ROOT)\s*=", active):
+            raise GuardValidationError(
+                "ENV_TAMPER_FORBIDDEN",
+                f"{rel} overrides protected LAION_* directory environment variable",
+            )
         if re.search(r"\brecord_guard\b|\brecord_analysis_check\b", active):
             raise GuardValidationError(
                 "GUARD_SPOOF_FORBIDDEN",
                 f"{rel} invokes record_analysis_check/record_guard in shell; put checks in .py modules",
             )
 
-    missing_static = sorted(set(required_checks) - set(recorded_check_sites))
+    if check_scope_files is not None:
+        scope_set = {Path(p).as_posix() for p in check_scope_files}
+        scoped_check_sites = {
+            chk: filtered
+            for chk, sites in recorded_check_sites.items()
+            if (filtered := [s for s in sites if s.split(":", 1)[0] in scope_set])
+        }
+    else:
+        scoped_check_sites = recorded_check_sites
+
+    missing_static = sorted(set(required_checks) - set(scoped_check_sites))
     if missing_static:
         raise GuardValidationError(
             "MISSING_STATIC_CHECK_CALLS",
@@ -784,7 +910,7 @@ def run_host_static_guards(
         "no_beads_access": "PASS",
         "py_files": syntax_info["py_files"],
         "sh_files": syntax_info["sh_files"],
-        "verified_check_call_sites": recorded_check_sites,
+        "verified_check_call_sites": scoped_check_sites,
     }
 
 
@@ -1361,6 +1487,7 @@ def evaluate_ready_for_full(
     assets: Mapping[str, Path] | None = None,
     run_root: Path | None = None,
     verified_delta7_claims: Sequence[str] | None = None,
+    check_scope_files: Sequence[str] | None = None,
 ) -> dict:
     """Evaluate the pre-full-experiment execution gate (`ReadyForFull`).
 
@@ -1380,7 +1507,11 @@ def evaluate_ready_for_full(
 
     all_plan_checks = list(plan.get("checks") or [])
     try:
-        eff_static = static_report or run_host_static_guards(code_dir, required_checks=all_plan_checks)
+        eff_static = static_report or run_host_static_guards(
+            code_dir,
+            required_checks=all_plan_checks,
+            check_scope_files=check_scope_files,
+        )
         missing_sites = sorted(set(all_plan_checks) - set(eff_static.get("verified_check_call_sites") or {}))
         if missing_sites:
             blocking.append(f"Missing Δ6 static check call sites for plan.checks: {missing_sites}")
@@ -1404,8 +1535,11 @@ def evaluate_ready_for_full(
         "within_subject_roi_permutation": "structured_permutation",
         "mantel": "mantel_permutation",
     }
+    scope_set = {Path(p).as_posix() for p in check_scope_files} if check_scope_files is not None else None
     called_func_names: set[str] = set()
     for py_file in sorted(code_dir.rglob("*.py")):
+        if scope_set is not None and py_file.relative_to(code_dir).as_posix() not in scope_set:
+            continue
         try:
             py_tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=py_file.name)
         except SyntaxError:
@@ -1571,6 +1705,49 @@ def is_fit_prerequisite(root: Path, task_id: str) -> bool:
     return get_intermediate_stage_info(root, task_id) is not None
 
 
+def _resolve_check_scope_files(
+    run_root: Path | None,
+    code_dir: Path,
+    task_id: str | None,
+    task_owned_files: Sequence[str] | None,
+) -> list[str] | None:
+    """Scope static check/stat verification to owned files in multi-stage pipelines."""
+    if run_root is not None and task_id and get_intermediate_stage_info(run_root, task_id) is not None:
+        return list(task_owned_files) if task_owned_files is not None else None
+
+    is_multistage = any(
+        p.relative_to(code_dir).as_posix().startswith(("fit/", "stages/"))
+        for p in code_dir.rglob("*.py")
+    )
+    if not is_multistage and run_root is not None:
+        resolved = Path(run_root).resolve()
+        if task_id:
+            spec = get_stage_task_spec(resolved, task_id)
+            if isinstance(spec, dict) and spec.get("kind") == "final_pipeline":
+                is_multistage = True
+        if not is_multistage:
+            db_path = resolved / BEADS_DIRNAME / "beads.db"
+            if db_path.is_file():
+                try:
+                    from beads_host import _SqliteBeadsBackend
+
+                    for issue in _SqliteBeadsBackend(db_path).list_issues_ro():
+                        if get_intermediate_stage_info(resolved, issue["id"]) is not None:
+                            is_multistage = True
+                            break
+                except (OSError, ValueError):
+                    pass
+    if not is_multistage:
+        return None
+    if task_owned_files is not None:
+        return list(task_owned_files)
+    return [
+        p.relative_to(code_dir).as_posix()
+        for p in sorted(code_dir.rglob("*.py"))
+        if not p.relative_to(code_dir).as_posix().startswith(("fit/", "stages/"))
+    ]
+
+
 def validate_and_test_staged_tree(
     *,
     run_root: Path,
@@ -1591,6 +1768,7 @@ def validate_and_test_staged_tree(
     container_runner: Callable[..., dict] | None = None,
     timeout_seconds: int = DEFAULT_TEST_TIMEOUT_SECONDS,
     write_report: bool = True,
+    task_owned_files: Sequence[str] | None = None,
 ) -> dict:
     """Run full T04-B static guards, real `check` execution, guard/table verification, and hash binding."""
     ra = _load_reproduce_agent_module()
@@ -1603,8 +1781,28 @@ def validate_and_test_staged_tree(
         else list(plan.get("checks") or [])
     )
 
+    if task_owned_files is not None:
+        owned_source_bytes = 0
+        source_suffixes = {".py", ".sh", ".r", ".R", ".jl", ".m"}
+        for rel in task_owned_files:
+            rel_norm = Path(rel).as_posix()
+            p = Path(staging_dir) / rel_norm
+            if p.is_file() and p.suffix in source_suffixes:
+                owned_source_bytes += p.stat().st_size
+        if owned_source_bytes > 240_000:
+            raise GuardValidationError(
+                "SOURCE_TOO_LARGE",
+                "Owned task source exceeds the 240 KB review limit",
+            )
+
+    effective_scope = _resolve_check_scope_files(run_root, staging_dir, task_id, task_owned_files)
+
     # 1) Static AST, shell syntax, check_no_raw_data_io, check_no_beads_access, and Δ6 anti-batch audit.
-    static_report = run_host_static_guards(staging_dir, required_checks=effective_checks)
+    static_report = run_host_static_guards(
+        staging_dir,
+        required_checks=effective_checks,
+        check_scope_files=effective_scope,
+    )
 
     staged_files = _local_file_map(staging_dir)
     if canonical_sha256(staged_files) != staged_tree_hash:
@@ -1726,6 +1924,7 @@ def validate_and_test_staged_tree(
         plan=plan,
         assets=assets,
         run_root=run_root,
+        check_scope_files=effective_scope,
     )
 
     slice_records, contract_slices_sha256 = compute_task_contract_slices_hash(

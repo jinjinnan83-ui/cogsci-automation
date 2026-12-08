@@ -1508,6 +1508,7 @@ class ExecutorToolGateway:
                 container_runner=self._container_runner,
                 timeout_seconds=self._test_timeout_seconds,
                 write_report=False,
+                task_owned_files=sorted(self._lease.write_set),
             )
         except GuardValidationError as exc:
             return self._fail_patch_submission(exc.error_code, str(exc), stage_status="CHECK_FAILED")
@@ -1705,6 +1706,7 @@ class ExecutorToolGateway:
                 is_prerequisite_loader_only=is_loader_only,
                 container_runner=self._container_runner,
                 timeout_seconds=self._test_timeout_seconds,
+                task_owned_files=sorted(self._lease.write_set),
             )
         except GuardValidationError as exc:
             return self._fail_patch_submission(exc.error_code, str(exc))

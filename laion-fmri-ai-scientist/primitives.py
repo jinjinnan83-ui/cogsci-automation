@@ -60,10 +60,37 @@ def atomic_text(path: Path | str, text: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
+_SANDBOX_SUPPORT_DIR = Path("/support")
+
+
+def _is_sandbox_support_mount() -> bool:
+    return Path(__file__).resolve().parent == _SANDBOX_SUPPORT_DIR
+
+
+def _reject_inputs_path(path: Path, label: str) -> None:
+    raw_abs = Path(os.path.abspath(os.fspath(path)))
+    resolved = path.resolve()
+    for candidate in (raw_abs, resolved):
+        for root in (Path("/inputs"), Path("/inputs").resolve()):
+            if candidate == root or candidate.is_relative_to(root):
+                raise ValueError(f"{label} cannot point inside /inputs")
+
+
+def _resolve_trusted_dir(env_name: str, fixed_path: str, *, label: str) -> Path:
+    if _is_sandbox_support_mount():
+        return Path(fixed_path).resolve()
+    raw = Path(os.environ.get(env_name, fixed_path))
+    _reject_inputs_path(raw, label)
+    return raw.resolve()
+
+
 def record_guard(name: str, **detail) -> None:
     """Record deterministic primitive/guard execution when LAION_GUARDS_PATH is active."""
-    target = os.environ.get("LAION_GUARDS_PATH", "/out/guards.json")
-    path = Path(target)
+    if _is_sandbox_support_mount():
+        path = Path("/out/guards.json")
+    else:
+        path = Path(os.environ.get("LAION_GUARDS_PATH", "/out/guards.json"))
+        _reject_inputs_path(path, "LAION_GUARDS_PATH")
     if not path.parent.is_dir() or not os.access(path.parent, os.W_OK):
         return
     state = read_json(path) if path.is_file() else {"called": [], "checks": {}, "protocols_used": []}
@@ -83,11 +110,12 @@ def record_guard(name: str, **detail) -> None:
 
 
 def _shard_path(name: str) -> Path:
-    base = Path(os.environ.get("LAION_SHARDS_DIR", "/shards")).resolve()
+    base = _resolve_trusted_dir("LAION_SHARDS_DIR", "/shards", label="LAION_SHARDS_DIR")
     filename = name if name.endswith(".npz") else f"{name}.npz"
     target = (base / filename).resolve()
     if not target.is_relative_to(base) or target == base:
         raise ValueError("Shard file must stay inside LAION_SHARDS_DIR")
+    _reject_inputs_path(target, "Shard path")
     return target
 
 
@@ -108,11 +136,12 @@ def load_shard(name: str) -> dict[str, np.ndarray]:
 
 def save_stage_artifact(name: str, **arrays) -> Path:
     """Persist intermediate numpy arrays to /out/<name>.npz for downstream artifact stages."""
-    base = Path(os.environ.get("LAION_OUT_DIR", "/out")).resolve()
+    base = _resolve_trusted_dir("LAION_OUT_DIR", "/out", label="LAION_OUT_DIR")
     filename = name if name.endswith(".npz") else f"{name}.npz"
     target = (base / filename).resolve()
     if not target.is_relative_to(base) or target == base:
         raise ValueError("Stage artifact must stay inside LAION_OUT_DIR (/out)")
+    _reject_inputs_path(target, "Stage artifact")
     target.parent.mkdir(parents=True, exist_ok=True)
     np.savez(target, **arrays)
     record_guard("save_stage_artifact", artifact=target.relative_to(base).as_posix())
@@ -121,19 +150,24 @@ def save_stage_artifact(name: str, **arrays) -> Path:
 
 def load_stage_artifact(stage_id: str, name: str) -> dict[str, np.ndarray]:
     """Load read-only intermediate numpy arrays from /stages/<stage_id>/<name>.npz (or /fit)."""
-    if not isinstance(stage_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", stage_id.strip()):
+    if not isinstance(stage_id, str):
         raise ValueError(f"Invalid stage_id: {stage_id!r}")
     sid = stage_id.strip()
-    stages_root = Path(os.environ.get("LAION_STAGES_DIR", "/stages")).resolve()
+    if sid in {".", ".."} or ".." in sid or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", sid):
+        raise ValueError(f"Invalid stage_id: {stage_id!r}")
+    stages_root = _resolve_trusted_dir("LAION_STAGES_DIR", "/stages", label="LAION_STAGES_DIR")
     base = (stages_root / sid).resolve()
+    if not base.is_relative_to(stages_root) or base == stages_root:
+        raise ValueError("Stage directory path must stay inside mounted stages root")
     if sid == "fit" and not base.is_dir():
-        base = Path(os.environ.get("LAION_FIT_DIR", "/fit")).resolve()
+        base = _resolve_trusted_dir("LAION_FIT_DIR", "/fit", label="LAION_FIT_DIR")
     if not base.is_dir():
         raise FileNotFoundError(f"Stage output directory not mounted for stage {sid!r}")
     filename = name if name.endswith(".npz") else f"{name}.npz"
     target = (base / filename).resolve()
     if not target.is_relative_to(base) or target == base:
         raise ValueError("Stage artifact path must stay inside mounted stage directory")
+    _reject_inputs_path(target, "Stage artifact")
     with np.load(target, allow_pickle=False) as raw:
         data = {k: np.asarray(raw[k]) for k in raw.files}
     record_guard("load_stage_artifact", stage=sid, artifact=target.relative_to(base).as_posix())

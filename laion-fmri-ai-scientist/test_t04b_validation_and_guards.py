@@ -1124,6 +1124,78 @@ class T04BGuardsAndHashesTests(unittest.TestCase):
             self.assertEqual((probe_out / "scipy_status.txt").read_text(encoding="utf-8"), "absent")
             self.assertNotIn("scipy", sys.modules)
 
+    def test_env_tamper_forbidden_and_multistage_check_scope_isolation(self):
+        py_tamper = self.tmp / "py_tamper"
+        py_tamper.mkdir()
+        (py_tamper / "reproduce.sh").write_text("#!/bin/bash\npython3 bad.py\n", encoding="utf-8")
+        (py_tamper / "bad.py").write_text(
+            "import os\nos.environ['LAION_STAGES_DIR'] = '/inputs'\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(GuardValidationError) as ctx:
+            run_host_static_guards(py_tamper)
+        self.assertEqual(ctx.exception.error_code, "ENV_TAMPER_FORBIDDEN")
+
+        sh_tamper = self.tmp / "sh_tamper"
+        sh_tamper.mkdir()
+        (sh_tamper / "reproduce.sh").write_text(
+            "#!/bin/bash\nexport LAION_STAGES_DIR=/inputs\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(GuardValidationError) as ctx_sh:
+            run_host_static_guards(sh_tamper)
+        self.assertEqual(ctx_sh.exception.error_code, "ENV_TAMPER_FORBIDDEN")
+
+        multi = self.tmp / "multistage_scope"
+        (multi / "stages" / "prep").mkdir(parents=True)
+        (multi / "stages" / "prep" / "reproduce.sh").write_text("#!/bin/bash\npython3 step.py\n", encoding="utf-8")
+        (multi / "stages" / "prep" / "step.py").write_text(
+            "from primitives import load_metadata, paired_inference, record_analysis_check\n"
+            "import numpy as np\n"
+            "meta = load_metadata()\n"
+            "record_analysis_check('asset_inventory_and_feature_provenance', bool(meta['n'] > 0))\n"
+            "paired_inference(np.ones(5), np.zeros(5), alternative='greater')\n",
+            encoding="utf-8",
+        )
+        (multi / "reproduce.sh").write_text("#!/bin/bash\npython3 analysis.py \"$1\"\n", encoding="utf-8")
+        (multi / "analysis.py").write_text(
+            "from primitives import load_stage_artifact\n"
+            "x = load_stage_artifact('prep', 'out')\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(GuardValidationError) as ctx_scope:
+            run_host_static_guards(
+                multi,
+                required_checks=["asset_inventory_and_feature_provenance"],
+                check_scope_files=["reproduce.sh", "analysis.py"],
+            )
+        self.assertEqual(ctx_scope.exception.error_code, "MISSING_STATIC_CHECK_CALLS")
+
+        out_dir = self.tmp / "multistage_out"
+        out_dir.mkdir()
+        (out_dir / "guards.json").write_text(
+            json.dumps({"called": ["load_stage_artifact"], "protocols_used": ["main"], "events": {}}),
+            encoding="utf-8",
+        )
+        ready = evaluate_ready_for_full(
+            code_dir=multi,
+            out_dir=out_dir,
+            plan={
+                "claims": [{"id": "c1", "primary_metric": "m1", "control_metrics": []}],
+                "response_source": "measured",
+                "protocol": "main",
+                "rois": ["FFA1"],
+                "checks": ["asset_inventory_and_feature_provenance"],
+                "statistics": [{"test": "exact_sign_flip", "n": 5, "alternative": "greater"}],
+                "data_access": {},
+            },
+            check_scope_files=["reproduce.sh", "analysis.py"],
+        )
+        self.assertFalse(ready["ready"])
+        joined = " ".join(ready["blocking_reasons"])
+        self.assertIn("MISSING_STATIC_CHECK_CALLS", joined)
+        self.assertIn("paired_inference", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

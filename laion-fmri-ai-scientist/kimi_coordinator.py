@@ -669,6 +669,28 @@ def _build_coordinator_messages(anchor: dict, working_turns: Sequence[dict]) -> 
     return messages
 
 
+def _verify_final_frozen_invariants(
+    run,
+    store,
+    done_path: Path,
+    active_repair_note: str,
+) -> None:
+    cur_issues = store.read_only_view().list_tasks()
+    if not cur_issues or not all(i["status"] == "frozen" for i in cur_issues):
+        raise ValueError("Cannot finish_execution: not all active tasks are frozen")
+    manifest_path = run.work / "freeze_manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("Cannot finish_execution: freeze_manifest.json is missing")
+    code = file_map(run.code)
+    manifest = (read_json(manifest_path) or {}).get("files") or {}
+    if code != {path: entry["sha256"] for path, entry in manifest.items()}:
+        raise ValueError("Candidate does not match freeze_manifest.json")
+    if not done_path.is_file() or read_json(done_path).get("code") != code:
+        raise ValueError("Cannot finish_execution: run_full_pipeline has not succeeded on current frozen code")
+    if active_repair_note:
+        raise ValueError("Cannot finish_execution while active_repair_note is unresolved")
+
+
 def run_kimi_coordinator(run, plan: dict, repair_note: str | Exception = "") -> None:
     """Host-guarded Kimi Coordinator loop for dynamic multi-stage execution."""
     lock_repo_contract(run.root, assets=run.assets, plan=plan)
@@ -744,6 +766,22 @@ def run_kimi_coordinator(run, plan: dict, repair_note: str | Exception = "") -> 
         finished = False
 
         for call in calls:
+            if finished:
+                results.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps(
+                            {
+                                "ok": False,
+                                "skipped": True,
+                                "reason": "execution already finished in this turn",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                )
+                continue
             name = call["function"]["name"]
             try:
                 raw_args = call["function"]["arguments"]
@@ -788,8 +826,13 @@ def run_kimi_coordinator(run, plan: dict, repair_note: str | Exception = "") -> 
                         raise ValueError(
                             f"Task {tid!r} is not ready (status={cur_issue['status']!r}, ready={sorted(ready_ids)})"
                         )
-                    worker_limit = int(args.get("max_turns") or getattr(run, "worker_turns", 12))
-                    worker_limit = max(1, min(20, worker_limit))
+                    configured_cap = max(1, int(getattr(run, "worker_turns", 12)))
+                    requested_turns = args.get("max_turns")
+                    worker_limit = (
+                        configured_cap
+                        if requested_turns is None
+                        else max(1, min(configured_cap, int(requested_turns)))
+                    )
                     extra_slices = args.get("extra_slices")
                     dispatch_res = implement_task(
                         run,
@@ -892,7 +935,10 @@ def run_kimi_coordinator(run, plan: dict, repair_note: str | Exception = "") -> 
                         for issue in store.read_only_view().list_tasks()
                         for p in (issue.get("metadata") or {}).get("owned_files") or []
                     }
-                    cleaned_files = _cleanup_unfrozen_parent_files(run, parent_owned, remaining_owned)
+                    fallback_cleaned = _cleanup_unfrozen_parent_files(run, parent_owned, remaining_owned)
+                    cleaned_files = sorted(
+                        set(split_res.get("cleaned_unfrozen_files") or []) | set(fallback_cleaned)
+                    )
                     done_path.unlink(missing_ok=True)
                     _append_milestone(
                         run,
@@ -1019,17 +1065,7 @@ def run_kimi_coordinator(run, plan: dict, repair_note: str | Exception = "") -> 
                     result = {"ok": True, "status": "history_compacted", "ledger_notes": len(ledger["notes"])}
 
                 elif name == "finish_execution":
-                    cur_issues = store.read_only_view().list_tasks()
-                    if not cur_issues or not all(i["status"] == "frozen" for i in cur_issues):
-                        raise ValueError("Cannot finish_execution: not all active tasks are frozen")
-                    code = file_map(run.code)
-                    manifest = read_json(run.work / "freeze_manifest.json")["files"]
-                    if code != {path: entry["sha256"] for path, entry in manifest.items()}:
-                        raise ValueError("Candidate does not match freeze_manifest.json")
-                    if not done_path.is_file() or read_json(done_path).get("code") != code:
-                        raise ValueError("Cannot finish_execution: run_full_pipeline has not succeeded on current frozen code")
-                    if active_repair_note:
-                        raise ValueError("Cannot finish_execution while active_repair_note is unresolved")
+                    _verify_final_frozen_invariants(run, store, done_path, active_repair_note)
                     _append_milestone(
                         run,
                         ledger,
@@ -1056,8 +1092,20 @@ def run_kimi_coordinator(run, plan: dict, repair_note: str | Exception = "") -> 
         ):
             working_turns = _fold_working_turns(run, working_turns, keep=COORDINATOR_KEEP_RECENT_TURNS)
 
-        atomic_json(state_path, {"turns_used": coord_turns_used, "working_turns": working_turns})
         if finished:
-            return
+            try:
+                _verify_final_frozen_invariants(run, store, done_path, active_repair_note)
+            except (ValueError, OSError, KeyError) as exc:
+                finished = False
+                if working_turns:
+                    working_turns[-1]["nudge"] = (
+                        f"Final frozen invariant check failed ({exc}); resolve and rerun before finish_execution."
+                    )
+                atomic_json(state_path, {"turns_used": coord_turns_used, "working_turns": working_turns})
+            else:
+                atomic_json(state_path, {"turns_used": coord_turns_used, "working_turns": working_turns})
+                return
+        else:
+            atomic_json(state_path, {"turns_used": coord_turns_used, "working_turns": working_turns})
 
     raise RuntimeError(f"Kimi Coordinator exhausted its turn budget ({coord_turns_max} turns)")

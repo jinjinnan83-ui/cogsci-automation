@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import copy
+import datetime
 import difflib
 import fcntl
 import hashlib
@@ -21,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Iterator, Mapping, Sequence
 
-from beads_host import BeadsPermissionError, HostBeadsStore
+from beads_host import BeadsPermissionError, HostBeadsStore, finalize_pending_split
 from llm import LLMError
 from repo_contract import (
     ROOT,
@@ -283,21 +284,55 @@ def _checklist() -> str:
     return final_part + "\n" + BINDING_ADDENDUM.strip() + "\n"
 
 
-def _source_map(staging_dir: Path) -> dict[str, str]:
-    files: dict[str, str] = {}
-    total = 0
+def _source_map(
+    staging_dir: Path,
+    *,
+    priority_files: Sequence[str] | None = None,
+) -> tuple[dict[str, str], dict[str, dict]]:
+    candidates: list[tuple[str, Path, int]] = []
     for path in sorted(staging_dir.rglob("*")):
         if not path.is_file() or path.suffix not in _SOURCE_SUFFIXES:
             continue
-        size = path.stat().st_size
+        rel = path.relative_to(staging_dir).as_posix()
+        candidates.append((rel, path, path.stat().st_size))
+
+    if priority_files is None:
+        files: dict[str, str] = {}
+        total = 0
+        for rel, path, size in candidates:
+            if total + size > _SOURCE_CHAR_BUDGET:
+                raise ReviewRejected(
+                    "SOURCE_TOO_LARGE",
+                    f"Staged analysis source exceeds the {_SOURCE_CHAR_BUDGET // 1000} KB review limit",
+                )
+            files[rel] = path.read_text(encoding="utf-8")
+            total += size
+        return files, {}
+
+    priority_set = {Path(p).as_posix() for p in priority_files}
+    primary = [item for item in candidates if item[0] in priority_set]
+    secondary = [item for item in candidates if item[0] not in priority_set]
+
+    files = {}
+    omitted: dict[str, dict] = {}
+    total = 0
+    for rel, path, size in primary:
         if total + size > _SOURCE_CHAR_BUDGET:
             raise ReviewRejected(
                 "SOURCE_TOO_LARGE",
-                f"Staged analysis source exceeds the {_SOURCE_CHAR_BUDGET // 1000} KB review limit",
+                f"Staged task source exceeds the {_SOURCE_CHAR_BUDGET // 1000} KB review limit",
             )
-        files[path.relative_to(staging_dir).as_posix()] = path.read_text(encoding="utf-8")
+        files[rel] = path.read_text(encoding="utf-8")
         total += size
-    return files
+
+    for rel, path, size in secondary:
+        if total + size > _SOURCE_CHAR_BUDGET:
+            omitted[rel] = {"bytes": size, "sha256": sha256_file(path)}
+            continue
+        files[rel] = path.read_text(encoding="utf-8")
+        total += size
+
+    return files, omitted
 
 
 def _evidence_records(out_dir: Path, claim_ids: Sequence[str]) -> list[dict]:
@@ -361,19 +396,23 @@ def build_stage_review_packet(
         rows = []
     nt_ids = [row["claim_id"] for row in rows if row.get("metric") == "not_testable"]
     touched = sorted(set(sub.get("added_files") or []) | set(sub.get("modified_files") or []))
+    priority_files = sorted(set(lease_doc.get("write_set") or []) | set(touched))
+    frozen_source, omitted_sources = _source_map(staging_dir, priority_files=priority_files)
     diff_text = (_leases_dir(root) / sub["diff_artifact"]).read_text(encoding="utf-8")
     packet = {
         "plan": plan,
         "design_resolution": [],
         "rows": rows,
         "guards": guards,
-        "frozen_source": _source_map(staging_dir),
+        "frozen_source": frozen_source,
         "diff_text": diff_text,
         "candidate_tree_role": "staged_tree_pending_promotion",
         "bound_hashes": four,
         "not_testable_evidence": _evidence_records(out_dir, nt_ids),
         "touched_files": touched,
     }
+    if omitted_sources:
+        packet["omitted_frozen_sources"] = omitted_sources
     if stage_info is not None:
         packet["task_scope"] = "upstream_fit" if stage_info["legacy_fit"] else f"artifact_stage:{sub['task_id']}"
         packet["stage_dir"] = stage_info["stage_dir"]
@@ -770,16 +809,73 @@ def _recover_unlocked(run_root: Path) -> list[dict]:
     return recovered
 
 
+def _recover_orphaned_in_progress_tasks_unlocked(
+    root: Path,
+    store: HostBeadsStore,
+    *,
+    pending_promotion_tasks: set[str],
+) -> None:
+    """Reopen in_progress tasks whose worker died before submitting/promoting a lease."""
+    leases_dir = _leases_dir(root)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    for issue in store.read_only_view().list_tasks():
+        tid = issue["id"]
+        if issue.get("status") != "in_progress" or tid in pending_promotion_tasks:
+            continue
+        if leases_dir.is_dir():
+            for lease_path in sorted(leases_dir.glob("*.json")):
+                if "." in lease_path.stem or lease_path.is_symlink():
+                    continue
+                try:
+                    doc = read_json(lease_path)
+                except (OSError, ValueError):
+                    continue
+                if (
+                    isinstance(doc, dict)
+                    and doc.get("lease_id")
+                    and doc.get("task_id") == tid
+                    and not doc.get("stale")
+                ):
+                    doc["stale"] = True
+                    doc["stale_reason"] = "orphaned_in_progress_recovery"
+                    doc["recovered_at"] = now_iso
+                    atomic_json(lease_path, doc)
+        store.transition_task(
+            tid,
+            "open",
+            note="Recovered orphaned in_progress task after restart",
+            actor="host",
+        )
+
+
 def resume_staged_transactions(root: Path, store: HostBeadsStore) -> list[str]:
     """Return installed leases whose review must finish before issuing new leases."""
     root = root.resolve()
     _require_host("host", store, root)
     with _serial_lock(root):
+        finalize_pending_split(root, store)
         _resume_stale_invalidation_unlocked(root, store)
         journals = _recover_unlocked(root)
         _finish_pending_frozen_promotions(root, store, skip_lease_id="")
-        return [j["lease_id"] for j in journals if j["state"] == "installed"
-                and store.read_only_view().get_task(j["task_id"])["status"] != "frozen"]
+        live_tasks = {t["id"]: t for t in store.read_only_view().list_tasks()}
+        pending_leases = [
+            j["lease_id"]
+            for j in journals
+            if j["state"] == "installed"
+            and j["task_id"] in live_tasks
+            and live_tasks[j["task_id"]]["status"] != "frozen"
+        ]
+        pending_promotion_tasks = {
+            j["task_id"]
+            for j in journals
+            if j["lease_id"] in pending_leases
+        }
+        _recover_orphaned_in_progress_tasks_unlocked(
+            root,
+            store,
+            pending_promotion_tasks=pending_promotion_tasks,
+        )
+        return pending_leases
 
 
 def recover_incomplete_promotions(run_root: Path | str) -> list[dict]:
@@ -1210,6 +1306,17 @@ def _require_ready_for_full(
         if delta7.get("accepted") and delta7.get("confirmed_claims")
         else []
     )
+    from stage_validation import _resolve_check_scope_files
+
+    lease_path = _leases_dir(root) / f"{sub.get('lease_id', '')}.json"
+    check_scope_files: list[str] | None = None
+    if lease_path.is_file():
+        lease_doc = read_json(lease_path)
+        if isinstance(lease_doc, dict) and isinstance(lease_doc.get("write_set"), list):
+            check_scope_files = [str(p) for p in lease_doc["write_set"]]
+    effective_scope = _resolve_check_scope_files(
+        root, code_dir, str(sub["task_id"]), check_scope_files
+    )
     ready = evaluate_ready_for_full(
         code_dir=code_dir,
         out_dir=out_dir,
@@ -1217,6 +1324,7 @@ def _require_ready_for_full(
         assets=assets,
         run_root=root,
         verified_delta7_claims=confirmed_claims,
+        check_scope_files=effective_scope,
     )
     if not ready["ready"]:
         raise ReviewRejected(

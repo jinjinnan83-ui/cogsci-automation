@@ -39,6 +39,7 @@ from repo_contract import atomic_json, read_json
 
 INITIAL_CODE_PLAN_FILENAME = "initial_code_plan.json"
 TASK_GRAPH_REVISIONS_FILENAME = "task_graph_revisions.jsonl"
+PENDING_SPLIT_FILENAME = "pending_split.json"
 BEADS_DIRNAME = ".beads"
 BEADS_DB_FILENAME = "beads.db"
 
@@ -1022,23 +1023,17 @@ class HostBeadsStore:
 
         coverage = validate_plan_coverage(plan, {"tasks": resulting_tasks})
 
-        self._backend.replace_issue_with_subtasks(
-            self._capability,
-            self.run_root,
-            actor,
-            clean_parent,
-            normalized_subtasks,
-            rewired_downstream,
-            reason=reason,
-        )
-
         exec_dir = self.run_root / "execution"
         exec_dir.mkdir(parents=True, exist_ok=True)
-        rev_path = exec_dir / TASK_GRAPH_REVISIONS_FILENAME
-        if rev_path.is_symlink():
-            raise ValueError(f"Refusing symlink {rev_path}")
+        parent_owned = list((parent.get("metadata") or {}).get("owned_files") or [])
+        remaining_owned = sorted({
+            p
+            for t in resulting_tasks
+            for p in (t.get("owned_files") or [])
+        })
+        revision_id = uuid.uuid4().hex
         record = {
-            "revision_id": uuid.uuid4().hex,
+            "revision_id": revision_id,
             "timestamp": _utc_now_iso(),
             "kind": "split_task",
             "parent_task_id": clean_parent,
@@ -1048,8 +1043,37 @@ class HostBeadsStore:
             "reason": reason.strip(),
             "task_order": coverage["task_order"],
         }
-        with rev_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        pending_path = exec_dir / PENDING_SPLIT_FILENAME
+        if pending_path.is_symlink():
+            raise ValueError(f"Refusing symlink {pending_path}")
+        atomic_json(
+            pending_path,
+            {
+                "revision_id": revision_id,
+                "parent_task_id": clean_parent,
+                "subtask_ids": sub_ids,
+                "parent_owned": parent_owned,
+                "remaining_owned": remaining_owned,
+                "revision_record": record,
+            },
+        )
+
+        try:
+            self._backend.replace_issue_with_subtasks(
+                self._capability,
+                self.run_root,
+                actor,
+                clean_parent,
+                normalized_subtasks,
+                rewired_downstream,
+                reason=reason,
+            )
+        except Exception:
+            if any(t["id"] == clean_parent for t in self.read_only_view().list_tasks()):
+                pending_path.unlink(missing_ok=True)
+            raise
+
+        fin = finalize_pending_split(self.run_root, self) or {"cleaned_files": []}
 
         return {
             "ok": True,
@@ -1058,8 +1082,107 @@ class HostBeadsStore:
             "handoff_task_ids": handoff,
             "rewired_downstream": sorted(rewired_downstream.keys()),
             "coverage": coverage,
-            "revision_id": record["revision_id"],
+            "revision_id": revision_id,
+            "cleaned_unfrozen_files": list(fin.get("cleaned_files") or []),
         }
+
+
+def append_task_graph_revision_idempotent(run_root: Path | str, record: dict) -> bool:
+    """Append a task-graph revision record once, keyed by revision_id."""
+    root = Path(run_root).resolve()
+    exec_dir = root / "execution"
+    exec_dir.mkdir(parents=True, exist_ok=True)
+    rev_path = exec_dir / TASK_GRAPH_REVISIONS_FILENAME
+    if rev_path.is_symlink():
+        raise ValueError(f"Refusing symlink {rev_path}")
+    rev_id = str(record.get("revision_id") or "").strip()
+    if rev_path.is_file() and rev_id:
+        for line in rev_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                existing = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(existing, dict) and existing.get("revision_id") == rev_id:
+                return False
+    with rev_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return True
+
+
+def cleanup_unowned_candidate_files(
+    run_root: Path | str,
+    parent_owned: Sequence[str],
+    active_owned: set[str],
+) -> list[str]:
+    """Delete leftover unfrozen files in candidate/ that belonged exclusively to a split parent task."""
+    root = Path(run_root).resolve()
+    candidate_root = (root / "candidate").resolve()
+    manifest_path = root / "execution" / "freeze_manifest.json"
+    frozen_files = (
+        set((read_json(manifest_path).get("files") or {}).keys())
+        if manifest_path.is_file()
+        else set()
+    )
+    removed: list[str] = []
+    for rel in parent_owned:
+        if rel in frozen_files or rel in active_owned:
+            continue
+        target = (candidate_root / rel).resolve()
+        if not target.is_relative_to(candidate_root) or target.is_symlink():
+            continue
+        if target.is_file():
+            target.unlink()
+            removed.append(rel)
+            cur = target.parent
+            while cur != candidate_root and cur.is_dir():
+                try:
+                    cur.rmdir()
+                except OSError:
+                    break
+                cur = cur.parent
+    return sorted(removed)
+
+
+def finalize_pending_split(run_root: Path | str, store: HostBeadsStore) -> dict | None:
+    """Finish or roll back any half-completed split_task transaction recorded in pending_split.json."""
+    root = Path(run_root).resolve()
+    pending_path = root / "execution" / PENDING_SPLIT_FILENAME
+    if pending_path.is_symlink():
+        raise ValueError(f"Refusing symlink {pending_path}")
+    if not pending_path.is_file():
+        return None
+    pending = read_json(pending_path)
+    live_tasks = store.read_only_view().list_tasks()
+    live_ids = {t["id"] for t in live_tasks}
+    parent_id = str(pending.get("parent_task_id") or "").strip()
+    if parent_id in live_ids:
+        pending_path.unlink(missing_ok=True)
+        return {"committed": False, "cleaned_files": []}
+    record = pending.get("revision_record") or {}
+    if record:
+        append_task_graph_revision_idempotent(root, record)
+    active_owned = {
+        p
+        for issue in live_tasks
+        for p in (issue.get("metadata") or {}).get("owned_files") or []
+    }
+    cleaned = cleanup_unowned_candidate_files(
+        root,
+        pending.get("parent_owned") or [],
+        active_owned,
+    )
+    (root / "execution.done.json").unlink(missing_ok=True)
+    pending_path.unlink(missing_ok=True)
+    return {
+        "committed": True,
+        "revision_id": pending.get("revision_id"),
+        "cleaned_files": cleaned,
+    }
 
 
 def open_host_beads(

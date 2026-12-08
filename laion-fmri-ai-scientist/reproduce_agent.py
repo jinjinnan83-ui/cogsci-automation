@@ -797,8 +797,17 @@ def resolve_runtime(backend: str, runtime_arg: str) -> tuple[str, Path | None, s
     return "docker", None, image_id
 
 
+_NON_INHERITABLE_GUARD_EVENTS = frozenset(SUPPORTED_TESTS) | {"holm_adjust", "analysis_check"}
+_INHERITABLE_GUARD_EVENTS = frozenset({"predict_roi"})
+
+
 def merge_guards_files(upstream_dirs, target_output: Path) -> None:
-    """Merge upstream stage guards.json records deterministically into target_output/guards.json."""
+    """Merge upstream loader/protocol provenance into target_output/guards.json.
+
+    Never inherits downstream acceptance events (`analysis_check`, `holm_adjust`,
+    or any test in `SUPPORTED_TESTS`) so `final` must earn its own checks and
+    statistical verification events.
+    """
     merged = {"called": [], "checks": {}, "protocols_used": [], "events": {}}
     found = False
     for dep_dir in upstream_dirs:
@@ -808,19 +817,29 @@ def merge_guards_files(upstream_dirs, target_output: Path) -> None:
         found = True
         state = read_json(gpath)
         for name in state.get("called") or []:
+            if name in _NON_INHERITABLE_GUARD_EVENTS:
+                continue
             if name not in merged["called"]:
                 merged["called"].append(name)
         for proto in state.get("protocols_used") or []:
             if proto not in merged["protocols_used"]:
                 merged["protocols_used"].append(proto)
         for k, v in (state.get("checks") or {}).items():
+            if k in _NON_INHERITABLE_GUARD_EVENTS:
+                continue
             merged["checks"][k] = v
         for ev_name, items in (state.get("events") or {}).items():
+            if ev_name not in _INHERITABLE_GUARD_EVENTS:
+                continue
             bucket = merged["events"].setdefault(ev_name, [])
             for item in items or []:
                 if item not in bucket:
                     bucket.append(item)
     if found:
+        merged["upstream_provenance"] = {
+            "called": list(merged["called"]),
+            "protocols_used": list(merged["protocols_used"]),
+        }
         atomic_json(target_output / "guards.json", merged)
 
 
@@ -1379,7 +1398,7 @@ class Reproduction:
                 kwargs["fit_output"] = fit_out
             return self.run_container(code, output, shards, mode, read_only=True, **kwargs)
         if fit_out is not None and (fit_out / "guards.json").exists():
-            shutil.copyfile(fit_out / "guards.json", output / "guards.json")
+            merge_guards_files([fit_out], output)
         return self.run_container(code, output, shards, mode, read_only=True, fit_output=fit_out)
 
     def run_container(
@@ -1864,19 +1883,51 @@ class Reproduction:
             raise RuntimeError(f"Figure audit REVISE: {visual.get('issues')}")
         frozen = relative_file(self.root, verification["frozen"])
         code_for_review = {}
+        omitted_frozen_sources = {}
         total_chars = 0
-        for name in code:
-            path = frozen / name
-            if path.suffix not in {".py", ".sh", ".r", ".R", ".jl", ".m"}:
-                continue
-            if total_chars + path.stat().st_size > 240_000:
-                raise ValueError("Frozen analysis source exceeds the 240 KB review limit")
-            code_for_review[name] = path.read_text(encoding="utf-8")
-            total_chars += path.stat().st_size
-        review_evidence = json.dumps({
+        is_staged_mode = getattr(self, "execution_mode", "legacy") == "staged"
+        source_names = [
+            name for name in code
+            if (frozen / name).suffix in {".py", ".sh", ".r", ".R", ".jl", ".m"}
+        ]
+        if is_staged_mode:
+            final_names = [
+                name for name in source_names
+                if not (name.startswith("fit/") or name.startswith("stages/"))
+            ]
+            upstream_names = [
+                name for name in source_names
+                if name.startswith("fit/") or name.startswith("stages/")
+            ]
+            for name in final_names:
+                path = frozen / name
+                size = path.stat().st_size
+                if total_chars + size > 240_000:
+                    raise ValueError("Frozen analysis source exceeds the 240 KB review limit")
+                code_for_review[name] = path.read_text(encoding="utf-8")
+                total_chars += size
+            for name in upstream_names:
+                path = frozen / name
+                size = path.stat().st_size
+                if total_chars + size > 240_000:
+                    omitted_frozen_sources[name] = {"bytes": size, "sha256": code[name]}
+                    continue
+                code_for_review[name] = path.read_text(encoding="utf-8")
+                total_chars += size
+        else:
+            for name in source_names:
+                path = frozen / name
+                if total_chars + path.stat().st_size > 240_000:
+                    raise ValueError("Frozen analysis source exceeds the 240 KB review limit")
+                code_for_review[name] = path.read_text(encoding="utf-8")
+                total_chars += path.stat().st_size
+        evidence_payload = {
             "plan": plan, "design_resolution": preflight["tests"], "rows": rows,
             "guards": verify_guards(out / "guards.json", plan, full=True), "frozen_source": code_for_review,
-        }, ensure_ascii=False)
+        }
+        if omitted_frozen_sources:
+            evidence_payload["omitted_frozen_sources"] = omitted_frozen_sources
+        review_evidence = json.dumps(evidence_payload, ensure_ascii=False)
         final_reviewer = (
             getattr(self, "stage_reviewer", self.reviewer)
             if getattr(self, "execution_mode", "legacy") == "staged"

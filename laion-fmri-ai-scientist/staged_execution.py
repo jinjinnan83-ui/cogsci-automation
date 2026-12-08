@@ -435,10 +435,15 @@ def implement_task(
                 if name == "stage_run_check" or (
                     name == "submit_stage_patch" and result.get("stage_status") != "VALIDATED_AWAITING_REVIEW"
                 ):
+                    summary_text = str(result.get("failure_summary") or "")[:600]
+                    detail_text = str(
+                        result.get("detail") or result.get("failure_summary") or result.get("error") or ""
+                    )[:600]
                     last_check = {
                         "stage_status": result.get("stage_status"),
                         "error_code": result.get("error_code"),
-                        "detail": str(result.get("detail") or "")[:600],
+                        "failure_summary": summary_text,
+                        "detail": detail_text,
                         "out_artifacts": result.get("out_artifacts"),
                         "tail": str(result.get("tail") or "")[-600:],
                     }

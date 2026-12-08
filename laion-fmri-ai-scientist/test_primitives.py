@@ -1607,3 +1607,35 @@ def test_plan_requires_literal_metric_and_check_identifiers():
         validate_plan(plan)
     plan["checks"] = ["verify_alignment"]
     validate_plan(plan)
+
+
+def test_stage_artifact_rejects_inputs_and_ignores_env_in_support_mount(tmp_path, monkeypatch):
+    import numpy as np
+    import primitives
+
+    stages_dir = tmp_path / "stages"
+    (stages_dir / "stage_a").mkdir(parents=True)
+    np.savez(stages_dir / "stage_a" / "secret.npz", x=np.array([1.0]))
+
+    monkeypatch.setenv("LAION_STAGES_DIR", "/inputs")
+    with pytest.raises(ValueError, match="cannot point inside /inputs"):
+        primitives.load_stage_artifact("stage_a", "secret")
+
+    monkeypatch.setenv("LAION_STAGES_DIR", str(stages_dir))
+    monkeypatch.setenv("LAION_FIT_DIR", "/inputs")
+    with pytest.raises(ValueError, match="cannot point inside /inputs"):
+        primitives.load_stage_artifact("fit", "secret")
+
+    with pytest.raises(ValueError, match="Invalid stage_id"):
+        primitives.load_stage_artifact("..", "secret")
+
+    monkeypatch.setenv("LAION_STAGES_DIR", str(stages_dir))
+    monkeypatch.setenv("LAION_OUT_DIR", str(tmp_path / "out"))
+    monkeypatch.setattr(primitives, "_is_sandbox_support_mount", lambda: True)
+    assert primitives._resolve_trusted_dir("LAION_STAGES_DIR", "/stages", label="LAION_STAGES_DIR") == Path("/stages").resolve()
+    if not Path("/stages/stage_a").exists():
+        with pytest.raises(FileNotFoundError, match="Stage output directory not mounted"):
+            primitives.load_stage_artifact("stage_a", "secret")
+    if not Path("/out").exists():
+        with pytest.raises(OSError):
+            primitives.save_stage_artifact("blocked", x=np.array([2.0]))
