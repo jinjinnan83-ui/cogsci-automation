@@ -1289,6 +1289,30 @@ class LocalSubprocessRunner:
                     _patch_primitives_source(prim_src, _PRIVATE_MATH_IMPORT),
                     encoding="utf-8",
                 )
+            extra_ro_binds: list[Path] = []
+            path_prefix: list[str] = []
+            repo_root_resolved = ROOT.resolve()
+            system_prefixes = (Path("/usr"), Path("/bin"), Path("/usr").resolve(), Path("/bin").resolve())
+            for py_candidate in (
+                Path(os.path.abspath(self.python_executable)),
+                Path(os.path.abspath(self.python_executable)).resolve(),
+            ):
+                cand_bin = py_candidate.parent
+                cand_root = cand_bin.parent if cand_bin.name == "bin" else cand_bin
+                cand_resolved = cand_root.resolve()
+                if not cand_resolved.is_dir():
+                    continue
+                if any(cand_resolved == sp or cand_resolved.is_relative_to(sp) for sp in system_prefixes):
+                    continue
+                if self.run_root.is_relative_to(cand_resolved) or repo_root_resolved.is_relative_to(cand_resolved):
+                    continue
+                if cand_resolved not in extra_ro_binds:
+                    extra_ro_binds.append(cand_resolved)
+                if cand_bin.name == "bin":
+                    bin_str = str(cand_bin)
+                    if bin_str not in path_prefix:
+                        path_prefix.append(bin_str)
+
             if bubblewrap:
                 command = [bubblewrap, "--unshare-all", "--die-with-parent", "--new-session"]
                 for system in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
@@ -1297,6 +1321,8 @@ class LocalSubprocessRunner:
                         command += ["--symlink", os.readlink(path), system]
                     elif path.is_dir():
                         command += ["--ro-bind", system, system]
+                for env_dir in extra_ro_binds:
+                    command += ["--ro-bind", str(env_dir), str(env_dir)]
                 command += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                             "--dir", "/inputs", "--dir", "/tmp/mpl",
                             "--ro-bind" if read_only else "--bind", str(code_copy), "/code",
@@ -1314,7 +1340,8 @@ class LocalSubprocessRunner:
                                             mounted=mounted, mode=mode, read_only=read_only)
                 command = ["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private",
                            "--pid", "--fork", "--kill-child", "bash", "-c", script]
-            environment = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp",
+            path_env = ":".join([*path_prefix, "/usr/bin", "/bin"]) if path_prefix else "/usr/bin:/bin"
+            environment = {"PATH": path_env, "HOME": "/tmp", "TMPDIR": "/tmp",
                            "MPLCONFIGDIR": "/tmp/mpl", "PYTHONDONTWRITEBYTECODE": "1",
                            "PYTHONPATH": "/support", "LAION_GUARDS_PATH": "/out/guards.json",
                            "LAION_SHARDS_DIR": "/shards", "LAION_OUT_DIR": "/out",
