@@ -226,10 +226,12 @@ def _resolve_input_asset_file(
     if not resolved_asset.is_relative_to(base_inputs) or resolved_asset == base_inputs:
         raise PermissionError(f"Asset path escapes inputs root: {asset_name!r}")
 
+    single_file_name = ""
     if asset_entry.is_file():
         if rel_norm and rel_norm != asset_entry.name:
             raise FileNotFoundError(f"Single-file asset {asset_name!r} has no child path {rel_norm!r}")
         target = resolved_asset
+        single_file_name = asset_entry.name
         effective_rel = ""
     else:
         if not rel_norm:
@@ -263,6 +265,9 @@ def _resolve_input_asset_file(
             for sub in subpaths:
                 clean_sub = str(sub or "").strip().strip("/")
                 if clean_sub == "":
+                    allowed = True
+                    break
+                if single_file_name and clean_sub == single_file_name and effective_rel == "":
                     allowed = True
                     break
                 if effective_rel == clean_sub or effective_rel.startswith(clean_sub + "/"):

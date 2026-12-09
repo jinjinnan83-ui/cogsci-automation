@@ -393,6 +393,19 @@ def _row_to_issue(row: sqlite3.Row, blockers: list[str]) -> dict:
     }
 
 
+_PRODUCES_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
+
+
+def _produces_ids(raw: object, label: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or any(
+        not isinstance(item, str) or not _PRODUCES_ID_RE.fullmatch(item) for item in raw
+    ):
+        raise ValueError(f"{label} must be a list of [A-Za-z0-9_.-] ids")
+    return list(dict.fromkeys(raw))
+
+
 def _task_metadata_payload(task: dict) -> dict:
     primary_claims = (
         list(task["primary_claims"]) if "primary_claims" in task else list(task.get("claims", []))
@@ -404,6 +417,8 @@ def _task_metadata_payload(task: dict) -> dict:
         "owned_files": list(task.get("owned_files", [])),
         "contract_slices": list(task.get("contract_slices", [])),
     }
+    if "produces" in task:
+        meta["produces"] = _produces_ids(task.get("produces"), "produces")
     if isinstance(task.get("kind"), str) and task["kind"].strip():
         meta["kind"] = task["kind"].strip()
     if isinstance(task.get("stage_dir"), str) and task["stage_dir"].strip():
@@ -426,6 +441,8 @@ def _issue_to_plan_task(issue: dict, *, depends_on_override: Sequence[str] | Non
         "contract_slices": list(meta.get("contract_slices") or []),
         "depends_on": list(issue.get("depends_on") or []) if depends_on_override is None else list(depends_on_override),
     }
+    if "produces" in meta:
+        task["produces"] = _produces_ids(meta.get("produces"), "metadata.produces")
     if isinstance(meta.get("kind"), str) and meta["kind"].strip():
         task["kind"] = meta["kind"].strip()
     if isinstance(meta.get("stage_dir"), str) and meta["stage_dir"].strip():

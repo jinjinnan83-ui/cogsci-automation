@@ -1744,6 +1744,7 @@ def evaluate_ready_for_full(
                 mode="check",
                 upstream_out_dirs=up_dirs,
                 is_final=is_final_eval,
+                produced_artifact_ids=_produces_for_task(run_root, eff_tid),
             )
             for item in decl_report.get("results") or []:
                 if not item.get("passed"):
@@ -1893,6 +1894,20 @@ def get_intermediate_stage_info(root: Path, task_id: str) -> dict | None:
             "legacy_fit": stage_dir == "fit" and task_id == "fit",
             "checks": [str(c) for c in checks if isinstance(c, str)],
         }
+    return None
+
+
+def _produces_for_task(run_root: Path | None, task_id: str | None) -> list[str] | None:
+    """Logical artifact ids this Beads task declares, when that list is non-empty."""
+    if run_root is None or not task_id:
+        return None
+    for issue in _load_active_beads_issues(Path(run_root)):
+        if issue.get("id") != task_id:
+            continue
+        raw = (issue.get("metadata") or {}).get("produces") or []
+        if isinstance(raw, list) and raw:
+            return [str(item) for item in raw]
+        return None
     return None
 
 
@@ -2849,6 +2864,7 @@ def validate_and_test_staged_tree(
                 mode="check",
                 upstream_out_dirs=up_dirs,
                 is_final=(stage_info is None),
+                produced_artifact_ids=_produces_for_task(run_root, task_id),
             )
         except DeclarativeCheckError as exc:
             raise GuardValidationError(exc.error_code, str(exc)) from exc

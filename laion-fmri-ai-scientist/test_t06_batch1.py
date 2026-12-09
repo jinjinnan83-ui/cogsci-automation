@@ -503,5 +503,59 @@ class RealSandboxTests(unittest.TestCase):
         self.assertIn("sandbox_inputs_ok", log)
 
 
+class FollowupFixTests(unittest.TestCase):
+    def test_produces_round_trips_through_task_metadata(self):
+        from beads_host import _issue_to_plan_task, _task_metadata_payload
+
+        meta = _task_metadata_payload({
+            "claims": ["c1"],
+            "checks": [],
+            "owned_files": ["analysis.py"],
+            "produces": ["trial_summary", "trial_summary"],
+        })
+        self.assertEqual(meta["produces"], ["trial_summary"])
+        restored = _issue_to_plan_task({
+            "id": "extract_v2",
+            "title": "Extract",
+            "metadata": meta,
+            "depends_on": [],
+        })
+        self.assertEqual(restored["produces"], ["trial_summary"])
+        self.assertEqual(_task_metadata_payload(restored)["produces"], ["trial_summary"])
+        untouched = _task_metadata_payload({"claims": [], "checks": [], "owned_files": []})
+        self.assertNotIn("produces", untouched)
+        with self.assertRaises(ValueError):
+            _task_metadata_payload({"produces": ["../old"]})
+
+    def test_single_file_asset_accepts_its_own_name(self):
+        from primitives import load_input_table
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = root / "inputs"
+            inputs.mkdir()
+            target = inputs / "events"
+            target.write_text("subject_id,rt\ns1,400\n", encoding="utf-8")
+            out = root / "out"
+            out.mkdir()
+            old_guards = os.environ.get("LAION_GUARDS_PATH")
+            os.environ["LAION_GUARDS_PATH"] = str(out / "guards.json")
+            try:
+                plan = root / "plan.json"
+                plan.write_text(json.dumps({"data_access": {"events": ["events"]}}), encoding="utf-8")
+                table = load_input_table("events", "events", inputs_root=inputs, plan_path=plan)
+                self.assertEqual(table["n_rows"], 1)
+                plan.write_text(json.dumps({"data_access": {"events": [""]}}), encoding="utf-8")
+                self.assertEqual(load_input_table("events", "", inputs_root=inputs, plan_path=plan)["n_rows"], 1)
+                plan.write_text(json.dumps({"data_access": {"events": ["other"]}}), encoding="utf-8")
+                with self.assertRaises(PermissionError):
+                    load_input_table("events", "events", inputs_root=inputs, plan_path=plan)
+            finally:
+                if old_guards is None:
+                    os.environ.pop("LAION_GUARDS_PATH", None)
+                else:
+                    os.environ["LAION_GUARDS_PATH"] = old_guards
+
+
 if __name__ == "__main__":
     unittest.main()
