@@ -1280,6 +1280,11 @@ class Reproduction:
             if not (self.root / "audit.json").is_file():
                 raise ValueError("Locked plan lacks its audit record")
             audit = read_json(self.root / "audit.json")
+            if audit.get("independent_model_review") is False:
+                raise ValueError(
+                    "Locked plan was produced by host structural --lock-and-check without independent model review; "
+                    "use a fresh output directory or --revise-plan to run independent plan review"
+                )
             if audit.get("plan_sha256") != sha256_file(path) or audit.get("verdict") != "PASS":
                 raise ValueError("Audit and locked plan disagree")
             validate_plan(plan, legacy_identifiers=True)

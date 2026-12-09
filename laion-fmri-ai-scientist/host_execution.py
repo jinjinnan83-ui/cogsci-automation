@@ -981,6 +981,10 @@ def _normalize_single_stage_task(raw: dict, plan: dict, *, run_root: Path) -> di
         "depends_on": deps,
         "owned_files": owned,
     }
+    if "produces" in raw and raw.get("produces") is not None:
+        from beads_host import _produces_ids
+
+        task["produces"] = _produces_ids(raw.get("produces"), f"Task {tid!r} produces")
 
     if kind == "fit_artifacts":
         if raw.get("claims") or raw.get("checks"):
@@ -1092,6 +1096,16 @@ def validate_pipeline_dag_topology(plan: dict, tasks: Sequence[dict]) -> dict:
         if sdir in stage_dirs:
             raise ValueError(f"Stages {stage_dirs[sdir]!r} and {st['id']!r} collide on stage_dir {sdir!r}")
         stage_dirs[sdir] = st["id"]
+
+    produced_owners: dict[str, str] = {}
+    for t in tasks:
+        for art_id in t.get("produces") or []:
+            prev = produced_owners.get(art_id)
+            if prev is not None and prev != t["id"]:
+                raise ValueError(
+                    f"Tasks {prev!r} and {t['id']!r} both claim produces artifact_id {art_id!r}"
+                )
+            produced_owners[art_id] = t["id"]
 
     final_id = finals[0]["id"]
     deps_by_id = {t["id"]: list(t.get("depends_on") or []) for t in tasks}
@@ -1290,6 +1304,7 @@ class HostExecutionEngine:
                 "ready": tid in ready_set,
                 "depends_on": list(issue.get("depends_on") or []),
                 "owned_files": list(meta.get("owned_files") or []),
+                "produces": list(meta.get("produces") or []),
                 "attempt": att_view,
                 "frozen_artifacts": frozen_inv.get(tid),
                 "memory_summary": mem_summary,

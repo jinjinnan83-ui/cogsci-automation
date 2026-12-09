@@ -771,5 +771,165 @@ class ReadyForFullCoverageTests(unittest.TestCase):
             self.assertTrue(any("CHECK_COVERAGE_GAP" in reason for reason in replaced["blocking_reasons"]))
 
 
+class Batch1ReviewFixesTests(unittest.TestCase):
+    @staticmethod
+    def _generic_plan(**extra) -> dict:
+        base = {
+            "domain": "generic",
+            "response_source": "none",
+            "rois": [],
+            "conditions": [],
+            "preprocessing_chain": [],
+            "paper_code_conflicts": [],
+            "undisclosed_assumptions": [],
+            "claims": [{"id": "c1", "source": "s", "prediction": "p", "primary_metric": "m1"}],
+            "statistics": [],
+            "checks": [],
+            "data_access": {},
+        }
+        base.update(extra)
+        return base
+
+    def test_plan_and_audit_rejects_lock_and_check_structural_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = ra.Reproduction.__new__(ra.Reproduction)
+            run.root = root
+            run.work = root / "execution"
+            run.code = root / "candidate"
+            run.work.mkdir()
+            run.code.mkdir()
+            run.assets = {}
+            run.domain = "generic"
+            run.args = SimpleNamespace(gpu=False, turns=10, seconds=60)
+
+            plan = self._generic_plan()
+            plan_path = root / "plan.locked.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            (root / "audit.json").write_text(json.dumps({
+                "verdict": "PASS",
+                "blocking_issues": [],
+                "plan_sha256": sha256_file(plan_path),
+                "reviewer": "host-structural-lock",
+                "independent_model_review": False,
+            }), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "independent model review"):
+                run.plan_and_audit()
+
+    def test_coordinator_propose_and_split_preserve_produces_and_reject_duplicate_owner(self):
+        from beads_host import open_host_beads
+        from host_execution import HostExecutionEngine
+        from repo_contract import lock_repo_contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = ra.Reproduction.__new__(ra.Reproduction)
+            run.root = root
+            run.work = root / "execution"
+            run.code = root / "candidate"
+            run.work.mkdir()
+            run.code.mkdir()
+            run.assets = {}
+            run.inputs = {}
+            run.domain = "generic"
+            run.worker_turns = 8
+            run.args = SimpleNamespace(gpu=False, turns=20, seconds=60, context_bytes=64_000)
+
+            plan = self._generic_plan(
+                declarative_checks=[{
+                    "id": "c_summary",
+                    "artifact_id": "trial_summary",
+                    "rule": "schema_columns",
+                    "artifact": "trial_summary.csv",
+                    "required_columns": ["subject_id"],
+                }],
+            )
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            engine = HostExecutionEngine(run, store, plan, {"milestones": [], "notes": []})
+
+            # Duplicate produces across two tasks must fail closed upfront.
+            with self.assertRaisesRegex(ValueError, "both claim produces"):
+                engine.apply("propose_task_graph", {
+                    "rationale": "Duplicate produces should fail",
+                    "tasks": [
+                        {
+                            "id": "prep_a",
+                            "kind": "artifact_stage",
+                            "title": "Prep A",
+                            "depends_on": [],
+                            "owned_files": ["stages/prep_a/reproduce.sh", "stages/prep_a/run.py"],
+                            "produces": ["trial_summary"],
+                        },
+                        {
+                            "id": "final_eval",
+                            "kind": "final_pipeline",
+                            "title": "Final",
+                            "depends_on": ["prep_a"],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                            "produces": ["trial_summary"],
+                        },
+                    ],
+                })
+
+            # Valid proposes preserves `produces` in Beads metadata and snapshot().
+            res = engine.apply("propose_task_graph", {
+                "rationale": "Single producer owns trial_summary",
+                "tasks": [
+                    {
+                        "id": "prep_a",
+                        "kind": "artifact_stage",
+                        "title": "Prep A",
+                        "depends_on": [],
+                        "owned_files": ["stages/prep_a/reproduce.sh", "stages/prep_a/run.py"],
+                        "produces": ["trial_summary"],
+                    },
+                    {
+                        "id": "final_eval",
+                        "kind": "final_pipeline",
+                        "title": "Final",
+                        "depends_on": ["prep_a"],
+                        "owned_files": ["reproduce.sh", "analysis.py"],
+                    },
+                ],
+            })
+            self.assertTrue(res["ok"])
+            snap = engine.snapshot()
+            by_id = {t["id"]: t for t in snap["beads_dag"]}
+            self.assertEqual(by_id["prep_a"]["produces"], ["trial_summary"])
+            self.assertEqual(by_id["final_eval"]["produces"], [])
+
+            # Splitting prep_a preserves `produces` onto the renamed child task.
+            split_res = engine.apply("split_task", {
+                "parent_task_id": "prep_a",
+                "reason": "Separate loading and summary",
+                "handoff_task_ids": ["prep_summary"],
+                "subtasks": [
+                    {
+                        "id": "prep_load",
+                        "kind": "artifact_stage",
+                        "title": "Load raw",
+                        "depends_on": [],
+                        "owned_files": ["stages/prep_load/reproduce.sh", "stages/prep_load/run.py"],
+                    },
+                    {
+                        "id": "prep_summary",
+                        "kind": "artifact_stage",
+                        "title": "Build summary",
+                        "depends_on": ["prep_load"],
+                        "owned_files": ["stages/prep_summary/reproduce.sh", "stages/prep_summary/run.py"],
+                        "produces": ["trial_summary"],
+                    },
+                ],
+            })
+            self.assertTrue(split_res["ok"])
+            snap2 = engine.snapshot()
+            by_id2 = {t["id"]: t for t in snap2["beads_dag"]}
+            self.assertEqual(by_id2["prep_summary"]["produces"], ["trial_summary"])
+            self.assertEqual(by_id2["prep_load"]["produces"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

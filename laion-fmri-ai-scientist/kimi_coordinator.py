@@ -82,6 +82,14 @@ COORDINATOR_TOOLS = [
                                 "stage_dir": {"type": "string"},
                                 "depends_on": {"type": "array", "items": {"type": "string"}},
                                 "owned_files": {"type": "array", "items": {"type": "string"}},
+                                "produces": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": (
+                                        "Optional stable logical artifact_ids produced by this task "
+                                        "(binds plan.declarative_checks[*].artifact_id across renames/splits)."
+                                    ),
+                                },
                                 "claims": {"type": "array", "items": {"type": "string"}},
                                 "checks": {"type": "array", "items": {"type": "string"}},
                                 "inherit_files": {
@@ -187,6 +195,14 @@ COORDINATOR_TOOLS = [
                                 "stage_dir": {"type": "string"},
                                 "depends_on": {"type": "array", "items": {"type": "string"}},
                                 "owned_files": {"type": "array", "items": {"type": "string"}},
+                                "produces": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": (
+                                        "Optional stable logical artifact_ids produced by this task "
+                                        "(binds plan.declarative_checks[*].artifact_id across renames/splits)."
+                                    ),
+                                },
                                 "claims": {"type": "array", "items": {"type": "string"}},
                                 "checks": {"type": "array", "items": {"type": "string"}},
                                 "inherit_files": {
