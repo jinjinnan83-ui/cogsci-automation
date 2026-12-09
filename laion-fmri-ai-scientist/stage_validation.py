@@ -1567,6 +1567,36 @@ def _verified_delta7_claim_ids(
     return covered
 
 
+def _saved_declarative_verifications(run_root: Path | None, current_task_id: str | None) -> list[dict]:
+    """Read declarative check reports already stored on other tasks' lease test reports."""
+    if run_root is None:
+        return []
+    leases = Path(run_root).resolve() / "execution" / "leases"
+    if not leases.is_dir():
+        return []
+    latest: dict[str, tuple[float, dict]] = {}
+    for path in leases.glob("*.test_report.json"):
+        if path.is_symlink():
+            continue
+        try:
+            doc = read_json(path)
+            stamp = path.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        task_id = str(doc.get("task_id") or "")
+        if not task_id or task_id == current_task_id:
+            continue
+        verification = doc.get("declarative_checks_verification")
+        if not isinstance(verification, dict) or not verification.get("mode"):
+            continue
+        previous = latest.get(task_id)
+        if previous is None or stamp >= previous[0]:
+            latest[task_id] = (stamp, verification)
+    return [item[1] for item in latest.values()]
+
+
 def evaluate_ready_for_full(
     *,
     code_dir: Path,
@@ -1727,7 +1757,7 @@ def evaluate_ready_for_full(
 
     decl_report: dict | None = None
     if plan.get("declarative_checks"):
-        from declarative_checks import DeclarativeCheckError, evaluate_declarative_checks
+        from declarative_checks import DeclarativeCheckError, close_check_coverage, evaluate_declarative_checks
 
         eff_tid = task_id or (assignments["final_task_id"] if assignments is not None else "final_pipeline")
         is_final_eval = (
@@ -1750,6 +1780,10 @@ def evaluate_ready_for_full(
             for item in decl_report.get("results") or []:
                 if not item.get("passed"):
                     blocking.append(f"[DECLARATIVE_CHECK_FAILED] {item['id']} ({item['rule']}): {item['message']}")
+            if is_final_eval:
+                coverage_reports = _saved_declarative_verifications(run_root, eff_tid)
+                coverage_reports.append(decl_report)
+                close_check_coverage(plan, mode="check", reports=coverage_reports)
         except DeclarativeCheckError as exc:
             blocking.append(f"[{exc.error_code}] {exc}")
 

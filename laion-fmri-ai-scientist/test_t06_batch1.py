@@ -627,5 +627,87 @@ class FollowupFixTests(unittest.TestCase):
                     os.environ["LAION_GUARDS_PATH"] = old_guards
 
 
+class ReadyForFullCoverageTests(unittest.TestCase):
+    def test_ready_for_full_closes_coverage_after_task_rename(self):
+        from stage_validation import evaluate_ready_for_full
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = root / "candidate"
+            code.mkdir()
+            (code / "reproduce.sh").write_text("#!/bin/bash\ntrue\n", encoding="utf-8")
+            out = root / "out"
+            out.mkdir()
+            (out / "guards.json").write_text(
+                json.dumps({"called": [], "protocols_used": [], "events": {}}),
+                encoding="utf-8",
+            )
+            (out / "smoke.csv").write_text("claim_id,metric,value\nc1,m1,1.0\n", encoding="utf-8")
+            plan = {
+                "claims": [{"id": "c1", "source": "s", "prediction": "p", "primary_metric": "m1"}],
+                "rois": [],
+                "conditions": [],
+                "preprocessing_chain": [],
+                "paper_code_conflicts": [],
+                "undisclosed_assumptions": [],
+                "response_source": "none",
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+                "declarative_checks": [{
+                    "id": "beh_schema",
+                    "stage": "extract_trials",
+                    "artifact_id": "trial_summary",
+                    "rule": "schema_columns",
+                    "artifact": "trial_summary.csv",
+                    "required_columns": ["subject_id"],
+                    "min_rows": 1,
+                    "modes": ["check"],
+                }],
+            }
+            (root / "initial_code_plan.json").write_text(json.dumps({
+                "tasks": [{
+                    "id": "prep_only",
+                    "kind": "artifact_stage",
+                    "stage_dir": "stages/prep_only",
+                    "claims": [],
+                    "checks": [],
+                    "owned_files": ["stages/prep_only/reproduce.sh"],
+                }],
+            }), encoding="utf-8")
+
+            blocked = evaluate_ready_for_full(
+                code_dir=code, out_dir=out, plan=plan, run_root=root, task_id="final_now",
+            )
+            local = blocked["declarative_checks"]
+            self.assertEqual(local["checked_count"], 0)
+            self.assertTrue(local["passed"])
+            self.assertFalse(blocked["ready"])
+            self.assertTrue(any("CHECK_COVERAGE_GAP" in reason for reason in blocked["blocking_reasons"]))
+
+            intermediate = evaluate_ready_for_full(
+                code_dir=code, out_dir=out, plan=plan, run_root=root, task_id="prep_only",
+            )
+            self.assertTrue(intermediate["ready"], intermediate["blocking_reasons"])
+            self.assertFalse(any("CHECK_COVERAGE_GAP" in reason for reason in intermediate["blocking_reasons"]))
+
+            stage_out = root / "stage_out"
+            stage_out.mkdir()
+            (stage_out / "trial_summary.csv").write_text("subject_id\ns1\n", encoding="utf-8")
+            executed = evaluate_declarative_checks(
+                plan, task_id="extract_trials", out_dir=stage_out, mode="check", is_final=False,
+            )
+            leases = root / "execution" / "leases"
+            leases.mkdir(parents=True)
+            (leases / "lease-old.test_report.json").write_text(json.dumps({
+                "task_id": "extract_trials",
+                "declarative_checks_verification": executed,
+            }), encoding="utf-8")
+            opened = evaluate_ready_for_full(
+                code_dir=code, out_dir=out, plan=plan, run_root=root, task_id="final_now",
+            )
+            self.assertTrue(opened["ready"], opened["blocking_reasons"])
+
+
 if __name__ == "__main__":
     unittest.main()
