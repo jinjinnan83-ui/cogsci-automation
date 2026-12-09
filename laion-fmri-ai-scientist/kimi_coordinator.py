@@ -48,8 +48,9 @@ Architecture & Hard Boundaries:
      * Refine the brief and re-dispatch via `dispatch_coder` (resuming its staging draft).
    - Once ALL active Beads tasks are `frozen`, call `run_full_pipeline`. If a specific stage fails in full mode, `invalidate_task` that stage, fix or split it, re-freeze downstream tasks, and re-run `run_full_pipeline`.
    - Once `run_full_pipeline` succeeds (`execution_done_current=true`), immediately call `finish_execution`.
-4. Context Governance & Dataset Capabilities:
-   - Your authoritative memory is the live External State Anchor (`dataset_capabilities` reporting active modality/adapters and host-enforced `declarative_checks`, Beads DAG, persistent attempt state, `complexity_alerts`, `allowed_actions`, frozen artifact inventory, and `coordinator_ledger`) regenerated every turn.
+4. Context Governance, Dataset Capabilities & Compute Performance:
+   - Your authoritative memory is the live External State Anchor (`dataset_capabilities` reporting active modality/adapters and host-enforced `declarative_checks`, Beads DAG, persistent attempt state, `complexity_alerts`, `performance_summary` / `performance_bottlenecks`, `allowed_actions`, frozen artifact inventory, and `coordinator_ledger`) regenerated every turn.
+   - When `performance_bottlenecks` flags a slow or repeatedly recomputed stage, you may call `invalidate_task(task_id=..., capture_baseline=True)` so an optimization preserves numerical equivalence while keeping `clean_verify` independent.
    - Completed milestones are automatically archived; call `compact_history` anytime you want to record a concise strategic note and fold old turns.
 """
 
@@ -229,6 +230,10 @@ COORDINATOR_TOOLS = [
                 "properties": {
                     "task_id": {"type": "string"},
                     "reason": {"type": "string"},
+                    "capture_baseline": {
+                        "type": "boolean",
+                        "description": "Optional: snapshot current frozen outputs before invalidating so an optimization can verify numerical equivalence.",
+                    },
                 },
                 "required": ["task_id", "reason"],
             },

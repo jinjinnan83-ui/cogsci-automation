@@ -1050,8 +1050,8 @@ class Reproduction:
                if self.execution_mode == "staged" else {}),
             "stage_modules": {name: sha256_file(ROOT / name) for name in (
                 "capability_catalog.py", "declarative_checks.py", "host_execution.py", "kimi_coordinator.py",
-                "staged_execution.py", "stage_review.py", "stage_validation.py", "task_memory.py",
-                "task_staging.py", "beads_host.py", "prompt_assembler.py", "repo_contract.py",
+                "performance_profiler.py", "staged_execution.py", "stage_review.py", "stage_validation.py",
+                "task_memory.py", "task_staging.py", "beads_host.py", "prompt_assembler.py", "repo_contract.py",
             )},
             "runner": sha256_file(Path(__file__).resolve()),
             "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),
@@ -1474,19 +1474,51 @@ class Reproduction:
 
     def run_pipeline(self, code: Path, output: Path, shards: Path, mode: str, *, clean=False) -> dict:
         """Run upstream artifact stages in topological isolation and expose verified outputs read-only."""
+        from performance_profiler import (
+            capture_rusage_snapshot,
+            diff_rusage_snapshot,
+            evaluate_performance_bottlenecks,
+            measure_dir_stats,
+            record_stage_performance,
+        )
+
         ev_mode = "clean_verify" if clean else mode
+        gpu_used = bool(getattr(getattr(self, "args", None), "gpu", False))
         dag = self._beads_pipeline_stages()
         if dag is not None:
             inter_stages, final_task = dag
             if not inter_stages:
+                final_id = final_task["id"] if final_task is not None else "final_pipeline"
+                t0 = time.perf_counter()
+                ru0 = capture_rusage_snapshot()
+                in_bytes, _ = measure_dir_stats(code)
                 res_single = self.run_container(code, output, shards, mode, read_only=True)
+                wall_s = time.perf_counter() - t0
+                ru_diff = diff_rusage_snapshot(ru0, capture_rusage_snapshot())
+                out_bytes, out_count = measure_dir_stats(output)
+                record_stage_performance(
+                    self.root,
+                    final_id,
+                    mode=ev_mode,
+                    wall_seconds=wall_s,
+                    cpu_user_seconds=ru_diff["cpu_user_seconds"],
+                    cpu_system_seconds=ru_diff["cpu_system_seconds"],
+                    max_rss_mb=ru_diff["max_rss_mb"],
+                    gpu_used=gpu_used,
+                    input_bytes=in_bytes,
+                    output_bytes=out_bytes,
+                    output_file_count=out_count,
+                    cache_hit=False,
+                    exit_code=int(res_single.get("exit_code", 0)),
+                )
                 self._attach_final_declarative_evidence(
                     res_single,
                     code=code,
                     output=output,
                     ev_mode=ev_mode,
-                    final_id=final_task["id"] if final_task is not None else "final_pipeline",
+                    final_id=final_id,
                 )
+                res_single["performance_summary"] = evaluate_performance_bottlenecks(self.root)
                 return res_single
             from declarative_checks import DeclarativeCheckError, assert_declarative_checks_pass
             from stage_validation import (
@@ -1533,12 +1565,30 @@ class Reproduction:
                     "mode": mode, "inputs": self.inputs, "gpu": self.args.gpu, "plan": plan_sha,
                 })
                 record = cache / (key + ".json")
+                in_bytes = measure_dir_stats(stage_dir)[0] + sum(
+                    measure_dir_stats(p)[0] for p in upstream_outs.values()
+                )
                 if record.exists() and not clean:
+                    t0 = time.perf_counter()
                     saved = read_json(record)
                     stage_out = cache / saved["directory"]
                     if stage_out.parent != cache or stage_out.is_symlink() or file_map(stage_out) != saved["files"]:
                         raise ValueError(f"Frozen artifacts for stage {tid!r} differ from the host record")
                     files = saved["files"]
+                    out_bytes, out_count = measure_dir_stats(stage_out)
+                    record_stage_performance(
+                        self.root,
+                        tid,
+                        mode=ev_mode,
+                        wall_seconds=time.perf_counter() - t0,
+                        gpu_used=False,
+                        input_bytes=in_bytes,
+                        output_bytes=out_bytes,
+                        output_file_count=out_count,
+                        cache_hit=True,
+                        exit_code=0,
+                        stage_dir=stage.get("stage_dir"),
+                    )
                 else:
                     attempt = f"{tid}-{uuid.uuid4().hex[:12]}"
                     stage_out = cache / attempt
@@ -1548,7 +1598,28 @@ class Reproduction:
                     if upstream_outs:
                         merge_guards_files(upstream_outs.values(), stage_out)
                     kwargs = {"stage_outputs": upstream_outs} if upstream_outs else {}
+                    t0 = time.perf_counter()
+                    ru0 = capture_rusage_snapshot()
                     result = self.run_container(stage_dir, stage_out, stage_shards, mode, read_only=True, **kwargs)
+                    wall_s = time.perf_counter() - t0
+                    ru_diff = diff_rusage_snapshot(ru0, capture_rusage_snapshot())
+                    out_bytes, out_count = measure_dir_stats(stage_out)
+                    record_stage_performance(
+                        self.root,
+                        tid,
+                        mode=ev_mode,
+                        wall_seconds=wall_s,
+                        cpu_user_seconds=ru_diff["cpu_user_seconds"],
+                        cpu_system_seconds=ru_diff["cpu_system_seconds"],
+                        max_rss_mb=ru_diff["max_rss_mb"],
+                        gpu_used=gpu_used,
+                        input_bytes=in_bytes,
+                        output_bytes=out_bytes,
+                        output_file_count=out_count,
+                        cache_hit=False,
+                        exit_code=int(result.get("exit_code", 0)),
+                        stage_dir=stage.get("stage_dir"),
+                    )
                     if result["exit_code"]:
                         raise StageExecutionFailure(
                             f"Stage {tid!r} failed ({result.get('log')}): {result.get('tail', '')}",
@@ -1631,9 +1702,32 @@ class Reproduction:
                 if final_deps
                 else dict(stage_out_map)
             )
+            final_id = final_task["id"] if final_task is not None else "final_pipeline"
+            fin_in_bytes = measure_dir_stats(code)[0] + sum(
+                measure_dir_stats(p)[0] for p in final_upstream.values()
+            )
+            fin_t0 = time.perf_counter()
+            fin_ru0 = capture_rusage_snapshot()
             final_res = self.run_analysis(code, output, shards, mode, stage_outputs=final_upstream)
+            fin_wall_s = time.perf_counter() - fin_t0
+            fin_ru_diff = diff_rusage_snapshot(fin_ru0, capture_rusage_snapshot())
+            fin_out_bytes, fin_out_count = measure_dir_stats(output)
+            record_stage_performance(
+                self.root,
+                final_id,
+                mode=ev_mode,
+                wall_seconds=fin_wall_s,
+                cpu_user_seconds=fin_ru_diff["cpu_user_seconds"],
+                cpu_system_seconds=fin_ru_diff["cpu_system_seconds"],
+                max_rss_mb=fin_ru_diff["max_rss_mb"],
+                gpu_used=gpu_used,
+                input_bytes=fin_in_bytes,
+                output_bytes=fin_out_bytes,
+                output_file_count=fin_out_count,
+                cache_hit=False,
+                exit_code=int(final_res.get("exit_code", 0)),
+            )
             if final_res.get("exit_code") == 0 and has_upstream_checks and final_task is not None:
-                final_id = final_task["id"]
                 final_checks = list(((final_task.get("metadata") or {}).get("checks")) or [])
                 final_owned = list(((final_task.get("metadata") or {}).get("owned_files")) or [])
                 final_scope = _resolve_check_scope_files(self.root, code, final_id, final_owned or None)
@@ -1714,6 +1808,7 @@ class Reproduction:
                 upstream_outs=final_upstream,
                 stage_decl_reports=stage_decl_reports,
             )
+            final_res["performance_summary"] = evaluate_performance_bottlenecks(self.root)
             return final_res
 
         fit = code / "fit"

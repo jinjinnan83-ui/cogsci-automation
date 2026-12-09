@@ -23,18 +23,24 @@ from typing import Any, Callable, Mapping, Sequence
 from beads_host import BEADS_DB_FILENAME, BEADS_DIRNAME, COMPLETED_STATUSES, HostBeadsStore, open_host_beads
 from capability_catalog import describe_dataset
 from declarative_checks import validate_declarative_checks_spec
+from performance_profiler import (
+    DEFAULT_EQUIV_ATOL,
+    DEFAULT_EQUIV_RTOL,
+    PERFORMANCE_PROFILE_FILENAME,
+    capture_optimization_baseline,
+    evaluate_performance_bottlenecks,
+    verify_stage_optimization_equivalence,
+)
 from prompt_assembler import validate_assembler_slice_specs
 from repo_contract import (
     atomic_json,
     canonical_sha256,
-    lock_repo_contract,
     read_json,
     sha256_file,
 )
 from stage_review import (
     _serial_lock,
     invalidate_task_and_propagate_stale,
-    resume_staged_transactions,
 )
 from stage_validation import (
     STAGE_DIR_RE,
@@ -1338,6 +1344,19 @@ class HostExecutionEngine:
             "declarative_checks": [{"id": s["id"], "rule": s["rule"], "stage": s["stage"]} for s in decl_specs],
         }
 
+        perf_path = self.run.root / "execution" / PERFORMANCE_PROFILE_FILENAME
+        perf_summary = (
+            evaluate_performance_bottlenecks(self.run.root)
+            if perf_path.is_file()
+            else {
+                "total_wall_seconds": 0.0,
+                "task_count": 0,
+                "bottleneck_count": 0,
+                "bottlenecks": [],
+                "tasks": {},
+            }
+        )
+
         snap = {
             "locked_plan_summary": {
                 "response_source": self.plan.get("response_source", "measured"),
@@ -1359,6 +1378,8 @@ class HostExecutionEngine:
                 "declarative_checks_count": len(decl_specs),
             },
             "dataset_capabilities": dataset_capabilities,
+            "performance_summary": perf_summary,
+            "performance_bottlenecks": perf_summary.get("bottlenecks", []),
             "environment": self.run.environment_note(self.plan),
             "beads_dag": dag_view,
             "complexity_alerts": complexity_alerts,
@@ -1784,6 +1805,20 @@ class HostExecutionEngine:
                 raise ValueError("invalidate_task is not allowed when worker budget is exhausted")
             tid = str(args.get("task_id") or "").strip()
             reason = str(args.get("reason") or "").strip()
+            baseline_info: dict[str, Any] | None = None
+            if bool(args.get("capture_baseline")):
+                try:
+                    cur_manifest = resolve_frozen_stage_manifest(self.run.root, [tid])
+                    out_dir = (cur_manifest.get(tid) or {}).get("out_dir")
+                    if isinstance(out_dir, Path) and out_dir.is_dir():
+                        baseline_info = capture_optimization_baseline(
+                            self.run.root,
+                            tid,
+                            out_dir,
+                            mode="check",
+                        )
+                except Exception:  # noqa: BLE001
+                    baseline_info = None
             inv_res = invalidate_task_and_propagate_stale(
                 self.run.root, tid, beads_store=self.store, reason=reason, actor="host"
             )
@@ -1801,9 +1836,10 @@ class HostExecutionEngine:
                     "root_task_id": tid,
                     "downstream_task_ids": inv_res.get("downstream_task_ids", []),
                     "reason": reason[:300],
+                    **({"baseline_id": baseline_info["baseline_id"]} if isinstance(baseline_info, dict) else {}),
                 },
             )
-            return inv_res
+            return {**inv_res, **({"optimization_baseline": baseline_info} if baseline_info is not None else {})}
 
         if command == "inspect_stage_artifact":
             return inspect_stage_artifact(self.run, args)
@@ -1895,6 +1931,25 @@ class HostExecutionEngine:
             return {"ok": True, "status": "execution_finished"}
 
         raise ValueError(f"Unknown coordinator tool: {command!r}")
+
+    def verify_optimization_equivalence(
+        self,
+        task_id: str,
+        candidate_out_dir: Path,
+        *,
+        baseline_id: str | None = None,
+        rtol: float = DEFAULT_EQUIV_RTOL,
+        atol: float = DEFAULT_EQUIV_ATOL,
+    ) -> dict[str, Any]:
+        """Compare candidate outputs against a previously captured stage optimization baseline."""
+        return verify_stage_optimization_equivalence(
+            self.run.root,
+            task_id,
+            candidate_out_dir,
+            baseline_id=baseline_id,
+            rtol=rtol,
+            atol=atol,
+        )
 
     def verify_final_invariants(self) -> None:
         """Verify all tasks are frozen, candidate matches freeze manifest, and full run succeeded."""

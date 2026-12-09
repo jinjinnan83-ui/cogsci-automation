@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import uuid
 from pathlib import Path
@@ -2698,8 +2699,37 @@ def validate_and_test_staged_tree(
     logs_dir = Path(run_root).resolve() / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
 
+    from performance_profiler import (
+        capture_rusage_snapshot,
+        diff_rusage_snapshot,
+        measure_dir_stats,
+        record_stage_performance,
+    )
+
+    in_bytes, _ = measure_dir_stats(staging_dir)
+    t0 = time.perf_counter()
+    ru0 = capture_rusage_snapshot()
     exec_result = _guarded_runner_call(
         Path(run_root), (out_dir, shards_dir, logs_dir), runner, staging_dir, out_dir, shards_dir, "check",
+    )
+    wall_s = time.perf_counter() - t0
+    ru_diff = diff_rusage_snapshot(ru0, capture_rusage_snapshot())
+    out_bytes, out_count = measure_dir_stats(out_dir)
+    record_stage_performance(
+        Path(run_root),
+        task_id,
+        mode="check",
+        wall_seconds=wall_s,
+        cpu_user_seconds=ru_diff["cpu_user_seconds"],
+        cpu_system_seconds=ru_diff["cpu_system_seconds"],
+        max_rss_mb=ru_diff["max_rss_mb"],
+        gpu_used=False,
+        input_bytes=in_bytes,
+        output_bytes=out_bytes,
+        output_file_count=out_count,
+        cache_hit=False,
+        exit_code=int(exec_result.get("exit_code", 0)),
+        stage_dir=(stage_info or {}).get("stage_dir"),
     )
 
     # Verify neither staging_dir nor stable candidate_dir changed during test execution.
@@ -2870,6 +2900,15 @@ def validate_and_test_staged_tree(
             "out_dir": out_dir.resolve().relative_to(Path(run_root).resolve()).as_posix(),
             "out_artifacts": out_artifacts,
             "out_tree_hash": canonical_sha256(out_artifacts),
+            "performance": {
+                "wall_seconds": round(wall_s, 4),
+                "cpu_user_seconds": round(ru_diff["cpu_user_seconds"], 4),
+                "cpu_system_seconds": round(ru_diff["cpu_system_seconds"], 4),
+                "max_rss_mb": ru_diff["max_rss_mb"],
+                "input_bytes": in_bytes,
+                "output_bytes": out_bytes,
+                "output_file_count": out_count,
+            },
         },
         "guards_verification": {
             "guards_sha256": sha256_file(guards_path),
