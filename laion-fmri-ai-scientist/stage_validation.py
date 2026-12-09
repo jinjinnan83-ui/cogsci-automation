@@ -1567,34 +1567,93 @@ def _verified_delta7_claim_ids(
     return covered
 
 
+def _active_task_ids(run_root: Path) -> set[str]:
+    """Tasks still in the live DAG. Beads wins over the initial plan snapshot."""
+    issues = _load_active_beads_issues(run_root)
+    if issues:
+        return {str(issue.get("id")) for issue in issues if issue.get("id")}
+    plan_path = run_root / "initial_code_plan.json"
+    if not plan_path.is_file() or plan_path.is_symlink():
+        return set()
+    try:
+        tasks = read_json(plan_path).get("tasks") or []
+    except (OSError, ValueError):
+        return set()
+    return {
+        str(task.get("id"))
+        for task in tasks
+        if isinstance(task, dict) and task.get("id")
+    }
+
+
+def _frozen_lease_by_task(run_root: Path) -> dict[str, str]:
+    """Current frozen lease for each task. Conflicting lease ids are dropped."""
+    path = run_root / "execution" / "freeze_manifest.json"
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        files = (read_json(path) or {}).get("files") or {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(files, dict):
+        return {}
+    leases: dict[str, str] = {}
+    conflicts: set[str] = set()
+    for meta in files.values():
+        if not isinstance(meta, dict):
+            continue
+        task_id = str(meta.get("task_id") or "")
+        lease_id = str(meta.get("lease_id") or "")
+        if not task_id or not lease_id:
+            continue
+        previous = leases.get(task_id)
+        if previous is not None and previous != lease_id:
+            conflicts.add(task_id)
+            continue
+        leases[task_id] = lease_id
+    for task_id in conflicts:
+        leases.pop(task_id, None)
+    return leases
+
+
 def _saved_declarative_verifications(run_root: Path | None, current_task_id: str | None) -> list[dict]:
-    """Read declarative check reports already stored on other tasks' lease test reports."""
+    """Declarative reports from the frozen lease of tasks that are still in the DAG.
+
+    A newer ``*.test_report.json`` left by a renamed or split task is ignored
+    unless ``freeze_manifest.json`` still names that lease.
+    """
     if run_root is None:
         return []
-    leases = Path(run_root).resolve() / "execution" / "leases"
+    resolved = Path(run_root).resolve()
+    leases = resolved / "execution" / "leases"
     if not leases.is_dir():
         return []
-    latest: dict[str, tuple[float, dict]] = {}
-    for path in leases.glob("*.test_report.json"):
-        if path.is_symlink():
+    active = _active_task_ids(resolved)
+    reports: list[dict] = []
+    for task_id, lease_id in _frozen_lease_by_task(resolved).items():
+        if task_id not in active or task_id == current_task_id:
+            continue
+        path = leases / f"{lease_id}.test_report.json"
+        if not path.is_file() or path.is_symlink():
             continue
         try:
             doc = read_json(path)
-            stamp = path.stat().st_mtime
         except (OSError, ValueError):
             continue
-        if not isinstance(doc, dict):
-            continue
-        task_id = str(doc.get("task_id") or "")
-        if not task_id or task_id == current_task_id:
+        if not isinstance(doc, dict) or str(doc.get("task_id") or "") != task_id:
             continue
         verification = doc.get("declarative_checks_verification")
-        if not isinstance(verification, dict) or not verification.get("mode"):
+        execution_out = str((doc.get("execution") or {}).get("out_dir") or "").strip()
+        recorded_out = str(verification.get("out_dir") or "").strip() if isinstance(verification, dict) else ""
+        if not isinstance(verification, dict) or not verification.get("mode") or not execution_out or not recorded_out:
             continue
-        previous = latest.get(task_id)
-        if previous is None or stamp >= previous[0]:
-            latest[task_id] = (stamp, verification)
-    return [item[1] for item in latest.values()]
+        try:
+            if Path(recorded_out).resolve() != (resolved / execution_out).resolve():
+                continue
+        except OSError:
+            continue
+        reports.append(verification)
+    return reports
 
 
 def evaluate_ready_for_full(

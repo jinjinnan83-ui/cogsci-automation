@@ -691,22 +691,75 @@ class ReadyForFullCoverageTests(unittest.TestCase):
             self.assertTrue(intermediate["ready"], intermediate["blocking_reasons"])
             self.assertFalse(any("CHECK_COVERAGE_GAP" in reason for reason in intermediate["blocking_reasons"]))
 
-            stage_out = root / "stage_out"
-            stage_out.mkdir()
-            (stage_out / "trial_summary.csv").write_text("subject_id\ns1\n", encoding="utf-8")
-            executed = evaluate_declarative_checks(
-                plan, task_id="extract_trials", out_dir=stage_out, mode="check", is_final=False,
+            retired_out = root / "retired_out"
+            retired_out.mkdir()
+            (retired_out / "trial_summary.csv").write_text("subject_id\ns1\n", encoding="utf-8")
+            retired = evaluate_declarative_checks(
+                plan, task_id="extract_trials", out_dir=retired_out, mode="check", is_final=False,
             )
             leases = root / "execution" / "leases"
             leases.mkdir(parents=True)
             (leases / "lease-old.test_report.json").write_text(json.dumps({
                 "task_id": "extract_trials",
+                "execution": {"out_dir": "retired_out"},
+                "declarative_checks_verification": retired,
+            }), encoding="utf-8")
+            stale = evaluate_ready_for_full(
+                code_dir=code, out_dir=out, plan=plan, run_root=root, task_id="final_now",
+            )
+            self.assertFalse(stale["ready"])
+            self.assertTrue(any("CHECK_COVERAGE_GAP" in reason for reason in stale["blocking_reasons"]))
+
+            stage_out = root / "stage_out"
+            stage_out.mkdir()
+            (stage_out / "trial_summary.csv").write_text("subject_id\ns1\n", encoding="utf-8")
+            executed = evaluate_declarative_checks(
+                plan,
+                task_id="extract_v2",
+                out_dir=stage_out,
+                mode="check",
+                produced_artifact_ids=["trial_summary"],
+                claimed_artifact_ids=["trial_summary"],
+            )
+            (root / "initial_code_plan.json").write_text(json.dumps({
+                "tasks": [
+                    {
+                        "id": "prep_only",
+                        "kind": "artifact_stage",
+                        "stage_dir": "stages/prep_only",
+                        "claims": [],
+                        "checks": [],
+                        "owned_files": ["stages/prep_only/reproduce.sh"],
+                    },
+                    {
+                        "id": "extract_v2",
+                        "kind": "artifact_stage",
+                        "stage_dir": "stages/extract_v2",
+                        "claims": [],
+                        "checks": [],
+                        "owned_files": ["stages/extract_v2/reproduce.sh"],
+                        "produces": ["trial_summary"],
+                    },
+                ],
+            }), encoding="utf-8")
+            (root / "execution" / "freeze_manifest.json").write_text(json.dumps({
+                "files": {
+                    "stages/extract_v2/reproduce.sh": {
+                        "task_id": "extract_v2",
+                        "lease_id": "lease-current",
+                    },
+                },
+            }), encoding="utf-8")
+            (leases / "lease-current.test_report.json").write_text(json.dumps({
+                "task_id": "extract_v2",
+                "execution": {"out_dir": "stage_out"},
                 "declarative_checks_verification": executed,
             }), encoding="utf-8")
             opened = evaluate_ready_for_full(
                 code_dir=code, out_dir=out, plan=plan, run_root=root, task_id="final_now",
             )
             self.assertTrue(opened["ready"], opened["blocking_reasons"])
+            self.assertFalse(any("CHECK_EVIDENCE_DUPLICATE" in reason for reason in opened["blocking_reasons"]))
 
 
 if __name__ == "__main__":
