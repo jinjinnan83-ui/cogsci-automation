@@ -10,6 +10,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from typing import Any, Sequence
 
 import numpy as np
 from scipy.integrate import quad
@@ -171,6 +172,219 @@ def load_stage_artifact(stage_id: str, name: str) -> dict[str, np.ndarray]:
     with np.load(target, allow_pickle=False) as raw:
         data = {k: np.asarray(raw[k]) for k in raw.files}
     record_guard("load_stage_artifact", stage=sid, artifact=target.relative_to(base).as_posix())
+    return data
+
+
+_GENERIC_FORBIDDEN_INPUT_SEGMENTS = frozenset({
+    "paper_source",
+    "laion复现参考",
+    "上下文备份.md",
+    "laion生成实验自动复现规范.md",
+})
+
+
+def _resolve_input_asset_file(
+    asset: str,
+    rel_path: str,
+    *,
+    inputs_root: Path | str | None = None,
+    plan_path: Path | str | None = None,
+) -> tuple[Path, str, str]:
+    """Resolve and data_access-verify a read-only file inside `/inputs/<asset>/`."""
+    asset_name = str(asset or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", asset_name):
+        raise ValueError(f"Invalid asset name: {asset!r}")
+    if not isinstance(rel_path, str):
+        raise ValueError(f"rel_path must be a string, got {type(rel_path).__name__}")
+    raw_rel = rel_path.strip()
+    if "\\" in raw_rel or "\x00" in raw_rel or raw_rel.startswith("/"):
+        raise ValueError(f"Forbidden relative input path: {rel_path!r}")
+    parts = [p for p in raw_rel.split("/") if p]
+    if any(p in {".", ".."} for p in parts):
+        raise ValueError(f"Path traversal is forbidden in input path: {rel_path!r}")
+    if any(p.lower() in _GENERIC_FORBIDDEN_INPUT_SEGMENTS for p in parts):
+        raise PermissionError(f"Forbidden answer/spec segment in input path: {rel_path!r}")
+    rel_norm = "/".join(parts)
+
+    in_sandbox = _is_sandbox_support_mount()
+    if in_sandbox:
+        base_inputs = Path("/inputs").resolve()
+    elif inputs_root is not None:
+        base_inputs = Path(inputs_root).resolve()
+    else:
+        base_inputs = Path(os.environ.get("LAION_INPUTS_DIR", "/inputs")).resolve()
+
+    if not base_inputs.is_dir():
+        raise FileNotFoundError(f"Inputs root directory not mounted: {base_inputs}")
+
+    asset_entry = base_inputs / asset_name
+    if asset_entry.is_symlink() or not asset_entry.exists():
+        raise FileNotFoundError(f"Asset {asset_name!r} is not mounted under {base_inputs}")
+    resolved_asset = asset_entry.resolve()
+    if not resolved_asset.is_relative_to(base_inputs) or resolved_asset == base_inputs:
+        raise PermissionError(f"Asset path escapes inputs root: {asset_name!r}")
+
+    if asset_entry.is_file():
+        if rel_norm and rel_norm != asset_entry.name:
+            raise FileNotFoundError(f"Single-file asset {asset_name!r} has no child path {rel_norm!r}")
+        target = resolved_asset
+        effective_rel = ""
+    else:
+        if not rel_norm:
+            raise ValueError(f"rel_path must identify a file inside directory asset {asset_name!r}")
+        cur = asset_entry
+        for seg in parts:
+            cur = cur / seg
+            if cur.is_symlink():
+                raise PermissionError(f"Symlink component forbidden inside /inputs: {seg!r}")
+        target = cur.resolve()
+        if not target.is_relative_to(resolved_asset) or target == resolved_asset or not target.is_file():
+            raise FileNotFoundError(f"Input file not found: /inputs/{asset_name}/{rel_norm}")
+        effective_rel = rel_norm
+
+    plan_candidate: Path | None = None
+    if in_sandbox:
+        plan_candidate = Path("/plan.json")
+    elif plan_path is not None:
+        plan_candidate = Path(plan_path)
+    elif os.environ.get("LAION_PLAN_PATH", "").strip():
+        plan_candidate = Path(os.environ["LAION_PLAN_PATH"].strip())
+
+    if plan_candidate is not None and plan_candidate.is_file() and not plan_candidate.is_symlink():
+        plan_doc = read_json(plan_candidate)
+        access = plan_doc.get("data_access") if isinstance(plan_doc, dict) else None
+        if isinstance(access, dict):
+            subpaths = access.get(asset_name)
+            if not isinstance(subpaths, list) or not subpaths:
+                raise PermissionError(f"Input access denied: asset {asset_name!r} has empty/absent data_access")
+            allowed = False
+            for sub in subpaths:
+                clean_sub = str(sub or "").strip().strip("/")
+                if clean_sub == "":
+                    allowed = True
+                    break
+                if effective_rel == clean_sub or effective_rel.startswith(clean_sub + "/"):
+                    allowed = True
+                    break
+            if not allowed:
+                raise PermissionError(
+                    f"Input access denied for /inputs/{asset_name}/{effective_rel}: "
+                    f"not declared in plan.data_access[{asset_name!r}]"
+                )
+
+    return target, asset_name, effective_rel or rel_norm
+
+
+def load_input_npz(
+    asset: str,
+    rel_path: str,
+    *,
+    keys: Sequence[str] | None = None,
+    inputs_root: Path | str | None = None,
+    plan_path: Path | str | None = None,
+) -> dict[str, np.ndarray]:
+    """Load read-only `.npz` arrays from an authorized `/inputs/<asset>/<rel_path>` file."""
+    target, asset_name, rel_norm = _resolve_input_asset_file(
+        asset, rel_path, inputs_root=inputs_root, plan_path=plan_path
+    )
+    want = list(dict.fromkeys(str(k) for k in keys)) if keys is not None else None
+    with np.load(target, allow_pickle=False) as raw:
+        available = list(raw.files)
+        chosen = available if want is None else want
+        missing = [k for k in chosen if k not in available]
+        if missing:
+            raise KeyError(f"Missing keys {missing} in /inputs/{asset_name}/{rel_norm}; available={available}")
+        data = {k: np.asarray(raw[k]) for k in chosen}
+    record_guard("load_input_npz", asset=asset_name, path=rel_norm, keys=sorted(data.keys()))
+    return data
+
+
+def load_input_npy(
+    asset: str,
+    rel_path: str,
+    *,
+    inputs_root: Path | str | None = None,
+    plan_path: Path | str | None = None,
+) -> np.ndarray:
+    """Load a read-only `.npy` array from an authorized `/inputs/<asset>/<rel_path>` file."""
+    target, asset_name, rel_norm = _resolve_input_asset_file(
+        asset, rel_path, inputs_root=inputs_root, plan_path=plan_path
+    )
+    arr = np.asarray(np.load(target, allow_pickle=False))
+    record_guard("load_input_npy", asset=asset_name, path=rel_norm, shape=list(arr.shape))
+    return arr
+
+
+def load_input_h5(
+    asset: str,
+    rel_path: str,
+    key: str | None = None,
+    *,
+    inputs_root: Path | str | None = None,
+    plan_path: Path | str | None = None,
+) -> dict[str, Any] | np.ndarray:
+    """Inspect keys or load a dataset from an authorized HDF5 file under `/inputs/<asset>/`."""
+    target, asset_name, rel_norm = _resolve_input_asset_file(
+        asset, rel_path, inputs_root=inputs_root, plan_path=plan_path
+    )
+    try:
+        import h5py
+    except ImportError as exc:
+        raise ImportError(f"h5py is required to read /inputs/{asset_name}/{rel_norm}") from exc
+
+    with h5py.File(target, "r") as handle:
+        if key is None:
+            datasets: dict[str, dict[str, Any]] = {}
+
+            def _visitor(name: str, obj: Any) -> None:
+                if isinstance(obj, h5py.Dataset):
+                    datasets[name] = {"shape": list(obj.shape), "dtype": str(obj.dtype)}
+
+            handle.visititems(_visitor)
+            record_guard("load_input_h5", asset=asset_name, path=rel_norm, mode="inspect")
+            return {"keys": sorted(datasets.keys()), "datasets": datasets}
+
+        ds_key = str(key).strip().lstrip("/")
+        if ds_key not in handle or not isinstance(handle[ds_key], h5py.Dataset):
+            raise KeyError(f"Dataset key {key!r} not found in /inputs/{asset_name}/{rel_norm}")
+        arr = np.asarray(handle[ds_key][:])
+    record_guard("load_input_h5", asset=asset_name, path=rel_norm, key=ds_key, shape=list(arr.shape))
+    return arr
+
+
+def load_input_table(
+    asset: str,
+    rel_path: str,
+    *,
+    inputs_root: Path | str | None = None,
+    plan_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load an authorized CSV/TSV input table cleanly via `csv.DictReader`."""
+    target, asset_name, rel_norm = _resolve_input_asset_file(
+        asset, rel_path, inputs_root=inputs_root, plan_path=plan_path
+    )
+    delim = "\t" if target.suffix.lower() == ".tsv" else ","
+    with target.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter=delim)
+        columns = [str(c) for c in (reader.fieldnames or [])]
+        rows = [dict(r) for r in reader]
+    record_guard("load_input_table", asset=asset_name, path=rel_norm, n_rows=len(rows))
+    return {"columns": columns, "rows": rows, "n_rows": len(rows)}
+
+
+def load_input_json(
+    asset: str,
+    rel_path: str,
+    *,
+    inputs_root: Path | str | None = None,
+    plan_path: Path | str | None = None,
+) -> Any:
+    """Load an authorized JSON document under `/inputs/<asset>/<rel_path>`."""
+    target, asset_name, rel_norm = _resolve_input_asset_file(
+        asset, rel_path, inputs_root=inputs_root, plan_path=plan_path
+    )
+    data = read_json(target)
+    record_guard("load_input_json", asset=asset_name, path=rel_norm)
     return data
 
 

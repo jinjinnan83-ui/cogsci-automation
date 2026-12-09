@@ -523,25 +523,11 @@ def apply_plan_edits(plan: dict, edits: list, allowed: list[list]) -> dict:
     return updated
 
 
-def validate_plan(plan: dict, *, legacy_identifiers=False) -> None:
-    if isinstance(plan.get("roi"), str) and "rois" not in plan:
-        plan["rois"] = [plan["roi"]]
-    expected = {
-        "claims": list, "rois": list, "conditions": list, "preprocessing_chain": list,
-        "paper_code_conflicts": list, "undisclosed_assumptions": list,
-    }
-    for name, kind in expected.items():
-        if not isinstance(plan.get(name), kind):
-            raise _plan_type_error(name, kind, plan.get(name))
-    response_source = plan.get("response_source", "measured")
-    if response_source not in ("measured", "model", "both", "none"):
-        raise ValueError("plan.response_source must be measured, model, both, or none")
-    protocol = plan.get("protocol")
+def _validate_laion_protocol_rois(response_source: str, protocol, rois: list) -> None:
     if response_source == "none" and protocol is not None:
         raise ValueError("Leave plan.protocol unset or change plan.response_source when no brain responses are analyzed")
     if response_source != "none" and protocol not in ("main", "face", "legacy_session"):
         raise ValueError(f"plan.protocol must be 'main', 'face', or 'legacy_session', got {protocol!r}")
-    rois = plan["rois"]
     if (response_source != "none" and not rois) or any(
             not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", r) for r in rois):
         bad = [r for r in rois if not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", r)]
@@ -557,6 +543,39 @@ def validate_plan(plan: dict, *, legacy_identifiers=False) -> None:
         raise ValueError(f"plan.protocol='face' only allows ROIs {list(FACE_ROIS)}, got {rois}")
     if response_source in ("model", "both") and protocol != "main":
         raise ValueError("LAION Individual prediction (plan.response_source) supports only plan.protocol='main'")
+
+
+def validate_plan(plan: dict, *, legacy_identifiers=False, domain=None) -> None:
+    if isinstance(plan.get("roi"), str) and "rois" not in plan:
+        plan["rois"] = [plan["roi"]]
+    expected = {
+        "claims": list, "rois": list, "conditions": list, "preprocessing_chain": list,
+        "paper_code_conflicts": list, "undisclosed_assumptions": list,
+    }
+    for name, kind in expected.items():
+        if not isinstance(plan.get(name), kind):
+            raise _plan_type_error(name, kind, plan.get(name))
+    response_source = plan.get("response_source", "measured")
+    if response_source not in ("measured", "model", "both", "none"):
+        raise ValueError("plan.response_source must be measured, model, both, or none")
+    protocol = plan.get("protocol")
+    rois = plan["rois"]
+    if (domain or plan.get("domain") or "laion_fmri") == "generic":
+        if protocol is not None and (
+                not isinstance(protocol, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", protocol)):
+            raise ValueError("plan.protocol must be null or a short [A-Za-z0-9_.-] label in the generic domain")
+        if any(not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", r) for r in rois):
+            raise ValueError("plan.rois entries must be strings matching [A-Za-z0-9_-]")
+        if len(set(rois)) != len(rois):
+            raise ValueError("plan.rois must not contain duplicates")
+        if plan.get("declarative_checks") is not None:
+            from declarative_checks import DeclarativeCheckError, validate_declarative_checks_spec
+            try:
+                validate_declarative_checks_spec(plan)
+            except DeclarativeCheckError as exc:
+                raise ValueError(f"{exc.error_code}: {exc}") from exc
+    else:
+        _validate_laion_protocol_rois(response_source, protocol, rois)
     if not plan["claims"]:
         raise ValueError("plan.claims must declare at least one claim")
     stats = plan.get("statistics", [])
@@ -679,12 +698,47 @@ def validate_plan_evidence_feasibility(
     """Verify planned checks and preprocessing assertions have achievable evidence in the mounted bundle."""
     response_source = plan.get("response_source", "measured")
     protocol = plan.get("protocol")
+    general_issues: list[dict] = []
+    if assets is not None:
+        if response_source in {"model", "both"} and "brain" not in assets:
+            general_issues.append({
+                "code": "UNFULFILLABLE_PLAN_EVIDENCE",
+                "paths": ["plan.response_source"],
+                "problem": f"response_source={response_source!r} needs a mounted 'brain' encoder asset, but none is mounted.",
+                "fix": "Change response_source to 'measured' or 'none', or mount the required encoder asset.",
+            })
+        access = plan.get("data_access")
+        if (
+            response_source != "none"
+            and assets
+            and isinstance(access, dict)
+            and not any(access.get(name) for name in assets)
+        ):
+            general_issues.append({
+                "code": "UNFULFILLABLE_PLAN_EVIDENCE",
+                "paths": ["plan.data_access"],
+                "problem": "response_source needs data, but plan.data_access declares no readable subpaths for any mounted asset.",
+                "fix": "Declare the asset subpaths the analysis reads in plan.data_access, or set response_source to 'none'.",
+            })
+    if plan.get("declarative_checks") is not None:
+        from declarative_checks import DeclarativeCheckError, validate_declarative_checks_spec
+        try:
+            validate_declarative_checks_spec(plan)
+        except DeclarativeCheckError as exc:
+            general_issues.append({
+                "code": "INVALID_DECLARATIVE_SPEC",
+                "paths": ["plan.declarative_checks"],
+                "problem": str(exc),
+                "fix": "Rewrite plan.declarative_checks to satisfy the supported rule schema.",
+            })
+    if plan.get("domain") == "generic":
+        return general_issues
     if response_source not in {"measured", "both"} or protocol not in {"main", "face"}:
-        return []
+        return general_issues
 
     caps = _asset_capabilities(assets, repo_contract)
     if caps["has_per_trial_normalization_mask"]:
-        return []
+        return general_issues
 
     steps = [str(s) for s in (plan.get("preprocessing_chain") or [])]
     assumptions = [str(s) for s in (plan.get("undisclosed_assumptions") or [])]
@@ -734,7 +788,7 @@ def validate_plan_evidence_feasibility(
         )
     )
 
-    issues: list[dict] = []
+    issues: list[dict] = list(general_issues)
     if demands_trial_pool_derivation or demands_recompute_or_trial_absence:
         issues.append({
             "code": "UNFULFILLABLE_PLAN_EVIDENCE",
@@ -799,7 +853,7 @@ def check_no_raw_data_io(code_dir: Path) -> None:
                 for alias in node.names:
                     top = alias.name.split(".")[0]
                     if top == "h5py":
-                        raise ValueError(f"{py.name} imports h5py directly; use primitives.load_features")
+                        raise ValueError(f"{py.name} imports h5py directly; use primitives.load_input_h5 / primitives.load_features")
                     if top == "numpy":
                         np_aliases.add(alias.asname or "numpy")
                     if top == "pickle":
@@ -807,7 +861,7 @@ def check_no_raw_data_io(code_dir: Path) -> None:
             elif isinstance(node, ast.ImportFrom):
                 top = (node.module or "").split(".")[0]
                 if top == "h5py":
-                    raise ValueError(f"{py.name} imports from h5py directly; use primitives.load_features")
+                    raise ValueError(f"{py.name} imports from h5py directly; use primitives.load_input_h5 / primitives.load_features")
                 if top in {"numpy", "pickle"} and any(
                     a.name in {"load", "loads", "memmap", "fromfile"} for a in node.names
                 ):
@@ -815,7 +869,10 @@ def check_no_raw_data_io(code_dir: Path) -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
                 if node.value.id in np_aliases and node.attr in {"load", "memmap", "fromfile"}:
-                    raise ValueError(f"{py.name} calls {node.value.id}.{node.attr} directly; use primitives.load_* / load_shard")
+                    raise ValueError(
+                        f"{py.name} calls {node.value.id}.{node.attr} directly; "
+                        "use primitives.load_input_* / load_stage_artifact / load_shard"
+                    )
                 if node.value.id in pickle_aliases and node.attr in {"load", "loads"}:
                     raise ValueError(f"{py.name} calls {node.value.id}.{node.attr} directly; use primitives data layer")
     for sh in sorted(code_dir.rglob("*.sh")):
@@ -843,7 +900,11 @@ def verify_guards(
     guards = read_json(guards_path) if guards_path.is_file() else {}
     uses_measured = source in {"measured", "both"}
     protocols = guards.get("protocols_used") or []
-    expected_protocols = [plan["protocol"]] if uses_measured else []
+    is_laion_protocol = plan.get("domain") != "generic" and plan.get("protocol") in {"main", "face", "legacy_session"}
+    if uses_measured and not is_laion_protocol and plan.get("domain") == "generic":
+        expected_protocols = list(protocols)
+    else:
+        expected_protocols = [plan["protocol"]] if uses_measured else []
     if intermediate_stage:
         if protocols and protocols != expected_protocols:
             raise ValueError(f"Loaded response protocols {protocols} disagree with locked protocol or response_source")
@@ -967,6 +1028,35 @@ def merge_guards_files(upstream_dirs, target_output: Path) -> None:
         atomic_json(target_output / "guards.json", merged)
 
 
+_LAION_ASSET_NAMES = frozenset({"laion", "laion_main", "brain"})
+_LAION_PATH_MARKERS = ("laion_voxelz_v1", "laion", "bundle_manifest.json")
+
+
+def _detect_run_domain(requested: str, entries) -> str:
+    """Resolve `laion_fmri` vs `generic`; `auto` stays LAION unless only non-LAION assets are mounted."""
+    requested = str(requested or "auto")
+    if requested in {"laion_fmri", "generic"}:
+        return requested
+    if requested != "auto":
+        raise ValueError(f"Unknown domain {requested!r}")
+    entries = list(entries or [])
+    if not entries:
+        return "laion_fmri"
+    for entry in entries:
+        name, _, source = entry.partition("=")
+        if name in _LAION_ASSET_NAMES:
+            return "laion_fmri"
+        try:
+            root = Path(source)
+            if root.is_dir() and any((root / marker).exists() for marker in _LAION_PATH_MARKERS):
+                return "laion_fmri"
+            if (root / "stimuli" / "task-images_metadata.csv").is_file():
+                return "laion_fmri"
+        except OSError:
+            continue
+    return "generic"
+
+
 class Reproduction:
     def __init__(self, args):
         if args.paper.suffix.lower() == ".pdf" and not shutil.which("pdftotext"):
@@ -992,22 +1082,32 @@ class Reproduction:
         self.work.mkdir(exist_ok=True)
         self.logs = self.root / "logs"
         self.logs.mkdir(exist_ok=True)
-        self.spec = (ROOT / "prompts/laion_spec.md").read_text(encoding="utf-8")
-        raw_checklist = (ROOT / "prompts/expert_checklist.md").read_text(encoding="utf-8")
+        entries = list(args.asset)
+        self.domain = _detect_run_domain(getattr(args, "domain", "auto"), entries)
+        if self.domain == "generic":
+            spec_name, checklist_name = "generic_neuro_spec.md", "generic_checklist.md"
+        else:
+            spec_name, checklist_name = "laion_spec.md", "expert_checklist.md"
+        self.spec_path = ROOT / "prompts" / spec_name
+        self.spec = self.spec_path.read_text(encoding="utf-8")
+        raw_checklist = (ROOT / "prompts" / checklist_name).read_text(encoding="utf-8")
         self.plan_checklist, self.final_checklist = split_checklist(raw_checklist)
         self.started = time.monotonic()
         self.retry_count = 0
         self.last_out_dir: Path | None = None
         self.assets = {}
-        entries = list(args.asset)
         explicit_laion = any(entry.partition("=")[0] in {"laion", "laion_main"} for entry in entries)
         default_bundle = Path.home() / "projects/revision/laion_bundle"
-        use_default_bundle = not explicit_laion and default_bundle.is_dir()
+        use_default_bundle = self.domain == "laion_fmri" and not explicit_laion and default_bundle.is_dir()
         if use_default_bundle:
             self.allow_roots.append(default_bundle.resolve(strict=True))
             entries.append(f"laion={default_bundle}")
         default_brain = default_bundle.with_name("laion_individual_bundle")
-        if not any(entry.partition("=")[0] == "brain" for entry in entries) and default_brain.is_dir():
+        if (
+            self.domain == "laion_fmri"
+            and not any(entry.partition("=")[0] == "brain" for entry in entries)
+            and default_brain.is_dir()
+        ):
             self.allow_roots.append(default_brain.resolve(strict=True))
             entries.append(f"brain={default_brain}")
         rev = Path(os.environ.get("REVISION_ROOT", "/Users/isa/Desktop/revision")).resolve()
@@ -1055,6 +1155,8 @@ class Reproduction:
             )},
             "runner": sha256_file(Path(__file__).resolve()),
             "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),
+            **({"domain": "generic", "domain_spec": hashlib.sha256(self.spec.encode()).hexdigest()}
+               if self.domain == "generic" else {}),
             "expert_checklist": hashlib.sha256(raw_checklist.encode()).hexdigest(),
             "backend": self.backend,
             "runtime": runtime_id,
@@ -1202,18 +1304,27 @@ class Reproduction:
         if self.laion_vision:
             available += "\nVerified LAION image inputs: " + json.dumps(self.laion_vision, ensure_ascii=False)
         brain_available = "brain" in self.assets
-        if brain_available:
+        generic_domain = getattr(self, "domain", "laion_fmri") == "generic"
+        if generic_domain:
+            available += "\nGeneric domain: no LAION brain backend; choose measured or none."
+        elif brain_available:
             available += ("\nOptional brain backend: LAION Individual five-model mean. ROI: " + ", ".join(MAIN_ROIS))
         else:
             available += "\nNo brain backend available. Choose measured or none."
+        response_instruction = (
+            "Set \"domain\": \"generic\", response_source (measured|none) and optionally a free-text protocol name; "
+            "rois may be [] or dataset-appropriate region/channel names. May add declarative_checks. "
+            if generic_domain
+            else "Set response_source (measured|model|both|none) and protocol (main|face|legacy_session) for brain "
+            "responses. Use none and omit protocol when analyzing no brain responses. "
+        )
         system = self.spec + (
             "\nReturn JSON with claims [{id,source,prediction,primary_metric,control_metrics?:[str]}], "
             "primary_metric, each control_metrics entry and each check must be short literal "
             "identifiers (1–80 characters from a-z, 0-9, underscore or pipe). Put descriptions in prediction. "
             "rois [str], conditions [str|object], preprocessing_chain [str], paper_code_conflicts [str], "
             "undisclosed_assumptions [str] (all five must be JSON arrays/lists, never dicts). "
-            "Set response_source (measured|model|both|none) and protocol (main|face|legacy_session) for brain "
-            "responses. Use none and omit protocol when analyzing no brain responses. "
+            + response_instruction +
             f"Optional statistics [{{\"test\": ...}}] must be a JSON list of objects with test in {SUPPORTED_TESTS} "
             "(never a dict); for custom, describe method, analysis unit and "
             "decision rule in method; for built-ins declare n, alternative, alpha and applicable parameters. "
@@ -1300,6 +1411,8 @@ class Reproduction:
                     checkpoint()
                     continue
             try:
+                if getattr(self, "domain", "laion_fmri") == "generic":
+                    plan["domain"] = "generic"
                 validate_plan(plan)
                 uses_brain = plan.get("response_source", "measured") in {"model", "both"}
                 self._validate_data_access(plan)
@@ -1320,7 +1433,8 @@ class Reproduction:
             audit = json_object(self.model(self.reviewer, [
                 {"role": "system", "content": self.plan_checklist},
                 {"role": "user", "content": json.dumps({
-                    "laion_spec": self.spec, "paper": paper, "paper_excerpt_meta": excerpt_meta,
+                    "laion_spec": self.spec, "domain_spec": self.spec, "domain": getattr(self, "domain", "laion_fmri"),
+                    "paper": paper, "paper_excerpt_meta": excerpt_meta,
                     "laion_vision": self.laion_vision,
                     "brain_available": brain_available, "plan": plan, "preflight": preflight,
                     "assets": {name: asset_listing(path) for name, path in self.assets.items()},
@@ -2503,8 +2617,9 @@ class Reproduction:
     def render_failure_report(self, reason: str) -> None:
         completed = [name for name in ("plan.locked.json", "execution.done.json", "verification.done.json")
                      if (self.root / name).is_file()]
+        title = "# 科研复现实验报告" if getattr(self, "domain", "laion_fmri") == "generic" else "# LAION 复现实验报告"
         lines = [
-            "# LAION 复现实验报告（未完成 / 技术中断）", "",
+            f"{title}（未完成 / 技术中断）", "",
             "**结论评级**：`unclear` (`technical_failure`)", "",
             f"- **中断原因**：{reason}",
             f"- **已完成检查点**：{', '.join(completed) if completed else '无'}",
@@ -2540,6 +2655,8 @@ def main() -> int:
                         help="Max turns per single coding worker dispatch in Kimi coordinator mode (default: 12)")
     parser.add_argument("--revise-plan", default="",
                         help="Revise an existing plan.locked.json locally with the given reason and re-audit before executing")
+    parser.add_argument("--domain", choices=("auto", "laion_fmri", "generic"), default="auto",
+                        help="Prompt/validation domain (auto: LAION unless only non-LAION assets are mounted)")
     parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
     if getattr(args, "context_bytes", None) is None:

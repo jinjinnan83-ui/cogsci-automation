@@ -328,11 +328,14 @@ def implement_task(
             f"`{stage_info['entry']}` runs from `{stage_info['stage_dir']}` mounted at `/code`. "
             "It must accept `check` and `full` and write reusable artifacts (CSV/JSON and/or numpy arrays via "
             "`primitives.save_stage_artifact(name, **arrays)` which saves `/out/<name>.npz`) to `/out`. "
-            "Never use bare `np.load` / `h5py` / `pickle.load`; read upstream stage `.npz` arrays with "
+            "Never use bare `np.load` / `h5py` / `pickle.load`; read authorized inputs with "
+            "`primitives.load_input_npz/load_input_npy/load_input_h5/load_input_table/load_input_json(asset, rel_path)`, "
+            "and upstream stage `.npz` arrays with "
             "`primitives.load_stage_artifact('<dep_task_id>', '<name>')` or CSV/JSON from `/stages/<dep_task_id>/` "
             "(and `/fit/` for legacy `fit`). "
-            "For `check`, preserve the locked number of statistical units (e.g., all subjects/ROIs needed by "
-            "`plan.statistics`); speed up `check` by subsampling images/folds/grid rather than dropping subjects. "
+            "For `check`, preserve the locked statistical units needed by `plan.statistics`; speed up `check` by "
+            "using a fast representative subset (subsampling stimuli/trials/epochs/folds/grid) while keeping "
+            "statistical tests valid. "
             "Use supported `primitives` loaders/helpers so `/out/guards.json` is written. "
             + inter_checks_note
         )

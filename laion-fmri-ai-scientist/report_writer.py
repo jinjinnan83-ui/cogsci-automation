@@ -28,6 +28,12 @@ _ENGLISH_ONE_UNIT_RE = re.compile(
 )
 
 
+_HARMLESS_STAT_TERMS_RE = re.compile(
+    r"\b(?:one|two|three)[- ](?:tailed|sided|sample|way)\b|\bone[- ]vs[- ](?:rest|one)\b",
+    re.IGNORECASE,
+)
+
+
 def render_deterministic_report(
     *,
     plan: Mapping[str, Any],
@@ -41,8 +47,9 @@ def render_deterministic_report(
 ) -> str:
     """Render the exact host-deterministic fallback Markdown report."""
     tests = list(preflight.get("tests") or [])
+    is_laion = plan.get("domain") != "generic"
     lines = [
-        "# LAION 复现实验报告",
+        "# LAION 复现实验报告" if is_laion else "# 科研复现实验报告",
         "",
         f"**结论评级**：`{grade}`",
         "",
@@ -336,6 +343,7 @@ def validate_report_draft(
             errors.append(f"Verdict word {verdict_word!r} must not appear directly; use {{{{audit:grade}}}} only")
 
     prose = _strip_allowed_identifiers(without_tokens, catalog["allowed_identifiers"])
+    prose = _HARMLESS_STAT_TERMS_RE.sub(" ", prose)
     digit_hits = re.findall(r"[+-]?\d+(?:\.\d+)?", prose)
     if digit_hits:
         errors.append(f"Handwritten digits are forbidden outside slots (found {digit_hits[:5]}); use {{{{...}}}} slots")

@@ -833,12 +833,12 @@ def run_host_static_guards(
                 if top == "torch" and any(a.name == "load" for a in node.names):
                     raise GuardValidationError(
                         "RAW_DATA_IO_FORBIDDEN",
-                        f"{rel} imports torch.load directly; use primitives.predict_roi",
+                        f"{rel} imports torch.load directly; use primitives data layer (or load_input_* / predict_roi)",
                     )
                 if top == "joblib" and any(a.name == "load" for a in node.names):
                     raise GuardValidationError(
                         "RAW_DATA_IO_FORBIDDEN",
-                        f"{rel} imports joblib.load directly; use primitives.load_shard",
+                        f"{rel} imports joblib.load directly; use primitives.load_input_* / load_shard",
                     )
                 if top == "os":
                     for alias in node.names:
@@ -880,12 +880,12 @@ def run_host_static_guards(
                     if node.value.id in torch_aliases and node.attr == "load":
                         raise GuardValidationError(
                             "RAW_DATA_IO_FORBIDDEN",
-                            f"{rel} calls {node.value.id}.load directly; use primitives.predict_roi",
+                            f"{rel} calls {node.value.id}.load directly; use primitives data layer (or load_input_* / predict_roi)",
                         )
                     if node.value.id in joblib_aliases and node.attr == "load":
                         raise GuardValidationError(
                             "RAW_DATA_IO_FORBIDDEN",
-                            f"{rel} calls {node.value.id}.load directly; use primitives.load_shard",
+                            f"{rel} calls {node.value.id}.load directly; use primitives.load_input_* / load_shard",
                         )
                 # Catch chained raw numpy loaders like `numpy.lib.npyio.load`
                 chain: list[str] = [node.attr]
@@ -899,7 +899,7 @@ def run_host_static_guards(
                     if rev[0] in {"np", "numpy"} and rev[-1] in {"load", "memmap", "fromfile", "read_array"}:
                         raise GuardValidationError(
                             "RAW_DATA_IO_FORBIDDEN",
-                            f"{rel} calls {'.'.join(rev)} directly; use primitives.load_* / load_shard",
+                            f"{rel} calls {'.'.join(rev)} directly; use primitives.load_input_* / load_stage_artifact / load_shard",
                         )
             elif isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name) and node.func.id in {"getattr", "__import__"}:

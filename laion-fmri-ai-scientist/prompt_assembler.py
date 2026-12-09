@@ -103,10 +103,10 @@ def validate_assembler_slice_specs(
                 if stripped.startswith(prefix) and not stripped.partition(":")[2].strip():
                     raise ValueError(f"Incomplete selector {selector!r}")
 
-        elif canonical_source == "laion_spec.md":
+        elif canonical_source in {"laion_spec.md", "generic_neuro_spec.md"}:
             if cached_spec_text is None:
                 _, spec_obj = _load_verified_locked_source(
-                    root, "laion_spec.md", primitives_path=resolved_primitives, spec_path=resolved_spec
+                    root, canonical_source, primitives_path=resolved_primitives, spec_path=resolved_spec
                 )
                 assert isinstance(spec_obj, str)
                 cached_spec_text = spec_obj
@@ -118,7 +118,7 @@ def validate_assembler_slice_specs(
             start_s, _, end_s = resolved_ptr.partition(":")[2].partition("-")
             if non_empty_end > 1 and int(start_s) == 1 and int(end_s) >= non_empty_end:
                 raise ValueError(
-                    f"Selector {selector!r} resolves to the entire laion_spec.md (1..{end_s}); "
+                    f"Selector {selector!r} resolves to the entire {canonical_source} (1..{end_s}); "
                     "select a specific section (e.g. 'section:3') or bounded line range"
                 )
 

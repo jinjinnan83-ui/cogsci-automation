@@ -69,6 +69,8 @@ SOURCE_ALIASES = {
     "initial_code_plan.json": "initial_code_plan.json",
     "laion_spec": "laion_spec.md",
     "laion_spec.md": "laion_spec.md",
+    "domain_spec": "generic_neuro_spec.md",
+    "generic_neuro_spec.md": "generic_neuro_spec.md",
 }
 
 
@@ -1047,7 +1049,7 @@ def _extract_spec_slice(spec_text: str, selector: str) -> tuple[str, str]:
                     f"Ambiguous section heading {query!r}; matched {[s['heading'] for s in exact_head]}"
                 )
             else:
-                raise KeyError(f"Section {query!r} not found in laion_spec.md")
+                raise KeyError(f"Section {query!r} not found in spec document")
         s_line, e_line = chosen["start_line"], chosen["end_line"]
         return f"lines:{s_line}-{e_line}", "\n".join(lines[s_line - 1:e_line])
     raise ValueError(f"Unsupported spec selector {selector!r}; use 'section:<id>' or 'lines:<start>-<end>'")
@@ -1079,8 +1081,9 @@ def _load_verified_locked_source(
                 raise ValueError("primitives.py SHA256 disagrees with inputs.json")
         return digest, text
 
-    if canonical_source == "laion_spec.md":
-        target = spec_path if spec_path is not None else (ROOT / "prompts/laion_spec.md")
+    if canonical_source in {"laion_spec.md", "generic_neuro_spec.md"}:
+        default_rel = f"prompts/{canonical_source}"
+        target = spec_path if spec_path is not None else (ROOT / default_rel)
         if target.is_symlink() or not target.is_file():
             raise FileNotFoundError(f"Locked spec file not found: {target}")
         text = target.read_text(encoding="utf-8")
@@ -1089,12 +1092,17 @@ def _load_verified_locked_source(
         if rc_path.is_file():
             expected = read_json(rc_path).get("spec", {}).get("source_sha256")
             if expected and expected != digest:
-                raise ValueError("laion_spec.md SHA256 disagrees with repo_contract.locked.json")
+                raise ValueError(f"{canonical_source} SHA256 disagrees with repo_contract.locked.json")
         inputs_path = run_root / "inputs.json"
         if inputs_path.is_file():
-            expected_in = read_json(inputs_path).get("laion_spec")
+            in_doc = read_json(inputs_path)
+            expected_in = (
+                in_doc.get("domain_spec")
+                if canonical_source == "generic_neuro_spec.md"
+                else in_doc.get("laion_spec") or in_doc.get("domain_spec")
+            )
             if expected_in and expected_in != digest:
-                raise ValueError("laion_spec.md SHA256 disagrees with inputs.json")
+                raise ValueError(f"{canonical_source} SHA256 disagrees with inputs.json")
         return digest, text
 
     target = run_root / canonical_source
@@ -1171,7 +1179,7 @@ def extract_slices(
             raise ValueError(f"Unsupported slice source: {raw_source!r}")
         source_sha256, payload = _get_source(canonical_source)
 
-        if canonical_source == "laion_spec.md":
+        if canonical_source in {"laion_spec.md", "generic_neuro_spec.md"}:
             assert isinstance(payload, str)
             resolved_pointer, slice_text = _extract_spec_slice(payload, selector)
         elif canonical_source == "primitives.py":
