@@ -742,24 +742,33 @@ class ReadyForFullCoverageTests(unittest.TestCase):
                     },
                 ],
             }), encoding="utf-8")
+            report_path = leases / "lease-current.test_report.json"
+            report_path.write_text(json.dumps({
+                "task_id": "extract_v2",
+                "execution": {"out_dir": "stage_out"},
+                "declarative_checks_verification": executed,
+            }), encoding="utf-8")
             (root / "execution" / "freeze_manifest.json").write_text(json.dumps({
                 "files": {
                     "stages/extract_v2/reproduce.sh": {
                         "task_id": "extract_v2",
                         "lease_id": "lease-current",
+                        "bound_hashes": {"test_report_sha256": sha256_file(report_path)},
                     },
                 },
-            }), encoding="utf-8")
-            (leases / "lease-current.test_report.json").write_text(json.dumps({
-                "task_id": "extract_v2",
-                "execution": {"out_dir": "stage_out"},
-                "declarative_checks_verification": executed,
             }), encoding="utf-8")
             opened = evaluate_ready_for_full(
                 code_dir=code, out_dir=out, plan=plan, run_root=root, task_id="final_now",
             )
             self.assertTrue(opened["ready"], opened["blocking_reasons"])
             self.assertFalse(any("CHECK_EVIDENCE_DUPLICATE" in reason for reason in opened["blocking_reasons"]))
+
+            report_path.write_text(report_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            replaced = evaluate_ready_for_full(
+                code_dir=code, out_dir=out, plan=plan, run_root=root, task_id="final_now",
+            )
+            self.assertFalse(replaced["ready"])
+            self.assertTrue(any("CHECK_COVERAGE_GAP" in reason for reason in replaced["blocking_reasons"]))
 
 
 if __name__ == "__main__":

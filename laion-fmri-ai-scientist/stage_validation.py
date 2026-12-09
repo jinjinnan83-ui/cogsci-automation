@@ -1586,8 +1586,8 @@ def _active_task_ids(run_root: Path) -> set[str]:
     }
 
 
-def _frozen_lease_by_task(run_root: Path) -> dict[str, str]:
-    """Current frozen lease for each task. Conflicting lease ids are dropped."""
+def _frozen_lease_by_task(run_root: Path) -> dict[str, tuple[str, str]]:
+    """task_id -> (lease_id, test_report_sha256). Conflicts or a missing hash are dropped."""
     path = run_root / "execution" / "freeze_manifest.json"
     if not path.is_file() or path.is_symlink():
         return {}
@@ -1597,20 +1597,25 @@ def _frozen_lease_by_task(run_root: Path) -> dict[str, str]:
         return {}
     if not isinstance(files, dict):
         return {}
-    leases: dict[str, str] = {}
+    leases: dict[str, tuple[str, str]] = {}
     conflicts: set[str] = set()
     for meta in files.values():
         if not isinstance(meta, dict):
             continue
         task_id = str(meta.get("task_id") or "")
         lease_id = str(meta.get("lease_id") or "")
-        if not task_id or not lease_id:
+        bound = meta.get("bound_hashes") if isinstance(meta.get("bound_hashes"), dict) else {}
+        report_sha = str(bound.get("test_report_sha256") or "")
+        if not task_id or not lease_id or not report_sha:
+            if task_id:
+                conflicts.add(task_id)
             continue
+        binding = (lease_id, report_sha)
         previous = leases.get(task_id)
-        if previous is not None and previous != lease_id:
+        if previous is not None and previous != binding:
             conflicts.add(task_id)
             continue
-        leases[task_id] = lease_id
+        leases[task_id] = binding
     for task_id in conflicts:
         leases.pop(task_id, None)
     return leases
@@ -1620,7 +1625,8 @@ def _saved_declarative_verifications(run_root: Path | None, current_task_id: str
     """Declarative reports from the frozen lease of tasks that are still in the DAG.
 
     A newer ``*.test_report.json`` left by a renamed or split task is ignored
-    unless ``freeze_manifest.json`` still names that lease.
+    unless ``freeze_manifest.json`` still names that lease and its
+    ``bound_hashes.test_report_sha256`` matches the file.
     """
     if run_root is None:
         return []
@@ -1630,13 +1636,15 @@ def _saved_declarative_verifications(run_root: Path | None, current_task_id: str
         return []
     active = _active_task_ids(resolved)
     reports: list[dict] = []
-    for task_id, lease_id in _frozen_lease_by_task(resolved).items():
+    for task_id, (lease_id, report_sha) in _frozen_lease_by_task(resolved).items():
         if task_id not in active or task_id == current_task_id:
             continue
         path = leases / f"{lease_id}.test_report.json"
         if not path.is_file() or path.is_symlink():
             continue
         try:
+            if sha256_file(path) != report_sha:
+                continue
             doc = read_json(path)
         except (OSError, ValueError):
             continue
