@@ -299,38 +299,53 @@ def implement_task(
     tid = norm_task["id"]
     stage_info = get_intermediate_stage_info(run.root, tid)
     is_intermediate = stage_info is not None
+    assigned_checks = list(norm_task.get("checks") or [])
 
     frozen_manifest = resolve_frozen_stage_manifest(run.root, norm_task.get("depends_on") or [])
     upstream_dirs_initial, upstream_inventory = _inventory_from_frozen_manifest(frozen_manifest)
     runner = _make_stage_runner(run, plan, norm_task)
 
-    stage_contract_note = (
-        f"This task is an intermediate artifact stage at `{stage_info['stage_dir']}/`. "
-        f"`{stage_info['entry']}` runs from `{stage_info['stage_dir']}` mounted at `/code`. "
-        "It must accept `check` and `full` and write reusable artifacts (CSV/JSON and/or numpy arrays via "
-        "`primitives.save_stage_artifact(name, **arrays)` which saves `/out/<name>.npz`) to `/out`. "
-        "Never use bare `np.load` / `h5py` / `pickle.load`; read upstream stage `.npz` arrays with "
-        "`primitives.load_stage_artifact('<dep_task_id>', '<name>')` or CSV/JSON from `/stages/<dep_task_id>/` "
-        "(and `/fit/` for legacy `fit`). "
-        "For `check`, preserve the locked number of statistical units (e.g., all subjects/ROIs needed by "
-        "`plan.statistics`); speed up `check` by subsampling images/folds/grid rather than dropping subjects. "
-        "Use supported `primitives` loaders/helpers so `/out/guards.json` is written. "
-        "Do NOT call `primitives.record_analysis_check` in intermediate stages."
-        if is_intermediate
-        else (
+    if is_intermediate:
+        inter_checks_note = (
+            f"Verify and record ONLY your assigned checks {assigned_checks} using explicit literal string calls "
+            "`primitives.record_analysis_check('<check_name>', passed)` (no dynamic loop over variable names; "
+            "do NOT record checks assigned to other tasks)."
+            if assigned_checks
+            else "Do NOT call `primitives.record_analysis_check` in this stage (`checks=[]`)."
+        )
+        stage_contract_note = (
+            f"This task is an intermediate artifact stage at `{stage_info['stage_dir']}/`. "
+            f"`{stage_info['entry']}` runs from `{stage_info['stage_dir']}` mounted at `/code`. "
+            "It must accept `check` and `full` and write reusable artifacts (CSV/JSON and/or numpy arrays via "
+            "`primitives.save_stage_artifact(name, **arrays)` which saves `/out/<name>.npz`) to `/out`. "
+            "Never use bare `np.load` / `h5py` / `pickle.load`; read upstream stage `.npz` arrays with "
+            "`primitives.load_stage_artifact('<dep_task_id>', '<name>')` or CSV/JSON from `/stages/<dep_task_id>/` "
+            "(and `/fit/` for legacy `fit`). "
+            "For `check`, preserve the locked number of statistical units (e.g., all subjects/ROIs needed by "
+            "`plan.statistics`); speed up `check` by subsampling images/folds/grid rather than dropping subjects. "
+            "Use supported `primitives` loaders/helpers so `/out/guards.json` is written. "
+            + inter_checks_note
+        )
+    else:
+        final_checks_note = (
+            f"Verify and record ONLY this final stage's assigned checks {assigned_checks} with explicit literal string calls "
+            "`primitives.record_analysis_check('<check_name>', passed)` (no dynamic loop over variable names; "
+            "do NOT duplicate checks owned by upstream stages). "
+            if assigned_checks
+            else "All `plan.checks` are owned by upstream stages—do NOT duplicate `primitives.record_analysis_check` here. "
+        )
+        stage_contract_note = (
             "This task is the final pipeline stage owning top-level `reproduce.sh` (mounted at `/code`). "
             "It accepts `check` and `full`, reads upstream frozen artifacts read-only from `/stages/<dep_id>/` "
             "(or `/fit/` for legacy `fit`, and `primitives.load_stage_artifact('<dep_id>', '<name>')` for `.npz` arrays), "
-            "verifies and records every declared `plan.checks` item with an explicit literal string call "
-            "`primitives.record_analysis_check('<check_name>', passed)` (no dynamic loop over variable names), "
-            "writes `/out/smoke.csv` (in `check`) or `/out/results.csv` (in `full`) with columns "
+            + final_checks_note
+            + "Writes `/out/smoke.csv` (in `check`) or `/out/results.csv` (in `full`) with columns "
             "`claim_id,metric,value`, and produces required figures under `/out/figures/`. "
             "If any row uses `metric='not_testable'`, also write `/out/not_testable_evidence.json` with "
             "{\"claims\": {\"<claim_id>\": {\"kind\": \"missing_asset_path\"|\"unmounted_asset\"|\"missing_contract_feature\", "
             "\"asset\": \"<asset_name>\", \"target\": \"<relative_path_or_feature>\"}}} (omit `target` only for `unmounted_asset`). "
             "Exercise all locked `plan.statistics` primitives (including `paired_inference` for `exact_sign_flip`) in BOTH `check` and `full`."
         )
-    )
     blocker_note = (
         "If this stage is too complex for one clean patch, an upstream stage output is missing a required field, "
         "or you hit an unresolvable blocker, call `report_blocker` immediately so the Coordinator can split or repair upstream."

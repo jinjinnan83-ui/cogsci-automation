@@ -415,8 +415,66 @@ class HostSingleWriterBeadsTests(unittest.TestCase):
                 "C2_clip_unique_variance": "task-03-c2",
             },
         )
+        self.assertEqual(
+            coverage["check_owners"],
+            {
+                "asset_inventory_and_feature_provenance": "task-01-load",
+                "metadata_and_feature_alignment": "task-01-load",
+                "outer_split_disjoint_paired": "task-02-c1",
+            },
+        )
         self.assertTrue((self.run_root / INITIAL_CODE_PLAN_FILENAME).is_file())
         self.assertEqual(len(store.read_only_view().list_tasks()), 3)
+
+    def test_duplicate_check_owner_rejected_and_distributed_artifact_stage_checks_allowed(self):
+        store = open_host_beads(self.run_root)
+
+        dup_check_plan = {
+            "tasks": [
+                {
+                    "id": "stage-01-audit",
+                    "kind": "artifact_stage",
+                    "title": "Audit inputs",
+                    "claims": [],
+                    "checks": [
+                        "asset_inventory_and_feature_provenance",
+                        "metadata_and_feature_alignment",
+                    ],
+                    "depends_on": [],
+                    "owned_files": ["stages/stage-01-audit/reproduce.sh", "stages/stage-01-audit/run.py"],
+                    "contract_slices": [("repo_contract", "symbol:load_metadata")],
+                },
+                {
+                    "id": "final-eval",
+                    "kind": "final_pipeline",
+                    "title": "Final pipeline",
+                    "claims": ["C1_clip_vs_imagenet_encoding", "C2_clip_unique_variance"],
+                    "primary_claims": ["C1_clip_vs_imagenet_encoding", "C2_clip_unique_variance"],
+                    "checks": [
+                        "metadata_and_feature_alignment",
+                        "outer_split_disjoint_paired",
+                    ],
+                    "depends_on": ["stage-01-audit"],
+                    "owned_files": ["reproduce.sh", "analysis.py"],
+                    "contract_slices": [("plan", "claim:C1_clip_vs_imagenet_encoding")],
+                },
+            ]
+        }
+        with self.assertRaisesRegex(ValueError, "multiple responsible tasks"):
+            store.import_initial_code_plan(self.plan, dup_check_plan)
+        self.assertFalse((self.run_root / INITIAL_CODE_PLAN_FILENAME).exists())
+
+        # Remove duplicate from final-eval -> clean distributed ownership succeeds.
+        dup_check_plan["tasks"][1]["checks"] = ["outer_split_disjoint_paired"]
+        cov = store.import_initial_code_plan(self.plan, dup_check_plan)
+        self.assertEqual(
+            cov["check_owners"],
+            {
+                "asset_inventory_and_feature_provenance": "stage-01-audit",
+                "metadata_and_feature_alignment": "stage-01-audit",
+                "outer_split_disjoint_paired": "final-eval",
+            },
+        )
 
     def test_only_host_can_write_beads_and_models_are_physically_blocked(self):
         store = open_host_beads(self.run_root, actor="host")

@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from beads_host import COMPLETED_STATUSES, HostBeadsStore
+from beads_host import BEADS_DB_FILENAME, BEADS_DIRNAME, COMPLETED_STATUSES, HostBeadsStore, open_host_beads
 from prompt_assembler import validate_assembler_slice_specs
 from repo_contract import (
     atomic_json,
@@ -959,18 +959,31 @@ def _normalize_single_stage_task(raw: dict, plan: dict, *, run_root: Path) -> di
         "owned_files": owned,
     }
 
-    if kind in {"artifact_stage", "fit_artifacts"}:
+    if kind == "fit_artifacts":
         if raw.get("claims") or raw.get("checks"):
             raise ValueError(f"Intermediate stage {tid!r} must have empty claims=[] and checks=[]")
+        stage_dir = "fit"
+        prefix = stage_dir + "/"
+        entry = prefix + "reproduce.sh"
+        if entry not in owned:
+            raise ValueError(f"Intermediate stage {tid!r} owned_files must include {entry!r}")
+        outside = [p for p in owned if not p.startswith(prefix) or ".." in p.split("/")]
+        if outside:
+            raise ValueError(f"Intermediate stage {tid!r} owned_files must stay inside {prefix!r}: {outside}")
+        if not any(p.endswith(".py") for p in owned) and len(owned) < 1:
+            raise ValueError(f"Intermediate stage {tid!r} must own at least its entrypoint script")
+        task["stage_dir"] = stage_dir
+        task["claims"] = []
+        task["checks"] = []
+    elif kind == "artifact_stage":
+        if raw.get("claims"):
+            raise ValueError(f"Intermediate stage {tid!r} must have empty claims=[]")
         raw_dir = raw.get("stage_dir")
-        if kind == "fit_artifacts":
-            stage_dir = "fit"
-        else:
-            stage_dir = (
-                str(raw_dir).strip().rstrip("/")
-                if isinstance(raw_dir, str) and raw_dir.strip()
-                else f"stages/{tid}"
-            )
+        stage_dir = (
+            str(raw_dir).strip().rstrip("/")
+            if isinstance(raw_dir, str) and raw_dir.strip()
+            else f"stages/{tid}"
+        )
         if not STAGE_DIR_RE.fullmatch(stage_dir):
             raise ValueError(
                 f"Intermediate stage {tid!r} stage_dir {stage_dir!r} must match 'stages/<name>' (or 'fit')"
@@ -984,9 +997,17 @@ def _normalize_single_stage_task(raw: dict, plan: dict, *, run_root: Path) -> di
             raise ValueError(f"Intermediate stage {tid!r} owned_files must stay inside {prefix!r}: {outside}")
         if not any(p.endswith(".py") for p in owned) and len(owned) < 1:
             raise ValueError(f"Intermediate stage {tid!r} must own at least its entrypoint script")
+        raw_stage_checks = raw.get("checks") or []
+        if not isinstance(raw_stage_checks, list) or not all(
+            isinstance(c, str) and c.strip() for c in raw_stage_checks
+        ):
+            raise ValueError(f"Intermediate stage {tid!r} checks must be a list of check ID strings")
+        stage_checks = [c.strip() for c in raw_stage_checks]
+        if len(set(stage_checks)) != len(stage_checks):
+            raise ValueError(f"Intermediate stage {tid!r} contains duplicate checks: {stage_checks}")
         task["stage_dir"] = stage_dir
         task["claims"] = []
-        task["checks"] = []
+        task["checks"] = stage_checks
     else:
         if "reproduce.sh" not in owned:
             raise ValueError(f"final_pipeline task {tid!r} owned_files must include 'reproduce.sh'")
@@ -994,9 +1015,12 @@ def _normalize_single_stage_task(raw: dict, plan: dict, *, run_root: Path) -> di
         if bad_paths:
             raise ValueError(f"final_pipeline task {tid!r} cannot own intermediate stage paths: {bad_paths}")
         claims = list(raw["claims"]) if "claims" in raw and raw["claims"] is not None else list(all_claims)
-        checks = list(raw["checks"]) if "checks" in raw and raw["checks"] is not None else list(all_checks)
+        checks_omitted = "checks" not in raw or raw["checks"] is None
+        checks = list(raw["checks"]) if not checks_omitted else list(all_checks)
         task["claims"] = claims
         task["checks"] = checks
+        if checks_omitted:
+            task["_checks_omitted"] = True
 
     slices = [{"source": "plan", "selector": "claim:" + c["id"]} for c in plan["claims"]]
     seen_slices = {(s["source"], s["selector"]) for s in slices}
@@ -1016,6 +1040,18 @@ def _normalize_single_stage_task(raw: dict, plan: dict, *, run_root: Path) -> di
     validate_assembler_slice_specs(run_root, slices)
     task["contract_slices"] = slices
     return task
+
+
+def _finalize_omitted_final_checks(tasks: list[dict[str, Any]], plan: Mapping[str, Any]) -> None:
+    """Assign uncovered `plan.checks` to a `final_pipeline` task only when `checks` was omitted."""
+    assigned_explicit: set[str] = set()
+    for t in tasks:
+        if not t.get("_checks_omitted"):
+            assigned_explicit.update(t.get("checks") or [])
+    all_checks = [str(c) for c in (plan.get("checks") or [])]
+    for t in tasks:
+        if t.pop("_checks_omitted", False):
+            t["checks"] = [c for c in all_checks if c not in assigned_explicit]
 
 
 def validate_pipeline_dag_topology(plan: dict, tasks: Sequence[dict]) -> dict:
@@ -1317,6 +1353,7 @@ class HostExecutionEngine:
             if not isinstance(raw_tasks, list) or not raw_tasks:
                 raise ValueError("tasks must be a non-empty list")
             normalized = [_normalize_single_stage_task(t, self.plan, run_root=self.run.root) for t in raw_tasks]
+            _finalize_omitted_final_checks(normalized, self.plan)
             coverage = validate_pipeline_dag_topology(self.plan, normalized)
             self.store.import_initial_code_plan(self.plan, {"tasks": normalized})
             self._emit_milestone(
@@ -1600,6 +1637,7 @@ class HostExecutionEngine:
                     "depends_on": deps,
                 })
             candidate_active.extend(normalized_subs)
+            _finalize_omitted_final_checks(candidate_active, self.plan)
             validate_pipeline_dag_topology(self.plan, candidate_active)
 
             split_res = self.store.split_task(
@@ -1774,19 +1812,101 @@ class HostExecutionEngine:
             raise ValueError("Cannot finish_execution while active_repair_note is unresolved")
 
 
+def _reconcile_state_for_inspect(run_root: Path) -> dict[str, Any]:
+    """Load reconciled `host_state` under `_serial_lock` for read-only staging inspection."""
+    resolved = Path(run_root).resolve()
+    with _serial_lock(resolved):
+        db_path = resolved / BEADS_DIRNAME / BEADS_DB_FILENAME
+        if db_path.is_file():
+            store = open_host_beads(resolved, actor="host", backend="sqlite")
+            return reconcile_host_state_unlocked(resolved, store)["state"]
+        state, _ = _load_or_migrate_host_state_unlocked(resolved)
+        return state
+
+
+def _load_validated_staging_target(
+    run_root: Path,
+    attempt: Mapping[str, Any],
+    task_id: str,
+    rel: str,
+) -> tuple[TaskLease, Path]:
+    """Validate active lease ownership, write_set scope, and safe file target for `rel`."""
+    lease_id = str(attempt.get("lease_id") or "").strip()
+    if not lease_id:
+        raise FileNotFoundError(f"No valid active staging lease for task {task_id!r}")
+    try:
+        lease = load_task_lease(run_root, lease_id, actor="host")
+    except (LeaseViolationError, FileNotFoundError, ValueError, OSError) as exc:
+        raise FileNotFoundError(f"No valid active staging lease for task {task_id!r}: {exc}") from exc
+    if lease.task_id != task_id:
+        raise FileNotFoundError(f"Active lease {lease_id!r} does not belong to task {task_id!r}")
+    if rel not in set(lease.write_set):
+        raise PermissionError(
+            f"Staging inspection is restricted to active write_set for task {task_id!r}: "
+            f"{rel!r} not in {sorted(lease.write_set)}"
+        )
+    if _has_binary_extension(rel):
+        raise PermissionError(f"Refusing binary staging read for {rel!r}")
+    base = lease.staging_dir.resolve()
+    target = (base / rel).resolve()
+    _assert_no_symlink_chain(base, target)
+    if not target.is_relative_to(base) or target.is_symlink() or not target.is_file():
+        raise FileNotFoundError(f"Artifact not found: staging:{task_id}:{rel}")
+    return lease, target
+
+
+def _find_staging_draft_hint(
+    run_root: Path,
+    host_state: Mapping[str, Any],
+    rel: str,
+    *,
+    preferred_task_id: str | None = None,
+) -> tuple[str, str] | None:
+    """Return `(task_id, attempt_status)` if an active non-stale staging draft holds `rel`."""
+    attempts = host_state.get("attempts") or {}
+    ordered_ids: list[str] = []
+    if preferred_task_id and preferred_task_id in attempts:
+        ordered_ids.append(preferred_task_id)
+    for tid in sorted(attempts):
+        if tid not in ordered_ids:
+            ordered_ids.append(tid)
+    for tid in ordered_ids:
+        att = attempts.get(tid)
+        if not isinstance(att, dict):
+            continue
+        try:
+            _load_validated_staging_target(run_root, att, tid, rel)
+        except (FileNotFoundError, PermissionError, ValueError, OSError, LeaseViolationError):
+            continue
+        return tid, str(att.get("status") or "DRAFT")
+    return None
+
+
 def inspect_stage_artifact(run, args: dict) -> dict[str, Any]:
-    """Read a bounded slice of a frozen candidate file or verified frozen stage output artifact."""
+    """Read a bounded slice of a candidate file, frozen stage output, or active staging draft."""
     scope = str(args.get("scope") or "").strip()
     rel = str(args.get("path") or "").strip().lstrip("/")
-    if not rel or ".." in rel.split("/"):
+    if not rel or ".." in rel.split("/") or "\\" in rel:
         raise ValueError(f"Invalid relative path: {rel!r}")
     start_line = max(1, int(args.get("start_line") or 1))
     max_lines = min(200, max(1, int(args.get("max_lines") or 120)))
 
+    extra_meta: dict[str, Any] = {}
     if scope == "candidate":
         base = run.code.resolve()
         target = (base / rel).resolve()
         if not target.is_relative_to(base) or target.is_symlink() or not target.is_file():
+            if Path(rel).name != "guards.json":
+                host_state = _reconcile_state_for_inspect(run.root)
+                pref_tid = str(args.get("task_id") or "").strip() or None
+                hint = _find_staging_draft_hint(run.root, host_state, rel, preferred_task_id=pref_tid)
+                if hint is not None:
+                    hint_tid, hint_status = hint
+                    raise FileNotFoundError(
+                        f"Artifact not found: candidate:{rel}. Active {hint_status} staging draft exists "
+                        f"for task {hint_tid!r}; retry with "
+                        f"inspect_stage_artifact(scope='staging', task_id={hint_tid!r}, path={rel!r})."
+                    )
             raise FileNotFoundError(f"Artifact not found: {scope}:{rel}")
     elif scope == "stage_output":
         tid = str(args.get("task_id") or "").strip()
@@ -1794,6 +1914,23 @@ def inspect_stage_artifact(run, args: dict) -> dict[str, Any]:
             raise ValueError("scope='stage_output' requires task_id")
         manifest = resolve_frozen_stage_manifest(run.root, [tid])
         _, target, _ = resolve_frozen_stage_file(manifest, dep_id=tid, rel_path=rel, view="coordinator")
+    elif scope == "staging":
+        tid = str(args.get("task_id") or "").strip()
+        if not tid:
+            raise ValueError("scope='staging' requires task_id")
+        if Path(rel).name == "guards.json":
+            raise PermissionError("guards.json is protected and cannot be inspected")
+        host_state = _reconcile_state_for_inspect(run.root)
+        active = (host_state.get("attempts") or {}).get(tid)
+        if not isinstance(active, dict):
+            raise FileNotFoundError(f"No active staging attempt for task {tid!r}")
+        lease, target = _load_validated_staging_target(run.root, active, tid, rel)
+        extra_meta = {
+            "task_id": tid,
+            "lease_id": lease.lease_id,
+            "attempt_status": str(active.get("status") or "DRAFT"),
+            "file_sha256": sha256_file(target),
+        }
     else:
         raise ValueError(f"Unsupported inspect scope: {scope!r}")
 
@@ -1803,6 +1940,7 @@ def inspect_stage_artifact(run, args: dict) -> dict[str, Any]:
     return {
         "ok": True,
         "scope": scope,
+        **extra_meta,
         "path": rel,
         "start_line": start_line,
         "end_line": start_line + len(slice_lines) - 1,

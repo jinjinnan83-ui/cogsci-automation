@@ -30,15 +30,16 @@ COORDINATOR_SYSTEM_PROMPT = """You are the Kimi Coordinator Agent orchestrating 
 
 Architecture & Hard Boundaries:
 1. Pure Multi-Stage Artifact Pipeline:
-   - Every intermediate stage (`kind="artifact_stage"`) is a self-contained stage directory `stages/<task_id>/` (must own `stages/<task_id>/reproduce.sh` + one or more `.py` files exclusively inside `stages/<task_id>/`, with `claims=[]`, `checks=[]`). For complex data/modeling stages, allocate 2–3 cohesive `.py` files (e.g., `run.py` + helper module(s)) in `owned_files` so workers never hit the 64 KB single-file cap.
+   - Every intermediate stage (`kind="artifact_stage"`) is a self-contained stage directory `stages/<task_id>/` (must own `stages/<task_id>/reproduce.sh` + one or more `.py` files exclusively inside `stages/<task_id>/`, with `claims=[]`). An `artifact_stage` MAY own a disjoint subset of `plan.checks` (`checks=[...]`) verified and recorded inside that stage when that check naturally validates the stage's data/splits/preprocessing. For complex data/modeling stages, allocate 2–3 cohesive `.py` files (e.g., `run.py` + helper module(s)) in `owned_files` so workers never hit the 64 KB single-file cap.
    - There are NO cross-task Python imports. Stages communicate exclusively via read-only frozen output directories mounted at `/stages/<dep_task_id>/` (use CSV/JSON or `primitives.save_stage_artifact` / `primitives.load_stage_artifact` for `.npz` arrays).
-   - Exactly ONE terminal sink task (`kind="final_pipeline"`) owns top-level `reproduce.sh` and top-level `.py` files (outside `stages/`), depends directly or transitively on every `artifact_stage`, verifies all `plan.checks` and `plan.statistics`, writes `/out/smoke.csv` (check) or `/out/results.csv` (full) + figures, and passes the full-readiness gate.
+   - Every locked `plan.checks` item MUST have exactly ONE unique primary responsible task across active `artifact_stage`s and `final_pipeline` (duplicate owners are rejected; Host validates and aggregates per-stage static+runtime evidence across the active DAG).
+   - Exactly ONE terminal sink task (`kind="final_pipeline"`) owns top-level `reproduce.sh` and top-level `.py` files (outside `stages/`), depends directly or transitively on every `artifact_stage`, owns all `plan.claims`, exercises `plan.statistics` and Δ7, verifies its assigned `checks`, writes `/out/smoke.csv` (check) or `/out/results.csv` (full) + figures, and passes the full-readiness gate.
    - For lightweight reproductions, a 1-task DAG (`[final_pipeline]`) is completely valid; for complex multi-model / heavy-fit papers, decompose cleanly into focused `artifact_stage`s feeding `final_pipeline`.
 2. Role Separation & Host-Managed Attempts:
    - You NEVER write candidate code directly and NEVER mutate `.beads` directly; all actions go through Host-validated commands listed in `allowed_actions`.
    - DeepSeek coding workers are ephemeral conversations operating on a Host-persisted staging attempt (`DRAFT` or `CHECKED`) bound to a `TaskLease`. When a task is paused mid-work and re-dispatched, the Host resumes the SAME staging draft automatically and gives the worker the Host-computed turn slice (`worker_turns_per_dispatch`).
    - Scheduling priority: submit `CHECKED` tasks (`submittable_task_ids`) first; if an unblocked task already has an active `DRAFT` attempt (`active_draft_task_ids`), finish or freeze it (or split it if `blocked`) before switching to another root task so freezing never invalidates an in-flight draft's `base_tree_hash`.
-   - Workers can inspect input/upstream schemas with `probe_input_schema` and read frozen upstream text/CSV/JSON artifacts via `read_file('/stages/<dep_id>/<file>')` or `search_code(..., path='/stages/<dep_id>/')`.
+   - You can read bounded slices of frozen code (`scope="candidate"`), frozen stage check outputs (`scope="stage_output"`), or an active staging draft (`scope="staging"`, requires `task_id`) via `inspect_stage_artifact` to diagnose blocked/paused work. Workers can inspect input/upstream schemas with `probe_input_schema` and read frozen upstream text/CSV/JSON artifacts via `read_file('/stages/<dep_id>/<file>')` or `search_code(..., path='/stages/<dep_id>/')`.
 3. Dynamic Recovery & Splitting:
    - If a coding worker reports `blocked`, hits `context_limit_exceeded`, or struggles repeatedly:
      * Split a non-frozen task into 2..6 smaller stages via `split_task`, OR
@@ -58,7 +59,8 @@ COORDINATOR_TOOLS = [
             "name": "propose_task_graph",
             "description": (
                 "Propose the initial multi-stage DAG (0..N `artifact_stage` tasks + 1 `final_pipeline` task) "
-                "when Beads is empty. Host validates coverage, acyclic DAG, file disjointness, and locks it into Beads."
+                "when Beads is empty. Host validates unique per-check ownership across active stages, full claim/check "
+                "coverage, acyclic DAG, file disjointness, and locks it into Beads."
             ),
             "parameters": {
                 "type": "object",
@@ -152,8 +154,8 @@ COORDINATOR_TOOLS = [
             "name": "split_task",
             "description": (
                 "Dynamically split a non-frozen (`open`, `blocked`, or `stale`) task into 2..6 smaller tasks. "
-                "Host validates full claim/check coverage and acyclic DAG, rewires downstream dependencies, "
-                "keeps initial_code_plan.json immutable, and logs the revision."
+                "Host validates unique per-check ownership, full claim/check coverage, and acyclic DAG, rewires downstream "
+                "dependencies, keeps initial_code_plan.json immutable, and logs the revision."
             ),
             "parameters": {
                 "type": "object",
@@ -220,13 +222,15 @@ COORDINATOR_TOOLS = [
         "function": {
             "name": "inspect_stage_artifact",
             "description": (
-                "Read a bounded slice (<= 8 KB) of a frozen candidate code file or a frozen stage check output file "
+                "Read a bounded slice (<= 8 KB) of a frozen candidate code file (`scope='candidate'`), "
+                "a frozen stage check output file (`scope='stage_output'`, requires `task_id`), "
+                "or an active DRAFT/CHECKED staging draft (`scope='staging'`, requires `task_id`, returns status + file_sha256) "
                 "for diagnosis."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "scope": {"type": "string", "enum": ["candidate", "stage_output"]},
+                    "scope": {"type": "string", "enum": ["candidate", "stage_output", "staging"]},
                     "task_id": {"type": "string"},
                     "path": {"type": "string"},
                     "start_line": {"type": "integer", "minimum": 1},

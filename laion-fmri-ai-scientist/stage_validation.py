@@ -26,6 +26,7 @@ Implements ONLY the T04-B gate:
 from __future__ import annotations
 
 import ast
+import collections
 import copy
 import difflib
 import importlib.util
@@ -39,9 +40,9 @@ import tempfile
 import types
 import uuid
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
-from beads_host import BEADS_DIRNAME, check_no_beads_access
+from beads_host import BEADS_DB_FILENAME, BEADS_DIRNAME, check_no_beads_access
 from repo_contract import (
     PROMPT_MANIFEST_FILENAME,
     REPO_CONTRACT_FILENAME,
@@ -1575,13 +1576,16 @@ def evaluate_ready_for_full(
     run_root: Path | None = None,
     verified_delta7_claims: Sequence[str] | None = None,
     check_scope_files: Sequence[str] | None = None,
+    task_id: str | None = None,
+    lease_id: str | None = None,
 ) -> dict:
     """Evaluate the pre-full-experiment execution gate (`ReadyForFull`).
 
     Ensures `run_check(full=False)` passing is NEVER treated as proof of full completeness:
-    1. Static host guards + 100% of `plan.checks` static call sites verified (Δ6).
-    2. `verify_guards(guards.json, plan, full=False)` AND 100% of `plan.checks` present in
-       `guards.json["events"]["analysis_check"]`.
+    1. Static host guards + 100% of `plan.checks` static call sites verified (Δ6) across the
+       active DAG's unique check owners (or solely on `code_dir` for legacy/single-stage trees).
+    2. `verify_guards(guards.json, ...)` AND 100% of `plan.checks` verified via hash-bound
+       stage evidence from each check's unique owning task.
     3. Required built-in statistical primitives declared in `plan["statistics"]` are either
        already verified in `guards.json` or imported/wired in `code_dir` (and protocol/ROI
        guards pass).
@@ -1593,24 +1597,60 @@ def evaluate_ready_for_full(
     blocking: list[str] = []
 
     all_plan_checks = list(plan.get("checks") or [])
+    assignments: dict | None = None
+    dag_check_evidence: dict | None = None
+    assignment_error = False
     try:
-        eff_static = static_report or run_host_static_guards(
-            code_dir,
-            required_checks=all_plan_checks,
-            check_scope_files=check_scope_files,
-        )
-        missing_sites = sorted(set(all_plan_checks) - set(eff_static.get("verified_check_call_sites") or {}))
-        if missing_sites:
-            blocking.append(f"Missing Δ6 static check call sites for plan.checks: {missing_sites}")
+        assignments = resolve_dag_check_assignments(run_root, plan, final_task_id=task_id)
     except GuardValidationError as exc:
         blocking.append(f"[{exc.error_code}] {exc}")
+        assignment_error = True
 
     guards_path = out_dir / "guards.json"
     guards_obj: dict = {}
-    try:
-        guards_obj = ra.verify_guards(guards_path, plan, full=False, code_dir=code_dir)
-    except Exception as exc:  # noqa: BLE001
-        blocking.append(f"Guard verification failed: {exc}")
+    if not assignment_error and assignments is not None and assignments.get("has_upstream_checks"):
+        final_tid = assignments["final_task_id"]
+        final_checks = list(assignments["checks_by_task"].get(final_tid) or [])
+        try:
+            assert run_root is not None
+            dag_check_evidence = collect_check_mode_dag_evidence(
+                Path(run_root),
+                code_dir,
+                out_dir,
+                plan,
+                assignments=assignments,
+                final_lease_id=lease_id,
+                final_scope_files=check_scope_files,
+            )
+            final_meta = (dag_check_evidence.get("tasks") or {}).get(final_tid) or {}
+            guards_obj = dict(final_meta.get("guards") or {})
+        except GuardValidationError as exc:
+            blocking.append(f"[{exc.error_code}] {exc}")
+        except Exception as exc:  # noqa: BLE001
+            blocking.append(f"DAG check evidence verification failed: {exc}")
+        if not guards_obj and guards_path.is_file():
+            try:
+                scoped_plan = {**plan, "checks": final_checks}
+                guards_obj = ra.verify_guards(guards_path, scoped_plan, full=False, code_dir=code_dir)
+            except Exception as exc:  # noqa: BLE001
+                blocking.append(f"Guard verification failed: {exc}")
+    elif not assignment_error:
+        try:
+            eff_static = static_report or run_host_static_guards(
+                code_dir,
+                required_checks=all_plan_checks,
+                check_scope_files=check_scope_files,
+            )
+            missing_sites = sorted(set(all_plan_checks) - set(eff_static.get("verified_check_call_sites") or {}))
+            if missing_sites:
+                blocking.append(f"Missing Δ6 static check call sites for plan.checks: {missing_sites}")
+        except GuardValidationError as exc:
+            blocking.append(f"[{exc.error_code}] {exc}")
+
+        try:
+            guards_obj = ra.verify_guards(guards_path, plan, full=False, code_dir=code_dir)
+        except Exception as exc:  # noqa: BLE001
+            blocking.append(f"Guard verification failed: {exc}")
 
     # Check statistical primitive call sites (via AST `ast.Call`, not mere imports!) for
     # built-in tests declared in `plan.statistics`.
@@ -1684,15 +1724,31 @@ def evaluate_ready_for_full(
                     "awaiting T04-C DeepSeek independent review confirmation (Δ7)"
                 )
 
+    aggregated_checks = (
+        sorted(dag_check_evidence["checks"].keys())
+        if dag_check_evidence is not None
+        else sorted({
+            ev.get("check")
+            for ev in (guards_obj.get("events") or {}).get("analysis_check", [])
+            if isinstance(ev, dict) and isinstance(ev.get("check"), str)
+        })
+    )
+    sanitized_dag_evidence = None
+    if dag_check_evidence is not None:
+        sanitized_dag_evidence = {
+            k: v for k, v in dag_check_evidence.items() if k != "tasks"
+        }
+        sanitized_dag_evidence["tasks"] = {
+            tid: {tk: tv for tk, tv in tmeta.items() if tk != "guards"}
+            for tid, tmeta in (dag_check_evidence.get("tasks") or {}).items()
+        }
+
     return {
         "ready": len(blocking) == 0,
         "blocking_reasons": blocking,
         "not_testable_audit": nt_audit,
-        "analysis_checks_recorded": sorted({
-            ev.get("check")
-            for ev in (guards_obj.get("events") or {}).get("analysis_check", [])
-            if isinstance(ev, dict) and isinstance(ev.get("check"), str)
-        }),
+        "analysis_checks_recorded": aggregated_checks,
+        **({"dag_check_evidence": sanitized_dag_evidence} if sanitized_dag_evidence is not None else {}),
     }
 
 
@@ -1753,10 +1809,11 @@ def get_intermediate_stage_info(root: Path, task_id: str) -> dict | None:
     claims = spec.get("claims") or []
     checks = spec.get("checks") or []
     owned = [p for p in (spec.get("owned_files") or []) if isinstance(p, str)]
-    if claims or checks or not owned:
+    if claims or not owned:
         return None
     if (
-        task_id == "fit"
+        not checks
+        and task_id == "fit"
         and kind == "fit_artifacts"
         and {"fit/reproduce.sh", "fit/model.py"} <= set(owned)
         <= {"fit/reproduce.sh", "fit/model.py", "fit/helpers.py"}
@@ -1767,6 +1824,7 @@ def get_intermediate_stage_info(root: Path, task_id: str) -> dict | None:
             "entry": "fit/reproduce.sh",
             "mount_name": "fit",
             "legacy_fit": True,
+            "checks": [],
         }
     if kind == "artifact_stage":
         raw_dir = spec.get("stage_dir")
@@ -1783,8 +1841,681 @@ def get_intermediate_stage_info(root: Path, task_id: str) -> dict | None:
             "entry": entry,
             "mount_name": task_id,
             "legacy_fit": stage_dir == "fit" and task_id == "fit",
+            "checks": [str(c) for c in checks if isinstance(c, str)],
         }
     return None
+
+
+def _load_active_beads_issues(run_root: Path) -> list[dict]:
+    db_path = Path(run_root).resolve() / BEADS_DIRNAME / BEADS_DB_FILENAME
+    if not db_path.is_file():
+        return []
+    try:
+        from beads_host import _SqliteBeadsBackend
+
+        return _SqliteBeadsBackend(db_path).list_issues_ro()
+    except (OSError, ValueError):
+        return []
+
+
+def resolve_dag_check_assignments(
+    run_root: Path | None,
+    plan: Mapping[str, Any],
+    *,
+    final_task_id: str | None = None,
+) -> dict | None:
+    """Resolve active multi-stage DAG check ownership across `final_pipeline`'s dependency closure."""
+    if run_root is None:
+        return None
+    resolved_root = Path(run_root).resolve()
+    issues = _load_active_beads_issues(resolved_root)
+    if not issues:
+        return None
+
+    inter_by_id: dict[str, dict] = {}
+    final_candidates: list[dict] = []
+    for issue in issues:
+        meta = issue.get("metadata") or {}
+        kind = str(meta.get("kind") or "")
+        if kind in {"artifact_stage", "fit_artifacts"}:
+            inter_by_id[issue["id"]] = issue
+        else:
+            final_candidates.append(issue)
+
+    if not inter_by_id:
+        return None
+    if final_task_id and final_task_id in inter_by_id:
+        return None
+    if len(final_candidates) != 1:
+        return None
+    final_issue = final_candidates[0]
+    if final_task_id and final_issue["id"] != final_task_id:
+        return None
+    final_id = final_issue["id"]
+
+    by_id = {issue["id"]: issue for issue in issues}
+    closure_set: set[str] = {final_id}
+    queue = collections.deque([final_id])
+    while queue:
+        cur = queue.popleft()
+        cur_issue = by_id.get(cur)
+        if not cur_issue:
+            continue
+        for dep in cur_issue.get("depends_on") or []:
+            if dep in by_id and dep not in closure_set:
+                closure_set.add(dep)
+                queue.append(dep)
+
+    # Topologically sort ancestor stages inside `final_id`'s dependency closure.
+    in_deg = {tid: 0 for tid in closure_set if tid != final_id}
+    children: dict[str, list[str]] = {tid: [] for tid in in_deg}
+    for tid in in_deg:
+        for dep in by_id[tid].get("depends_on") or []:
+            if dep in in_deg:
+                children[dep].append(tid)
+                in_deg[tid] += 1
+    topo_q = collections.deque(tid for tid, deg in in_deg.items() if deg == 0)
+    ancestors: list[str] = []
+    while topo_q:
+        cur = topo_q.popleft()
+        ancestors.append(cur)
+        for nxt in children[cur]:
+            in_deg[nxt] -= 1
+            if in_deg[nxt] == 0:
+                topo_q.append(nxt)
+    if len(ancestors) != len(in_deg):
+        raise GuardValidationError("INVALID_DAG_TOPOLOGY", "Cycle detected in active Beads dependency closure")
+
+    locked_checks = [str(c) for c in (plan.get("checks") or [])]
+    locked_check_set = set(locked_checks)
+    checks_by_task: dict[str, list[str]] = {}
+    owner_by_check: dict[str, str] = {}
+    for tid in [*ancestors, final_id]:
+        t_checks = [str(c) for c in ((by_id[tid].get("metadata") or {}).get("checks") or [])]
+        extra = sorted(set(t_checks) - locked_check_set)
+        if extra:
+            raise GuardValidationError(
+                "INVALID_CHECK_OWNERSHIP",
+                f"Task {tid!r} declares out-of-plan checks: {extra}",
+            )
+        checks_by_task[tid] = t_checks
+        for chk in t_checks:
+            if chk in owner_by_check:
+                raise GuardValidationError(
+                    "INVALID_CHECK_OWNERSHIP",
+                    f"Locked check {chk!r} has multiple owners in active DAG: "
+                    f"{[owner_by_check[chk], tid]}",
+                )
+            owner_by_check[chk] = tid
+
+    missing = sorted(locked_check_set - set(owner_by_check))
+    if missing:
+        raise GuardValidationError(
+            "INVALID_CHECK_OWNERSHIP",
+            f"Locked checks lack an active owner inside dependency closure of {final_id!r}: {missing}",
+        )
+
+    return {
+        "final_task_id": final_id,
+        "ancestors": ancestors,
+        "tasks_by_id": {tid: by_id[tid] for tid in [*ancestors, final_id]},
+        "checks_by_task": checks_by_task,
+        "owner_by_check": owner_by_check,
+        "has_upstream_checks": any(bool(checks_by_task[tid]) for tid in ancestors),
+    }
+
+
+def _verify_stage_checks_static_and_runtime(
+    *,
+    code_dir: Path,
+    guards_path: Path,
+    guards_code_dir: Path | None,
+    plan: Mapping[str, Any],
+    task_id: str,
+    stage_checks: Sequence[str],
+    scope_files: Sequence[str] | None,
+    intermediate_stage: bool,
+    full: bool,
+    owner_by_check: Mapping[str, str] | None = None,
+) -> dict:
+    """Verify Δ6 static call sites and runtime `guards.json` events for one stage's own checks."""
+    ra = _load_reproduce_agent_module()
+    expected_checks = list(stage_checks)
+    static_report = run_host_static_guards(
+        code_dir,
+        required_checks=expected_checks,
+        check_scope_files=scope_files,
+    )
+    missing_sites = sorted(set(expected_checks) - set(static_report.get("verified_check_call_sites") or {}))
+    if missing_sites:
+        raise GuardValidationError(
+            "MISSING_STATIC_CHECK_CALLS",
+            f"Task {task_id!r} lacks Δ6 static record_analysis_check sites for assigned checks: {missing_sites}",
+        )
+
+    scoped_plan = copy.deepcopy(dict(plan))
+    scoped_plan["checks"] = expected_checks
+    try:
+        guards_obj = ra.verify_guards(
+            guards_path,
+            scoped_plan,
+            full=full,
+            code_dir=guards_code_dir,
+            intermediate_stage=intermediate_stage,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise GuardValidationError("PRIM_GUARD_FAILED", f"Task {task_id!r} guard verification failed: {exc}") from exc
+
+    runtime_checks = [
+        ev.get("check")
+        for ev in (guards_obj.get("events") or {}).get("analysis_check", [])
+        if isinstance(ev, dict) and isinstance(ev.get("check"), str)
+    ]
+    unverified_runtime = sorted(set(runtime_checks) - set(static_report["verified_check_call_sites"]))
+    if unverified_runtime:
+        raise GuardValidationError(
+            "UNVERIFIED_RUNTIME_CHECK_EVENT",
+            f"Task {task_id!r} guards.json has runtime analysis_check without verified Δ6 call sites: {unverified_runtime}",
+        )
+    if owner_by_check is not None:
+        foreign = sorted(
+            chk for chk in set(runtime_checks)
+            if chk in owner_by_check and owner_by_check[chk] != task_id
+        )
+        if foreign:
+            raise GuardValidationError(
+                "UNAUTHORIZED_CHECK_OWNER",
+                f"Task {task_id!r} emitted analysis_check events owned by other tasks: {foreign}",
+            )
+    if intermediate_stage:
+        extra_runtime = sorted(set(runtime_checks) - set(expected_checks))
+        if extra_runtime:
+            raise GuardValidationError(
+                "UNAUTHORIZED_CHECK_OWNER",
+                f"Intermediate stage {task_id!r} recorded unassigned checks: {extra_runtime}",
+            )
+
+    return {
+        "static_call_sites": {
+            chk: list(static_report["verified_check_call_sites"][chk])
+            for chk in expected_checks
+            if chk in static_report["verified_check_call_sites"]
+        },
+        "runtime_checks": sorted(set(runtime_checks)),
+        "guards_sha256": sha256_file(guards_path),
+        "guards": guards_obj,
+    }
+
+
+def _verify_frozen_stage_bindings(
+    run_root: Path,
+    code_dir: Path,
+    dep_id: str,
+    dep_owned_files: Sequence[str],
+    *,
+    stage_info: Mapping[str, Any] | None = None,
+) -> dict:
+    """Verify an upstream frozen stage's freeze manifest, lease, submission, and check output hashes."""
+    resolved_root = run_root.resolve()
+    manifest_path = resolved_root / "execution" / "freeze_manifest.json"
+    if not manifest_path.is_file():
+        raise GuardValidationError(
+            "FREEZE_MANIFEST_MISSING",
+            f"Cannot resolve frozen evidence for upstream check owner {dep_id!r}: missing freeze_manifest.json",
+        )
+    freeze_files = (read_json(manifest_path) or {}).get("files") or {}
+    if not dep_owned_files:
+        raise GuardValidationError("UPSTREAM_CODE_DRIFT", f"Upstream stage {dep_id!r} has empty owned_files")
+
+    info = dict(stage_info) if stage_info is not None else get_intermediate_stage_info(resolved_root, dep_id)
+    if info is None:
+        raise GuardValidationError("INVALID_CHECK_OWNERSHIP", f"Upstream check owner {dep_id!r} lacks stage metadata")
+    stage_dir_rel = Path(str(info["stage_dir"])).as_posix()
+    entry_rel = Path(str(info["entry"])).as_posix()
+    if entry_rel not in freeze_files or not (code_dir / entry_rel).is_file():
+        raise GuardValidationError(
+            "UPSTREAM_NOT_FROZEN",
+            f"Upstream check owner {dep_id!r} entrypoint {entry_rel!r} is missing from freeze_manifest.json or code tree",
+        )
+
+    lease_ids: set[str] = set()
+    code_hashes: dict[str, str] = {}
+    for rel in dep_owned_files:
+        norm = Path(rel).as_posix()
+        entry = freeze_files.get(norm)
+        target = (code_dir / norm).resolve()
+        live_exists = target.is_file()
+        frozen_exists = isinstance(entry, dict)
+        if not frozen_exists and not live_exists:
+            # Optional file declared in owned_files that was never created/frozen.
+            continue
+        if not frozen_exists and live_exists:
+            raise GuardValidationError(
+                "UPSTREAM_NOT_FROZEN",
+                f"Upstream check owner {dep_id!r} live file {norm!r} is not frozen in freeze_manifest.json",
+            )
+        if frozen_exists and not live_exists:
+            raise GuardValidationError(
+                "UPSTREAM_CODE_DRIFT",
+                f"Active tree is missing frozen file {norm!r} owned by {dep_id!r}",
+            )
+        if entry.get("task_id") != dep_id or not entry.get("sha256") or not entry.get("lease_id"):
+            raise GuardValidationError(
+                "UPSTREAM_NOT_FROZEN",
+                f"Upstream check owner {dep_id!r} file {norm!r} has incomplete or mismatched freeze metadata",
+            )
+        live_sha = sha256_file(target)
+        if live_sha != entry["sha256"]:
+            raise GuardValidationError(
+                "UPSTREAM_CODE_DRIFT",
+                f"Frozen file {norm!r} hash mismatch for {dep_id!r}",
+            )
+        code_hashes[norm] = live_sha
+        lease_ids.add(str(entry["lease_id"]))
+
+    live_stage_dir = (code_dir / stage_dir_rel).resolve()
+    live_stage_map = _local_file_map(live_stage_dir) if live_stage_dir.is_dir() else {}
+    for rel_in_stage, live_sha in live_stage_map.items():
+        norm = f"{stage_dir_rel}/{rel_in_stage}"
+        entry = freeze_files.get(norm)
+        if not isinstance(entry, dict) or entry.get("task_id") != dep_id or not entry.get("lease_id"):
+            raise GuardValidationError(
+                "UPSTREAM_NOT_FROZEN",
+                f"Live stage file {norm!r} is missing valid freeze entry for {dep_id!r}",
+            )
+        if live_sha != entry.get("sha256"):
+            raise GuardValidationError(
+                "UPSTREAM_CODE_DRIFT",
+                f"Live stage file {norm!r} hash drifted from freeze_manifest.json for {dep_id!r}",
+            )
+        code_hashes[norm] = live_sha
+        lease_ids.add(str(entry["lease_id"]))
+
+    if len(lease_ids) != 1:
+        raise GuardValidationError(
+            "UPSTREAM_LEASE_MISMATCH",
+            f"Upstream stage {dep_id!r} files span conflicting leases: {sorted(lease_ids)}",
+        )
+    dep_lease_id = next(iter(lease_ids))
+    leases_dir = resolved_root / "execution" / "leases"
+    lease_doc = read_json(leases_dir / f"{dep_lease_id}.json")
+    sub_doc = read_json(leases_dir / f"{dep_lease_id}.submission.json")
+    report_doc = read_json(leases_dir / f"{dep_lease_id}.test_report.json")
+    if lease_doc.get("stale") or lease_doc.get("task_id") != dep_id:
+        raise GuardValidationError(
+            "UPSTREAM_LEASE_STALE",
+            f"Upstream check owner {dep_id!r} lease {dep_lease_id!r} is stale or mismatched",
+        )
+    if not sub_doc.get("frozen") or sub_doc.get("task_id") != dep_id:
+        raise GuardValidationError(
+            "UPSTREAM_NOT_FROZEN",
+            f"Upstream check owner {dep_id!r} submission {dep_lease_id!r} is not frozen",
+        )
+    touched_hashes = sub_doc.get("touched_file_hashes") or {}
+    for norm, live_sha in code_hashes.items():
+        if touched_hashes.get(norm) != live_sha:
+            raise GuardValidationError(
+                "UPSTREAM_CODE_DRIFT",
+                f"Submission touched_file_hashes mismatch for {dep_id!r}:{norm}",
+            )
+
+    execution = report_doc.get("execution") or {}
+    out_rel = str(execution.get("out_dir") or "")
+    if not out_rel:
+        raise GuardValidationError("UPSTREAM_CHECK_EVIDENCE_MISSING", f"{dep_id!r} test_report lacks execution.out_dir")
+    dep_out_dir = (resolved_root / out_rel).resolve()
+    if not dep_out_dir.is_relative_to(resolved_root) or not dep_out_dir.is_dir():
+        raise GuardValidationError("UPSTREAM_CHECK_EVIDENCE_MISSING", f"{dep_id!r} output directory missing")
+    live_out = _local_file_map(dep_out_dir)
+    if live_out != execution.get("out_artifacts") or canonical_sha256(live_out) != execution.get("out_tree_hash"):
+        raise GuardValidationError(
+            "UPSTREAM_CHECK_EVIDENCE_DRIFT",
+            f"Upstream {dep_id!r} check output artifacts drifted from test_report.json",
+        )
+    guards_path = dep_out_dir / "guards.json"
+    expected_guards_sha = (report_doc.get("guards_verification") or {}).get("guards_sha256")
+    if not guards_path.is_file() or sha256_file(guards_path) != expected_guards_sha:
+        raise GuardValidationError(
+            "UPSTREAM_CHECK_EVIDENCE_DRIFT",
+            f"Upstream {dep_id!r} guards.json hash drifted from test_report.json",
+        )
+
+    return {
+        "lease_id": dep_lease_id,
+        "out_dir": dep_out_dir,
+        "out_rel": out_rel,
+        "out_tree_hash": execution.get("out_tree_hash"),
+        "code_hashes": code_hashes,
+        "code_sha256": canonical_sha256(live_stage_map),
+        "guards_sha256": expected_guards_sha,
+    }
+
+
+def collect_check_mode_dag_evidence(
+    run_root: Path,
+    code_dir: Path,
+    final_out_dir: Path,
+    plan: Mapping[str, Any],
+    *,
+    assignments: Mapping[str, Any],
+    final_lease_id: str | None = None,
+    final_scope_files: Sequence[str] | None = None,
+) -> dict:
+    """Aggregate and verify host-bound check-mode evidence across active DAG check owners."""
+    resolved_root = Path(run_root).resolve()
+    final_id = str(assignments["final_task_id"])
+    tasks_by_id = assignments["tasks_by_id"]
+    checks_by_task = assignments["checks_by_task"]
+    owner_by_check = assignments["owner_by_check"]
+
+    tasks_evidence: dict[str, dict] = {}
+    checks_evidence: dict[str, dict] = {}
+
+    for dep_id in assignments["ancestors"]:
+        dep_issue = tasks_by_id[dep_id]
+        dep_meta = dep_issue.get("metadata") or {}
+        dep_checks = list(checks_by_task.get(dep_id) or [])
+        dep_owned = [str(p) for p in (dep_meta.get("owned_files") or []) if isinstance(p, str)]
+        if not dep_checks:
+            continue
+        if dep_issue.get("status") != "frozen":
+            raise GuardValidationError(
+                "UPSTREAM_CHECK_OWNER_NOT_FROZEN",
+                f"Upstream check owner {dep_id!r} (status={dep_issue.get('status')!r}) must be frozen "
+                f"to count checks {dep_checks} toward DAG readiness",
+            )
+        stage_info = get_intermediate_stage_info(resolved_root, dep_id)
+        if stage_info is None:
+            raise GuardValidationError(
+                "INVALID_CHECK_OWNERSHIP",
+                f"Upstream check owner {dep_id!r} lacks valid artifact_stage metadata",
+            )
+        bindings = _verify_frozen_stage_bindings(
+            resolved_root,
+            code_dir,
+            dep_id,
+            dep_owned,
+            stage_info=stage_info,
+        )
+        stage_res = _verify_stage_checks_static_and_runtime(
+            code_dir=code_dir,
+            guards_path=bindings["out_dir"] / "guards.json",
+            guards_code_dir=code_dir / stage_info["stage_dir"],
+            plan=plan,
+            task_id=dep_id,
+            stage_checks=dep_checks,
+            scope_files=dep_owned,
+            intermediate_stage=not stage_info["legacy_fit"],
+            full=False,
+            owner_by_check=owner_by_check,
+        )
+        tasks_evidence[dep_id] = {
+            "task_id": dep_id,
+            "lease_id": bindings["lease_id"],
+            "code_sha256": bindings["code_sha256"],
+            "out_dir": bindings["out_rel"],
+            "out_tree_hash": bindings["out_tree_hash"],
+            "guards_sha256": stage_res["guards_sha256"],
+            "checks": dep_checks,
+            "static_call_sites": stage_res["static_call_sites"],
+        }
+        for chk in dep_checks:
+            checks_evidence[chk] = {
+                "owner_task_id": dep_id,
+                "lease_id": bindings["lease_id"],
+                "code_sha256": bindings["code_sha256"],
+                "out_dir": bindings["out_rel"],
+                "out_tree_hash": bindings["out_tree_hash"],
+                "guards_sha256": stage_res["guards_sha256"],
+                "static_call_sites": stage_res["static_call_sites"].get(chk, []),
+                "runtime_verified": True,
+            }
+
+    final_checks = list(checks_by_task.get(final_id) or [])
+    eff_final_scope = (
+        list(final_scope_files)
+        if final_scope_files is not None
+        else _resolve_check_scope_files(resolved_root, code_dir, final_id, None)
+    )
+    final_scoped_hashes = {
+        Path(p).as_posix(): sha256_file(code_dir / p)
+        for p in (eff_final_scope or [])
+        if (code_dir / p).is_file()
+    }
+    final_code_sha = canonical_sha256(final_scoped_hashes or _local_file_map(code_dir))
+    final_out_rel = (
+        final_out_dir.resolve().relative_to(resolved_root).as_posix()
+        if final_out_dir.resolve().is_relative_to(resolved_root)
+        else str(final_out_dir)
+    )
+    final_out_hash = canonical_sha256(_local_file_map(final_out_dir))
+    final_res = _verify_stage_checks_static_and_runtime(
+        code_dir=code_dir,
+        guards_path=final_out_dir / "guards.json",
+        guards_code_dir=code_dir,
+        plan=plan,
+        task_id=final_id,
+        stage_checks=final_checks,
+        scope_files=eff_final_scope,
+        intermediate_stage=False,
+        full=False,
+        owner_by_check=owner_by_check,
+    )
+    tasks_evidence[final_id] = {
+        "task_id": final_id,
+        "lease_id": final_lease_id,
+        "code_sha256": final_code_sha,
+        "out_dir": final_out_rel,
+        "out_tree_hash": final_out_hash,
+        "guards_sha256": final_res["guards_sha256"],
+        "checks": final_checks,
+        "static_call_sites": final_res["static_call_sites"],
+        "guards": final_res["guards"],
+    }
+    for chk in final_checks:
+        checks_evidence[chk] = {
+            "owner_task_id": final_id,
+            "lease_id": final_lease_id,
+            "code_sha256": final_code_sha,
+            "out_dir": final_out_rel,
+            "out_tree_hash": final_out_hash,
+            "guards_sha256": final_res["guards_sha256"],
+            "static_call_sites": final_res["static_call_sites"].get(chk, []),
+            "runtime_verified": True,
+        }
+
+    locked_checks = [str(c) for c in (plan.get("checks") or [])]
+    missing = sorted(set(locked_checks) - set(checks_evidence))
+    if missing:
+        raise GuardValidationError(
+            "PLAN_CHECK_COVERAGE_INCOMPLETE",
+            f"DAG check evidence does not cover all plan.checks: {missing}",
+        )
+
+    return {
+        "version": 1,
+        "mode": "check",
+        "final_task_id": final_id,
+        "plan_checks": locked_checks,
+        "checks": checks_evidence,
+        "tasks": tasks_evidence,
+    }
+
+
+def verify_pipeline_guards(
+    run_root: Path | None,
+    out_dir: Path,
+    plan: Mapping[str, Any],
+    *,
+    full: bool,
+    code_dir: Path,
+    mode: str,
+    dag_evidence: Mapping[str, Any] | None = None,
+) -> dict:
+    """Verify terminal `guards.json` plus mode-isolated DAG check evidence (without mutating disk `guards.json`)."""
+    if mode not in {"check", "full", "clean_verify"}:
+        raise ValueError(f"Unsupported pipeline guard mode: {mode!r}")
+    ra = _load_reproduce_agent_module()
+    assignments = resolve_dag_check_assignments(run_root, dict(plan))
+    if assignments is None or (not assignments.get("has_upstream_checks") and dag_evidence is None):
+        guards = ra.verify_guards(out_dir / "guards.json", dict(plan), full=full, code_dir=code_dir)
+        if assignments is not None:
+            final_id = assignments["final_task_id"]
+            owner_by_check = assignments["owner_by_check"]
+            runtime_checks = {
+                ev.get("check")
+                for ev in (guards.get("events") or {}).get("analysis_check", [])
+                if isinstance(ev, dict) and isinstance(ev.get("check"), str)
+            }
+            foreign = sorted(c for c in runtime_checks if c in owner_by_check and owner_by_check[c] != final_id)
+            if foreign:
+                raise GuardValidationError(
+                    "UNAUTHORIZED_CHECK_OWNER",
+                    f"Final stage emitted checks owned by other tasks: {foreign}",
+                )
+        return guards
+
+    if not isinstance(dag_evidence, Mapping):
+        raise GuardValidationError(
+            "MISSING_DAG_CHECK_EVIDENCE",
+            f"Multi-stage DAG with upstream checks requires host-verified dag_check_evidence for mode={mode!r}",
+        )
+    if dag_evidence.get("mode") != mode:
+        raise GuardValidationError(
+            "DAG_EVIDENCE_MODE_MISMATCH",
+            f"dag_check_evidence mode={dag_evidence.get('mode')!r} cannot be reused for mode={mode!r}",
+        )
+    final_id = assignments["final_task_id"]
+    final_checks = list(assignments["checks_by_task"].get(final_id) or [])
+    final_scope = _resolve_check_scope_files(Path(run_root) if run_root else None, code_dir, final_id, None)
+    final_res = _verify_stage_checks_static_and_runtime(
+        code_dir=code_dir,
+        guards_path=out_dir / "guards.json",
+        guards_code_dir=code_dir,
+        plan=plan,
+        task_id=final_id,
+        stage_checks=final_checks,
+        scope_files=final_scope,
+        intermediate_stage=False,
+        full=full,
+        owner_by_check=assignments["owner_by_check"],
+    )
+
+    locked_checks = [str(c) for c in (plan.get("checks") or [])]
+    ev_checks = dag_evidence.get("checks") or {}
+    ev_tasks = dag_evidence.get("tasks") or {}
+    owner_by_check = assignments["owner_by_check"]
+    tasks_by_id = assignments["tasks_by_id"]
+
+    missing = sorted(set(locked_checks) - set(ev_checks))
+    if missing:
+        raise GuardValidationError(
+            "PLAN_CHECK_COVERAGE_INCOMPLETE",
+            f"dag_check_evidence is missing plan.checks: {missing}",
+        )
+
+    fm_files: dict[str, Any] = {}
+    if run_root is not None:
+        fm_path = Path(run_root).resolve() / "execution" / "freeze_manifest.json"
+        if fm_path.is_file():
+            fm_files = (read_json(fm_path) or {}).get("files") or {}
+
+    for tid, t_checks in assignments["checks_by_task"].items():
+        if not t_checks:
+            continue
+        t_issue = tasks_by_id.get(tid) or {}
+        if tid != final_id and t_issue.get("status") != "frozen":
+            raise GuardValidationError(
+                "UPSTREAM_CHECK_OWNER_NOT_FROZEN",
+                f"Upstream check owner {tid!r} is no longer frozen (status={t_issue.get('status')!r})",
+            )
+        t_entry = ev_tasks.get(tid)
+        if not isinstance(t_entry, Mapping):
+            raise GuardValidationError(
+                "MISSING_DAG_CHECK_EVIDENCE",
+                f"dag_check_evidence missing task entry for {tid!r}",
+            )
+        if tid != final_id:
+            stage_info = get_intermediate_stage_info(Path(run_root), tid)
+            if stage_info is None:
+                raise GuardValidationError("INVALID_CHECK_OWNERSHIP", f"Missing stage info for {tid!r}")
+            stage_dir = code_dir / stage_info["stage_dir"]
+            if canonical_sha256(_local_file_map(stage_dir)) != t_entry.get("code_sha256"):
+                raise GuardValidationError(
+                    "DAG_EVIDENCE_CODE_DRIFT",
+                    f"Code hash for stage {tid!r} does not match dag_check_evidence",
+                )
+            if fm_files and t_entry.get("lease_id"):
+                fm_entry = fm_files.get(stage_info["entry"])
+                if not isinstance(fm_entry, Mapping) or fm_entry.get("lease_id") != t_entry.get("lease_id"):
+                    raise GuardValidationError(
+                        "DAG_EVIDENCE_LEASE_MISMATCH",
+                        f"Lease binding for stage {tid!r} does not match freeze_manifest.json",
+                    )
+            dep_out = Path(str(t_entry.get("out_dir") or ""))
+            if not dep_out.is_absolute() and run_root is not None:
+                dep_out = (Path(run_root).resolve() / dep_out).resolve()
+            if not dep_out.is_dir() or canonical_sha256(_local_file_map(dep_out)) != t_entry.get("out_tree_hash"):
+                raise GuardValidationError(
+                    "DAG_EVIDENCE_OUT_DRIFT",
+                    f"Output tree hash for stage {tid!r} does not match dag_check_evidence",
+                )
+            dep_guards = dep_out / "guards.json"
+            if not dep_guards.is_file() or sha256_file(dep_guards) != t_entry.get("guards_sha256"):
+                raise GuardValidationError(
+                    "DAG_EVIDENCE_GUARDS_DRIFT",
+                    f"guards.json hash for stage {tid!r} does not match dag_check_evidence",
+                )
+            _verify_stage_checks_static_and_runtime(
+                code_dir=code_dir,
+                guards_path=dep_guards,
+                guards_code_dir=stage_dir,
+                plan=plan,
+                task_id=tid,
+                stage_checks=t_checks,
+                scope_files=list((t_issue.get("metadata") or {}).get("owned_files") or []),
+                intermediate_stage=not stage_info["legacy_fit"],
+                full=False,
+                owner_by_check=owner_by_check,
+            )
+        else:
+            if t_entry.get("guards_sha256") != final_res["guards_sha256"]:
+                raise GuardValidationError(
+                    "DAG_EVIDENCE_GUARDS_DRIFT",
+                    f"Terminal task {final_id!r} guards.json hash does not match dag_check_evidence",
+                )
+            if t_entry.get("out_tree_hash") is not None and canonical_sha256(_local_file_map(out_dir)) != t_entry.get("out_tree_hash"):
+                raise GuardValidationError(
+                    "DAG_EVIDENCE_OUT_DRIFT",
+                    f"Terminal task {final_id!r} output tree hash does not match dag_check_evidence",
+                )
+            if mode in {"full", "clean_verify"} and fm_files and t_entry.get("lease_id"):
+                fm_entry = fm_files.get("reproduce.sh")
+                if not isinstance(fm_entry, Mapping) or fm_entry.get("lease_id") != t_entry.get("lease_id"):
+                    raise GuardValidationError(
+                        "DAG_EVIDENCE_LEASE_MISMATCH",
+                        f"Terminal lease binding for {final_id!r} does not match freeze_manifest.json",
+                    )
+
+    for chk in locked_checks:
+        rec = ev_checks.get(chk)
+        if not isinstance(rec, Mapping):
+            raise GuardValidationError("PLAN_CHECK_COVERAGE_INCOMPLETE", f"Missing evidence record for check {chk!r}")
+        expected_owner = owner_by_check.get(chk)
+        if rec.get("owner_task_id") != expected_owner:
+            raise GuardValidationError(
+                "INVALID_CHECK_OWNERSHIP",
+                f"Check {chk!r} evidence owner {rec.get('owner_task_id')!r} != DAG owner {expected_owner!r}",
+            )
+        if not rec.get("runtime_verified") or not rec.get("static_call_sites"):
+            raise GuardValidationError(
+                "MISSING_STAGE_CHECK_EVIDENCE",
+                f"Check {chk!r} lacks verified static call sites and runtime confirmation",
+            )
+
+    merged_guards = copy.deepcopy(final_res["guards"])
+    merged_guards["dag_check_evidence"] = copy.deepcopy(dict(dag_evidence))
+    return merged_guards
 
 
 def is_fit_prerequisite(root: Path, task_id: str) -> bool:
@@ -1977,6 +2708,27 @@ def validate_and_test_staged_tree(
             "UNVERIFIED_RUNTIME_CHECK_EVENT",
             f"guards.json contains analysis_check events without verified Δ6 call sites: {unverified_runtime}",
         )
+    if stage_info is not None:
+        extra_runtime = sorted(set(runtime_checks) - set(effective_checks))
+        if extra_runtime:
+            raise GuardValidationError(
+                "UNAUTHORIZED_CHECK_OWNER",
+                f"Intermediate stage {task_id!r} emitted unassigned checks: {extra_runtime}",
+            )
+    try:
+        active_assignments = resolve_dag_check_assignments(run_root, plan)
+    except GuardValidationError:
+        active_assignments = None
+    if active_assignments is not None:
+        owner_map = active_assignments["owner_by_check"]
+        foreign_runtime = sorted(
+            chk for chk in set(runtime_checks) if chk in owner_map and owner_map[chk] != task_id
+        )
+        if foreign_runtime:
+            raise GuardValidationError(
+                "UNAUTHORIZED_CHECK_OWNER",
+                f"Task {task_id!r} emitted checks owned by other tasks: {foreign_runtime}",
+            )
 
     smoke_path = out_dir / "smoke.csv"
     smoke_rows: list[dict] = []
@@ -2013,7 +2765,23 @@ def validate_and_test_staged_tree(
         assets=assets,
         run_root=run_root,
         check_scope_files=effective_scope,
+        task_id=task_id,
+        lease_id=lease_id,
     )
+
+    dag_evidence = ready_info.pop("dag_check_evidence", None)
+    dag_evidence_artifact: str | None = None
+    dag_evidence_sha256: str | None = None
+    if write_report and isinstance(dag_evidence, dict):
+        leases_dir = work_dir / "leases"
+        leases_dir.mkdir(parents=True, exist_ok=True)
+        ev_name = f"{lease_id}.dag_check_evidence.json"
+        ev_path = leases_dir / ev_name
+        atomic_json(ev_path, dag_evidence)
+        dag_evidence_artifact = ev_name
+        dag_evidence_sha256 = sha256_file(ev_path)
+        ready_info["dag_check_evidence_artifact"] = ev_name
+        ready_info["dag_check_evidence_sha256"] = dag_evidence_sha256
 
     slice_records, contract_slices_sha256 = compute_task_contract_slices_hash(
         run_root, task_id, contract_hashes
@@ -2033,7 +2801,7 @@ def validate_and_test_staged_tree(
             "mode": "check",
             "exit_code": int(exec_result["exit_code"]),
             "log": exec_result.get("log"),
-            "out_dir": out_dir.relative_to(Path(run_root).resolve()).as_posix(),
+            "out_dir": out_dir.resolve().relative_to(Path(run_root).resolve()).as_posix(),
             "out_artifacts": out_artifacts,
             "out_tree_hash": canonical_sha256(out_artifacts),
         },
@@ -2051,6 +2819,10 @@ def validate_and_test_staged_tree(
             "claims_seen": sorted({r["claim_id"] for r in smoke_rows}),
         },
         "ready_for_full": ready_info,
+        **({
+            "dag_check_evidence_artifact": dag_evidence_artifact,
+            "dag_check_evidence_sha256": dag_evidence_sha256,
+        } if dag_evidence_artifact is not None else {}),
     }
 
     report_path: Path | None = None
@@ -2143,7 +2915,15 @@ def run_staged_full_experiment(
         )
 
     out_artifacts = _local_file_map(full_out_dir)
-    guards = ra.verify_guards(full_out_dir / "guards.json", plan, full=True, code_dir=resolved_code)
+    guards = verify_pipeline_guards(
+        resolved_root,
+        full_out_dir,
+        plan,
+        full=True,
+        code_dir=resolved_code,
+        mode="full",
+        dag_evidence=result.get("dag_check_evidence"),
+    )
     rows = ra.load_results(full_out_dir / "results.csv", plan, full=True)
     nt_full = verify_objective_not_testable_evidence(
         rows, out_dir=full_out_dir, plan=plan, assets=norm_assets, run_root=resolved_root
@@ -2216,7 +2996,15 @@ def verify_clean_replay_compatibility(
         raise RuntimeError(f"Independent replay failed ({result.get('log')}): {str(result.get('tail', ''))[-600:]}")
 
     artifacts = _local_file_map(out_dir)
-    guards = ra.verify_guards(out_dir / "guards.json", plan, full=True, code_dir=replay_copy)
+    guards = verify_pipeline_guards(
+        resolved_root,
+        out_dir,
+        plan,
+        full=True,
+        code_dir=replay_copy,
+        mode="clean_verify",
+        dag_evidence=result.get("dag_check_evidence"),
+    )
     rows = ra.load_results(out_dir / "results.csv", plan, full=True)
     if plan.get("require_figures") and not list((out_dir / "figures").glob("*.png")):
         raise ValueError("Independent replay did not produce figures under figures/")

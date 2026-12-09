@@ -1360,7 +1360,7 @@ class Reproduction:
             checkpoint()
 
     def _beads_pipeline_stages(self) -> tuple[list[dict], dict | None] | None:
-        """Return (topo_sorted_intermediate_stages, final_task) from Beads if multi-stage DAG is present."""
+        """Return (topo_sorted_reachable_intermediate_stages, final_task) from Beads if multi-stage DAG is present."""
         db_path = self.root / ".beads" / "beads.db"
         if not db_path.is_file():
             return None
@@ -1372,17 +1372,32 @@ class Reproduction:
             return None
         inter_by_id: dict[str, dict] = {}
         final_task: dict | None = None
+        by_id = {issue["id"]: issue for issue in issues}
         for issue in issues:
             info = get_intermediate_stage_info(self.root, issue["id"])
             if info is not None:
+                meta = issue.get("metadata") or {}
                 inter_by_id[issue["id"]] = {
                     **info,
                     "depends_on": list(issue.get("depends_on") or []),
+                    "owned_files": list(meta.get("owned_files") or []),
+                    "checks": list(meta.get("checks") or info.get("checks") or []),
+                    "status": str(issue.get("status") or ""),
                 }
             else:
                 final_task = issue
         if len(inter_by_id) == 1 and "fit" in inter_by_id and inter_by_id["fit"]["legacy_fit"]:
             return None
+        if final_task is not None:
+            reachable: set[str] = {final_task["id"]}
+            q = collections.deque([final_task["id"]])
+            while q:
+                cur = q.popleft()
+                for dep in (by_id.get(cur) or {}).get("depends_on") or []:
+                    if dep in by_id and dep not in reachable:
+                        reachable.add(dep)
+                        q.append(dep)
+            inter_by_id = {tid: info for tid, info in inter_by_id.items() if tid in reachable}
         in_deg = {tid: 0 for tid in inter_by_id}
         children: dict[str, list[str]] = {tid: [] for tid in inter_by_id}
         for tid, info in inter_by_id.items():
@@ -1410,18 +1425,42 @@ class Reproduction:
             inter_stages, final_task = dag
             if not inter_stages:
                 return self.run_container(code, output, shards, mode, read_only=True)
+            from stage_validation import (
+                GuardValidationError,
+                _resolve_check_scope_files,
+                _verify_stage_checks_static_and_runtime,
+                resolve_dag_check_assignments,
+            )
+
             plan_path = self.root / "plan.locked.json"
             plan_sha = sha256_file(plan_path)
-            fit_plan = {**read_json(plan_path), "checks": []}
+            locked_plan = read_json(plan_path)
+            freeze_manifest_path = self.root / "execution" / "freeze_manifest.json"
+            freeze_files = (
+                (read_json(freeze_manifest_path) or {}).get("files") or {}
+                if freeze_manifest_path.is_file()
+                else {}
+            )
+            dag_assignments = resolve_dag_check_assignments(
+                self.root,
+                locked_plan,
+                final_task_id=final_task["id"] if final_task is not None else None,
+            )
+            owner_by_check = (dag_assignments or {}).get("owner_by_check") or {}
+            has_upstream_checks = bool((dag_assignments or {}).get("has_upstream_checks"))
+
             cache = self.work / (f"clean-stages-{uuid.uuid4().hex}" if clean else "stage_outputs")
             cache.mkdir(exist_ok=True)
             stage_out_map: dict[str, Path] = {}
             stage_files_map: dict[str, dict] = {}
+            stage_evidence_map: dict[str, dict] = {}
             for stage in inter_stages:
                 tid = stage["task_id"]
                 stage_dir = code / stage["stage_dir"]
                 if not (stage_dir / "reproduce.sh").is_file():
                     raise ValueError(f"{stage['entry']} is required for stage {tid!r}")
+                stage_checks = list(stage.get("checks") or [])
+                stage_owned = list(stage.get("owned_files") or [])
                 upstream_outs = {dep: stage_out_map[dep] for dep in stage["depends_on"] if dep in stage_out_map}
                 upstream_hashes = {dep: stage_files_map[dep] for dep in upstream_outs}
                 key = canonical_sha256({
@@ -1456,30 +1495,141 @@ class Reproduction:
                             f"Stage {tid!r} produced no intermediate artifacts",
                             task_id=tid,
                         )
-                    try:
+                try:
+                    if not stage["legacy_fit"] and (stage_checks or has_upstream_checks):
+                        stage_res = _verify_stage_checks_static_and_runtime(
+                            code_dir=code,
+                            guards_path=stage_out / "guards.json",
+                            guards_code_dir=stage_dir,
+                            plan=locked_plan,
+                            task_id=tid,
+                            stage_checks=stage_checks,
+                            scope_files=stage_owned,
+                            intermediate_stage=True,
+                            full=False,
+                            owner_by_check=owner_by_check,
+                        )
+                    else:
+                        stage_plan = {**locked_plan, "checks": stage_checks}
                         verify_guards(
                             stage_out / "guards.json",
-                            fit_plan,
+                            stage_plan,
                             full=False,
                             code_dir=stage_dir,
                             intermediate_stage=not stage["legacy_fit"],
                         )
-                    except (ValueError, OSError) as exc:
-                        raise StageExecutionFailure(
-                            f"Stage {tid!r} artifact validation failed: {exc}",
-                            task_id=tid,
-                        ) from exc
-                    if not clean:
-                        atomic_json(record, {"directory": attempt, "files": files})
+                        stage_res = None
+                except (GuardValidationError, ValueError, OSError) as exc:
+                    raise StageExecutionFailure(
+                        f"Stage {tid!r} artifact validation failed: {exc}",
+                        task_id=tid,
+                    ) from exc
+                if not record.exists() and not clean:
+                    atomic_json(record, {"directory": stage_out.name, "files": files})
                 stage_out_map[tid] = stage_out
                 stage_files_map[tid] = files
+                if stage_res is not None:
+                    stage_out_rel = (
+                        stage_out.resolve().relative_to(self.root.resolve()).as_posix()
+                        if stage_out.resolve().is_relative_to(self.root.resolve())
+                        else str(stage_out)
+                    )
+                    stage_lease_id = (
+                        (freeze_files.get(stage["entry"]) or {}).get("lease_id")
+                        if isinstance(freeze_files, dict)
+                        else None
+                    )
+                    stage_evidence_map[tid] = {
+                        "task_id": tid,
+                        "lease_id": stage_lease_id,
+                        "code_sha256": canonical_sha256(file_map(stage_dir)),
+                        "out_dir": stage_out_rel,
+                        "out_tree_hash": canonical_sha256(files),
+                        "guards_sha256": stage_res["guards_sha256"],
+                        "checks": stage_checks,
+                        "static_call_sites": stage_res["static_call_sites"],
+                    }
             final_deps = list((final_task or {}).get("depends_on") or [])
             final_upstream = (
                 {dep: stage_out_map[dep] for dep in final_deps if dep in stage_out_map}
                 if final_deps
                 else dict(stage_out_map)
             )
-            return self.run_analysis(code, output, shards, mode, stage_outputs=final_upstream)
+            final_res = self.run_analysis(code, output, shards, mode, stage_outputs=final_upstream)
+            if final_res.get("exit_code") == 0 and has_upstream_checks and final_task is not None:
+                final_id = final_task["id"]
+                final_checks = list(((final_task.get("metadata") or {}).get("checks")) or [])
+                final_owned = list(((final_task.get("metadata") or {}).get("owned_files")) or [])
+                final_scope = _resolve_check_scope_files(self.root, code, final_id, final_owned or None)
+                try:
+                    fin_check_res = _verify_stage_checks_static_and_runtime(
+                        code_dir=code,
+                        guards_path=output / "guards.json",
+                        guards_code_dir=code,
+                        plan=locked_plan,
+                        task_id=final_id,
+                        stage_checks=final_checks,
+                        scope_files=final_scope,
+                        intermediate_stage=False,
+                        full=(mode == "full"),
+                        owner_by_check=owner_by_check,
+                    )
+                except (GuardValidationError, ValueError, OSError) as exc:
+                    raise StageExecutionFailure(
+                        f"Final stage {final_id!r} check evidence validation failed: {exc}",
+                        task_id=final_id,
+                    ) from exc
+                fin_out_rel = (
+                    output.resolve().relative_to(self.root.resolve()).as_posix()
+                    if output.resolve().is_relative_to(self.root.resolve())
+                    else str(output)
+                )
+                final_lease_id = (
+                    (freeze_files.get("reproduce.sh") or {}).get("lease_id")
+                    if isinstance(freeze_files, dict)
+                    else None
+                )
+                stage_evidence_map[final_id] = {
+                    "task_id": final_id,
+                    "lease_id": final_lease_id,
+                    "code_sha256": canonical_sha256(file_map(code)),
+                    "out_dir": fin_out_rel,
+                    "out_tree_hash": canonical_sha256(file_map(output)),
+                    "guards_sha256": fin_check_res["guards_sha256"],
+                    "checks": final_checks,
+                    "static_call_sites": fin_check_res["static_call_sites"],
+                }
+                checks_evidence: dict[str, dict] = {}
+                for tid_ev, t_entry in stage_evidence_map.items():
+                    for chk in t_entry["checks"]:
+                        checks_evidence[chk] = {
+                            "owner_task_id": tid_ev,
+                            "lease_id": t_entry.get("lease_id"),
+                            "code_sha256": t_entry["code_sha256"],
+                            "out_dir": t_entry["out_dir"],
+                            "out_tree_hash": t_entry["out_tree_hash"],
+                            "guards_sha256": t_entry["guards_sha256"],
+                            "static_call_sites": (t_entry["static_call_sites"] or {}).get(chk, []),
+                            "runtime_verified": True,
+                        }
+                ev_mode = "clean_verify" if clean else mode
+                dag_ev = {
+                    "version": 1,
+                    "mode": ev_mode,
+                    "final_task_id": final_id,
+                    "plan_checks": list(locked_plan.get("checks") or []),
+                    "checks": checks_evidence,
+                    "tasks": stage_evidence_map,
+                }
+                ev_dir = self.work / "evidence"
+                ev_dir.mkdir(parents=True, exist_ok=True)
+                code_short = canonical_sha256(file_map(code))[:16]
+                ev_path = ev_dir / f"{ev_mode}-{code_short}-{uuid.uuid4().hex[:8]}.dag_check_evidence.json"
+                atomic_json(ev_path, dag_ev)
+                final_res["dag_check_evidence"] = dag_ev
+                final_res["dag_check_evidence_path"] = ev_path.resolve().relative_to(self.root.resolve()).as_posix()
+                final_res["dag_check_evidence_sha256"] = sha256_file(ev_path)
+            return final_res
 
         fit = code / "fit"
         if not fit.exists():
@@ -1779,8 +1929,18 @@ class Reproduction:
         result = self.run_pipeline(self.code, directory, shards, mode)
         self.last_out_dir = directory
         if result["exit_code"] == 0:
+            from stage_validation import verify_pipeline_guards
+
             file_map(directory)
-            verify_guards(directory / "guards.json", plan, full=(mode == "full"), code_dir=self.code)
+            verify_pipeline_guards(
+                self.root,
+                directory,
+                plan,
+                full=(mode == "full"),
+                code_dir=self.code,
+                mode=mode,
+                dag_evidence=result.get("dag_check_evidence"),
+            )
             if mode == "check":
                 load_results(directory / "smoke.csv", plan, full=False)
                 if (self.code / "fit").exists() or (self.code / "stages").exists():
@@ -1790,9 +1950,13 @@ class Reproduction:
                 load_results(directory / "results.csv", plan)
                 if plan.get("require_figures") and not list((directory / "figures").glob("*.png")):
                     raise ValueError("Full run must write at least one PNG under /out/figures/")
-                atomic_json(self.root / "execution.done.json", {
+                done_payload = {
                     "code": code, "code_sha256": code_digest, "path": str(directory),
-                })
+                }
+                if result.get("dag_check_evidence_path"):
+                    done_payload["dag_check_evidence_path"] = result["dag_check_evidence_path"]
+                    done_payload["dag_check_evidence_sha256"] = result.get("dag_check_evidence_sha256")
+                atomic_json(self.root / "execution.done.json", done_payload)
         else:
             self.retry_count += 1
         return result
@@ -1984,7 +2148,17 @@ class Reproduction:
             if result["exit_code"]:
                 raise RuntimeError(f"Independent replay failed ({result['log']}): {result['tail'][-600:]}")
             artifacts = file_map(out)
-            verify_guards(out / "guards.json", plan, full=True, code_dir=frozen)
+            from stage_validation import verify_pipeline_guards
+
+            verify_pipeline_guards(
+                self.root,
+                out,
+                plan,
+                full=True,
+                code_dir=frozen,
+                mode="clean_verify",
+                dag_evidence=result.get("dag_check_evidence"),
+            )
             load_results(out / "results.csv", plan)
             if plan.get("require_figures") and not list((out / "figures").glob("*.png")):
                 raise ValueError("Independent replay did not produce figures under figures/")
@@ -1992,6 +2166,10 @@ class Reproduction:
                 "code": code, "code_sha256": code_digest, "frozen": frozen.name,
                 "directory": out.name, "artifacts": artifacts,
                 "plan_sha256": sha256_file(self.root / "plan.locked.json"),
+                **({
+                    "dag_check_evidence_path": result["dag_check_evidence_path"],
+                    "dag_check_evidence_sha256": result.get("dag_check_evidence_sha256"),
+                } if result.get("dag_check_evidence_path") else {}),
             }
             atomic_json(record, verification)
         out = relative_file(self.root, verification["directory"])
@@ -2053,9 +2231,27 @@ class Reproduction:
                     raise ValueError("Frozen analysis source exceeds the 240 KB review limit")
                 code_for_review[name] = path.read_text(encoding="utf-8")
                 total_chars += path.stat().st_size
+        from stage_validation import verify_pipeline_guards
+
+        saved_dag_evidence = None
+        ev_rel = verification.get("dag_check_evidence_path")
+        if isinstance(ev_rel, str) and ev_rel:
+            ev_path = relative_file(self.root, ev_rel)
+            if sha256_file(ev_path) != verification.get("dag_check_evidence_sha256"):
+                raise ValueError("Saved clean_verify dag_check_evidence hash mismatch")
+            saved_dag_evidence = read_json(ev_path)
+        verified_clean_guards = verify_pipeline_guards(
+            self.root,
+            out,
+            plan,
+            full=True,
+            code_dir=frozen,
+            mode="clean_verify",
+            dag_evidence=saved_dag_evidence,
+        )
         evidence_payload = {
             "plan": plan, "design_resolution": preflight["tests"], "rows": rows,
-            "guards": verify_guards(out / "guards.json", plan, full=True), "frozen_source": code_for_review,
+            "guards": verified_clean_guards, "frozen_source": code_for_review,
         }
         if omitted_frozen_sources:
             evidence_payload["omitted_frozen_sources"] = omitted_frozen_sources
@@ -2169,7 +2365,12 @@ def main() -> int:
     run = None
     try:
         run = Reproduction(args)
-        plan, preflight = run.plan_and_audit(revision_reason=args.revise_plan)
+        revise_reason = str(getattr(args, "revise_plan", "") or "")
+        plan, preflight = (
+            run.plan_and_audit(revision_reason=revise_reason)
+            if revise_reason
+            else run.plan_and_audit()
+        )
         if run.completed():
             (run.root / "failure.json").unlink(missing_ok=True)
             return 0

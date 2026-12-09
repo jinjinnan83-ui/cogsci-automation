@@ -172,6 +172,7 @@ def validate_plan_coverage(plan: dict, initial_code_plan: dict) -> dict:
     covered_claims: set[str] = set()
     covered_checks: set[str] = set()
     claim_owners: dict[str, list[str]] = {cid: [] for cid in locked_claims}
+    check_owners: dict[str, list[str]] = {chk: [] for chk in locked_checks}
     deps_by_task: dict[str, list[str]] = {}
     owned_files_by_task: dict[str, list[str]] = {}
 
@@ -213,6 +214,8 @@ def validate_plan_coverage(plan: dict, initial_code_plan: dict) -> dict:
         if extra_checks:
             raise ValueError(f"Task {tid!r} declares out-of-plan check IDs: {extra_checks}")
         covered_checks.update(t_checks)
+        for chk in t_checks:
+            check_owners[chk].append(tid)
 
         t_deps = _distinct_str_list(task.get("depends_on", []), f"task[{tid}].depends_on")
         deps_by_task[tid] = t_deps
@@ -230,6 +233,19 @@ def validate_plan_coverage(plan: dict, initial_code_plan: dict) -> dict:
     missing_checks = sorted(locked_check_set - covered_checks)
     if missing_checks:
         raise ValueError(f"Uncovered locked checks in initial_code_plan: {missing_checks}")
+
+    is_staged_dag = any(
+        isinstance(t, dict)
+        and str(t.get("kind") or "") in {"artifact_stage", "fit_artifacts", "final_pipeline"}
+        for t in raw_tasks
+    )
+    for chk in locked_checks:
+        owners = check_owners[chk]
+        if is_staged_dag and len(owners) > 1:
+            raise ValueError(
+                f"Locked check {chk!r} has multiple responsible tasks {owners}; "
+                "assign exactly one primary responsible task"
+            )
 
     for cid in locked_claims:
         owners = claim_owners[cid]
@@ -282,6 +298,7 @@ def validate_plan_coverage(plan: dict, initial_code_plan: dict) -> dict:
     return {
         "task_order": topo_order,
         "claim_responsibility": {cid: claim_owners[cid][0] for cid in locked_claims},
+        "check_owners": {chk: check_owners[chk][0] for chk in locked_checks},
         "covered_claims": sorted(covered_claims),
         "covered_checks": sorted(covered_checks),
     }

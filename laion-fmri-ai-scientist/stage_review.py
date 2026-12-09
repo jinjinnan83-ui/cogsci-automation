@@ -20,7 +20,7 @@ import re
 import shutil
 import uuid
 from pathlib import Path
-from typing import Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from beads_host import BeadsPermissionError, HostBeadsStore, finalize_pending_split
 from llm import LLMError
@@ -1319,7 +1319,22 @@ def _require_ready_for_full(
 ) -> dict:
     """Review PASS does not promote a smoke-only tree. Evaluate the T04-B gate before committing."""
     out_dir = _report_out_dir(root, sub)
-    from stage_validation import get_intermediate_stage_info
+    from stage_validation import (
+        GuardValidationError,
+        _resolve_check_scope_files,
+        _verify_stage_checks_static_and_runtime,
+        get_intermediate_stage_info,
+        get_stage_task_spec,
+        resolve_dag_check_assignments,
+    )
+
+    lease_path = _leases_dir(root) / f"{sub.get('lease_id', '')}.json"
+    check_scope_files: list[str] | None = None
+    if lease_path.is_file():
+        lease_doc = read_json(lease_path)
+        if isinstance(lease_doc, dict) and isinstance(lease_doc.get("write_set"), list):
+            check_scope_files = [str(p) for p in lease_doc["write_set"]]
+
     stage_info = get_intermediate_stage_info(root, sub["task_id"])
     if stage_info is not None:
         artifacts = _local_file_map(out_dir)
@@ -1328,20 +1343,41 @@ def _require_ready_for_full(
                 "MISSING_FIT_ARTIFACT",
                 f"Stage {sub['task_id']!r} check produced no intermediate data",
             )
+        if not stage_info["legacy_fit"]:
+            spec = get_stage_task_spec(root, str(sub["task_id"]))
+            stage_checks = list((spec or {}).get("checks") or [])
+            plan_doc = read_json(root / "plan.locked.json")
+            owner_map = None
+            try:
+                assignments = resolve_dag_check_assignments(root, plan_doc)
+                if assignments is not None:
+                    owner_map = assignments["owner_by_check"]
+            except GuardValidationError:
+                owner_map = None
+            try:
+                _verify_stage_checks_static_and_runtime(
+                    code_dir=code_dir,
+                    guards_path=out_dir / "guards.json",
+                    guards_code_dir=code_dir / stage_info["stage_dir"],
+                    plan=plan_doc,
+                    task_id=str(sub["task_id"]),
+                    stage_checks=stage_checks,
+                    scope_files=check_scope_files,
+                    intermediate_stage=True,
+                    full=False,
+                    owner_by_check=owner_map,
+                )
+            except (GuardValidationError, ValueError, OSError) as exc:
+                raise ReviewRejected(
+                    "MISSING_STAGE_CHECK_EVIDENCE",
+                    f"Stage {sub['task_id']!r} failed assigned check verification: {exc}",
+                ) from exc
         return {"ready": False, "fit_artifacts_verified": True, "stage_artifacts_verified": True}
     confirmed_claims = (
         list(delta7["confirmed_claims"])
         if delta7.get("accepted") and delta7.get("confirmed_claims")
         else []
     )
-    from stage_validation import _resolve_check_scope_files
-
-    lease_path = _leases_dir(root) / f"{sub.get('lease_id', '')}.json"
-    check_scope_files: list[str] | None = None
-    if lease_path.is_file():
-        lease_doc = read_json(lease_path)
-        if isinstance(lease_doc, dict) and isinstance(lease_doc.get("write_set"), list):
-            check_scope_files = [str(p) for p in lease_doc["write_set"]]
     effective_scope = _resolve_check_scope_files(
         root, code_dir, str(sub["task_id"]), check_scope_files
     )
@@ -1353,6 +1389,8 @@ def _require_ready_for_full(
         run_root=root,
         verified_delta7_claims=confirmed_claims,
         check_scope_files=effective_scope,
+        task_id=str(sub["task_id"]),
+        lease_id=str(sub.get("lease_id") or "") or None,
     )
     if not ready["ready"]:
         raise ReviewRejected(

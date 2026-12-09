@@ -3446,6 +3446,816 @@ class KimiCoordinatorTests(unittest.TestCase):
             self.assertFalse(sub_res2.get("reused_checked_evidence", False))
             self.assertEqual(sandbox_runs["n"], 2)
 
+    def test_t05a_inspect_staging_strict_lease_binding(self):
+        from host_execution import (
+            HostExecutionEngine,
+            inspect_stage_artifact,
+            record_attempt_checked,
+            register_active_attempt,
+        )
+        from repo_contract import lock_repo_contract, sha256_file as rc_sha256
+        from task_staging import ExecutorToolGateway, create_task_lease
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root, turns=10, worker_turns=3)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": [],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "stage_a",
+                            "kind": "artifact_stage",
+                            "title": "Stage A",
+                            "claims": [],
+                            "checks": [],
+                            "depends_on": [],
+                            "owned_files": ["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        },
+                        {
+                            "id": "final_eval",
+                            "kind": "final_pipeline",
+                            "title": "Final",
+                            "claims": ["c1"],
+                            "checks": [],
+                            "depends_on": ["stage_a"],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                            "contract_slices": [("plan", "claim:c1")],
+                        },
+                    ]
+                },
+            )
+            store.transition_task("stage_a", "in_progress", note="started", actor="host")
+
+            # Missing active attempt rejects.
+            with self.assertRaisesRegex(FileNotFoundError, "No active staging attempt"):
+                inspect_stage_artifact(run, {"scope": "staging", "task_id": "stage_a", "path": "stages/stage_a/run.py"})
+
+            lease = create_task_lease(
+                root,
+                task_id="stage_a",
+                write_set=["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"],
+                read_set=[],
+            )
+            register_active_attempt(root, lease)
+
+            def container(code, out, shards, mode, *, read_only, stage_outputs=None):
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "guards.json").write_text(
+                    json.dumps({"called": ["load_a"], "protocols_used": [], "events": {}}),
+                    encoding="utf-8",
+                )
+                (out / "a.txt").write_text("ok\n", encoding="utf-8")
+                return {"exit_code": 0, "tail": "ok"}
+
+            gw = ExecutorToolGateway(lease, beads_view=store.read_only_view(), container_runner=container)
+            gw.dispatch("stage_write_file", {"path": "stages/stage_a/reproduce.sh", "content": "true\n"})
+            gw.dispatch(
+                "stage_write_file",
+                {"path": "stages/stage_a/run.py", "content": "line1 = 1\nline2 = 2\nline3 = 3\n"},
+            )
+
+            # 1) candidate read while only staging has the file gives actionable scope='staging' hint.
+            with self.assertRaisesRegex(FileNotFoundError, r"scope='staging'.*stage_a.*stages/stage_a/run\.py"):
+                inspect_stage_artifact(run, {"scope": "candidate", "path": "stages/stage_a/run.py"})
+
+            # 2) Valid DRAFT read returns lease_id, attempt_status=DRAFT, file_sha256, and bounded slice.
+            staged_run = lease.staging_dir / "stages" / "stage_a" / "run.py"
+            res_draft = inspect_stage_artifact(
+                run,
+                {"scope": "staging", "task_id": "stage_a", "path": "stages/stage_a/run.py", "start_line": 2, "max_lines": 1},
+            )
+            self.assertTrue(res_draft["ok"])
+            self.assertEqual(res_draft["scope"], "staging")
+            self.assertEqual(res_draft["attempt_status"], "DRAFT")
+            self.assertEqual(res_draft["lease_id"], lease.lease_id)
+            self.assertEqual(res_draft["file_sha256"], rc_sha256(staged_run))
+            self.assertEqual(res_draft["text"], "line2 = 2")
+
+            # 3) Promoting attempt to CHECKED updates inspect status to CHECKED.
+            chk_res = gw.dispatch("stage_run_check", {})
+            self.assertEqual(chk_res["stage_status"], "CHECK_PASSED")
+            record_attempt_checked(root, lease, chk_res)
+            res_checked = inspect_stage_artifact(
+                run,
+                {"scope": "staging", "task_id": "stage_a", "path": "stages/stage_a/run.py"},
+            )
+            self.assertEqual(res_checked["attempt_status"], "CHECKED")
+            self.assertEqual(res_checked["lease_id"], lease.lease_id)
+
+            # 4) Security blocks: guards.json, outside write_set, binary, symlink.
+            with self.assertRaises(PermissionError):
+                inspect_stage_artifact(run, {"scope": "staging", "task_id": "stage_a", "path": "execution/guards.json"})
+            with self.assertRaises(PermissionError):
+                inspect_stage_artifact(run, {"scope": "staging", "task_id": "stage_a", "path": "analysis.py"})
+            secret = root / "secret.txt"
+            secret.write_text("top secret\n", encoding="utf-8")
+            sym_path = lease.staging_dir / "stages" / "stage_a" / "escape.py"
+            os.symlink(secret, sym_path)
+            lease_sym = create_task_lease(
+                root,
+                task_id="stage_a",
+                write_set=["stages/stage_a/reproduce.sh", "stages/stage_a/run.py", "stages/stage_a/escape.py"],
+                read_set=[],
+            )
+            register_active_attempt(root, lease_sym)
+            # Symlink placed inside active lease_sym staging refuses read; older lease is superseded!
+            (lease_sym.staging_dir / "stages" / "stage_a").mkdir(parents=True, exist_ok=True)
+            os.symlink(secret, lease_sym.staging_dir / "stages" / "stage_a" / "escape.py")
+            with self.assertRaises((FileNotFoundError, PermissionError, ValueError)):
+                inspect_stage_artifact(run, {"scope": "staging", "task_id": "stage_a", "path": "stages/stage_a/escape.py"})
+
+            # 5) Stale lease reconciles away -> inspect fails closed cleanly.
+            lease_sym_doc = json.loads((root / "execution" / "leases" / f"{lease_sym.lease_id}.json").read_text(encoding="utf-8"))
+            lease_sym_doc["stale"] = True
+            (root / "execution" / "leases" / f"{lease_sym.lease_id}.json").write_text(json.dumps(lease_sym_doc), encoding="utf-8")
+            with self.assertRaisesRegex(FileNotFoundError, "No active staging attempt"):
+                inspect_stage_artifact(run, {"scope": "staging", "task_id": "stage_a", "path": "stages/stage_a/run.py"})
+
+    def test_dag_distributed_checks_full_lifecycle_and_untouched_guards(self):
+        from repo_contract import lock_repo_contract, sha256_file as rc_sha256
+        from stage_validation import GuardValidationError, verify_pipeline_guards
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": ["chk_upstream_split", "chk_final_model"],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+
+            def container(code, output, shards, mode, *, read_only, fit_output=None, stage_outputs=None):
+                output.mkdir(parents=True, exist_ok=True)
+                if (code / "run.py").is_file():
+                    # Upstream stage_a owns chk_upstream_split only.
+                    (output / "guards.json").write_text(
+                        json.dumps({
+                            "called": ["load_a"],
+                            "protocols_used": [],
+                            "events": {"analysis_check": [{"check": "chk_upstream_split", "passed": True}]},
+                        }),
+                        encoding="utf-8",
+                    )
+                    (output / "a.csv").write_text("k,v\nx,2\n", encoding="utf-8")
+                else:
+                    # merge_guards_files must NOT inherit upstream analysis_check into final guards.json!
+                    existing = json.loads((output / "guards.json").read_text(encoding="utf-8"))
+                    self.assertFalse(existing.get("events", {}).get("analysis_check"))
+                    existing.setdefault("called", []).append("load_final")
+                    existing.setdefault("events", {})["analysis_check"] = [{"check": "chk_final_model", "passed": True}]
+                    (output / "guards.json").write_text(json.dumps(existing), encoding="utf-8")
+                    fname = "smoke.csv" if mode == "check" else "results.csv"
+                    (output / fname).write_text("claim_id,metric,value\nc1,r_main,5.0\n", encoding="utf-8")
+                return {"exit_code": 0}
+
+            coord_step = {"n": 0}
+
+            def model(client, messages, **kwargs):
+                if client is run.kimi and _is_review_call(messages):
+                    return _auto_pass_review(client, messages)
+                if client is run.reviewer and len(messages) == 2 and "frozen_source" in messages[-1].get("content", ""):
+                    return {
+                        "role": "assistant",
+                        "content": json.dumps({
+                            "verdict": "PASS",
+                            "grade": "fully",
+                            "summary": "Final audit passed with distributed checks.",
+                            "claims": [{"claim_id": "c1", "grade": "fully"}],
+                        }),
+                    }
+                if client is run.kimi:
+                    n = coord_step["n"]
+                    coord_step["n"] += 1
+                    if n == 0:
+                        return _tool_call("c0", "propose_task_graph", {
+                            "rationale": "Upstream validates data split check; final validates model check",
+                            "tasks": [
+                                {
+                                    "id": "stage_a", "kind": "artifact_stage", "title": "Upstream Data Split",
+                                    "depends_on": [], "checks": ["chk_upstream_split"],
+                                    "owned_files": ["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"],
+                                },
+                                {
+                                    "id": "final_eval", "kind": "final_pipeline", "title": "Final Model",
+                                    "depends_on": ["stage_a"], "checks": ["chk_final_model"],
+                                    "owned_files": ["reproduce.sh", "analysis.py"],
+                                },
+                            ],
+                        })
+                    if n == 1:
+                        return _tool_call("c1", "dispatch_coder", {"task_id": "stage_a", "brief": "Implement stage_a + chk_upstream_split"})
+                    if n == 2:
+                        return _tool_call("c2", "dispatch_coder", {"task_id": "final_eval", "brief": "Implement final_eval + chk_final_model"})
+                    if n == 3:
+                        return _tool_call("c3", "run_full_pipeline", {})
+                    return _tool_call("c4", "finish_execution", {"summary": "Done"})
+
+                header = messages[0]["content"]
+                if "task_id: stage_a" in header:
+                    files = {
+                        "stages/stage_a/reproduce.sh": "#!/bin/bash\nset -euo pipefail\npython3 run.py \"$1\"\n",
+                        "stages/stage_a/run.py": "import primitives\nrows = [1, 2]\nok = len(rows) == 2\nprimitives.record_analysis_check('chk_upstream_split', ok)\n",
+                    }
+                else:
+                    files = {
+                        "reproduce.sh": "#!/bin/bash\nset -euo pipefail\npython3 analysis.py \"$1\"\n",
+                        "analysis.py": "import primitives\nrows = [1]\nok = len(rows) > 0\nprimitives.record_analysis_check('chk_final_model', ok)\n",
+                    }
+                calls = [("stage_write_file", {"path": p, "content": c}) for p, c in files.items()]
+                calls.append(("submit_stage_patch", {}))
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": f"w{i}", "type": "function", "function": {"name": nm, "arguments": json.dumps(ar)}}
+                        for i, (nm, ar) in enumerate(calls)
+                    ],
+                }
+
+            run.run_container = container
+            run.model = model
+            execute_stages(run, plan)
+
+            done_doc = json.loads((root / "execution.done.json").read_text(encoding="utf-8"))
+            full_ev_path = root / done_doc["dag_check_evidence_path"]
+            self.assertTrue(full_ev_path.is_file())
+            self.assertEqual(rc_sha256(full_ev_path), done_doc["dag_check_evidence_sha256"])
+            full_ev = json.loads(full_ev_path.read_text(encoding="utf-8"))
+            self.assertEqual(full_ev["mode"], "full")
+            self.assertEqual(full_ev["checks"]["chk_upstream_split"]["owner_task_id"], "stage_a")
+            self.assertEqual(full_ev["checks"]["chk_final_model"]["owner_task_id"], "final_eval")
+            self.assertTrue(full_ev["checks"]["chk_upstream_split"].get("lease_id"))
+            self.assertTrue(full_ev["checks"]["chk_final_model"].get("lease_id"))
+
+            # Verify check-mode lease dag_check_evidence also exists on disk.
+            check_manifests = list((root / "execution" / "leases").glob("*.dag_check_evidence.json"))
+            self.assertTrue(check_manifests)
+            check_ev = json.loads(check_manifests[0].read_text(encoding="utf-8"))
+            self.assertEqual(check_ev["mode"], "check")
+
+            # Verify per-stage full guards.json on disk kept only their own events (never merged).
+            final_full_out = root / full_ev["tasks"]["final_eval"]["out_dir"]
+            final_guards = json.loads((final_full_out / "guards.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [e["check"] for e in final_guards["events"]["analysis_check"]],
+                ["chk_final_model"],
+            )
+
+            # Run clean_verify and verify separate clean_verify evidence manifest is created and bound.
+            run.final_checklist = "Audit final evidence."
+            run.clean_verify(plan, {"tests": []})
+            ver_doc = json.loads((root / "verification.done.json").read_text(encoding="utf-8"))
+            clean_ev_path = root / ver_doc["dag_check_evidence_path"]
+            self.assertTrue(clean_ev_path.is_file())
+            self.assertNotEqual(clean_ev_path, full_ev_path)
+            clean_ev = json.loads(clean_ev_path.read_text(encoding="utf-8"))
+            self.assertEqual(clean_ev["mode"], "clean_verify")
+            self.assertEqual(clean_ev["checks"]["chk_upstream_split"]["owner_task_id"], "stage_a")
+            self.assertEqual(clean_ev["checks"]["chk_final_model"]["owner_task_id"], "final_eval")
+
+            # Verify mode isolation rejects check/full evidence under clean_verify mode.
+            with self.assertRaises(GuardValidationError) as ctx:
+                verify_pipeline_guards(
+                    root,
+                    root / ver_doc["directory"],
+                    plan,
+                    full=True,
+                    code_dir=root / ver_doc["frozen"],
+                    mode="clean_verify",
+                    dag_evidence=full_ev,
+                )
+            self.assertEqual(ctx.exception.error_code, "DAG_EVIDENCE_MODE_MISMATCH")
+
+    def test_dag_checks_cross_task_static_runtime_mismatch_rejected(self):
+        from repo_contract import lock_repo_contract
+        from stage_validation import validate_and_test_staged_tree
+        from staged_execution import promote
+        from task_staging import ExecutorToolGateway, create_task_lease
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            run.model = lambda client, messages, **kwargs: _auto_pass_review(client, messages)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": ["chk_a", "chk_b"],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "stage_a", "kind": "artifact_stage", "title": "Stage A",
+                            "claims": [], "checks": ["chk_a"], "depends_on": [],
+                            "owned_files": ["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"],
+                        },
+                        {
+                            "id": "final_eval", "kind": "final_pipeline", "title": "Final",
+                            "claims": ["c1"], "checks": ["chk_b"], "depends_on": ["stage_a"],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                        },
+                    ]
+                },
+            )
+
+            # Case 1: stage_a has static call for chk_a, omits chk_a at runtime (even if it falsely emits chk_b).
+            store.transition_task("stage_a", "in_progress", actor="host")
+            lease_a = create_task_lease(
+                root, task_id="stage_a", write_set=["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"], read_set=[]
+            )
+
+            def container_bad_a_only_foreign(code, out, shards, mode, *, read_only, stage_outputs=None):
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "guards.json").write_text(
+                    json.dumps({"called": ["load_a"], "protocols_used": [], "events": {"analysis_check": [{"check": "chk_b", "passed": True}]}}),
+                    encoding="utf-8",
+                )
+                (out / "a.txt").write_text("ok\n", encoding="utf-8")
+                return {"exit_code": 0}
+
+            gw_a = ExecutorToolGateway(lease_a, beads_view=store.read_only_view(), container_runner=container_bad_a_only_foreign)
+            gw_a.dispatch("stage_write_file", {"path": "stages/stage_a/reproduce.sh", "content": "#!/bin/bash\npython3 run.py \"$1\"\n"})
+            gw_a.dispatch(
+                "stage_write_file",
+                {"path": "stages/stage_a/run.py", "content": "import primitives\nflag = len([1]) > 0\nprimitives.record_analysis_check('chk_a', flag)\n"},
+            )
+            bad_a_res = gw_a.dispatch("stage_run_check", {})
+            self.assertEqual(bad_a_res["error_code"], "PRIM_GUARD_FAILED")
+
+            # Also if stage_a emits BOTH its own chk_a and foreign chk_b, host rejects as UNVERIFIED_RUNTIME_CHECK_EVENT / UNAUTHORIZED_CHECK_OWNER.
+            def container_bad_a_extra_foreign(code, out, shards, mode, *, read_only, stage_outputs=None):
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "guards.json").write_text(
+                    json.dumps({
+                        "called": ["load_a"], "protocols_used": [],
+                        "events": {"analysis_check": [{"check": "chk_a", "passed": True}, {"check": "chk_b", "passed": True}]},
+                    }),
+                    encoding="utf-8",
+                )
+                (out / "a.txt").write_text("ok\n", encoding="utf-8")
+                return {"exit_code": 0}
+
+            gw_a_extra = ExecutorToolGateway(lease_a, beads_view=store.read_only_view(), container_runner=container_bad_a_extra_foreign)
+            bad_a_extra_res = gw_a_extra.dispatch("stage_run_check", {})
+            self.assertIn(bad_a_extra_res["error_code"], {"UNVERIFIED_RUNTIME_CHECK_EVENT", "UNAUTHORIZED_CHECK_OWNER"})
+
+            # Fix stage_a and freeze it cleanly so we can test final_eval emitting stage_a's chk_a at runtime.
+            def container_good_a(code, out, shards, mode, *, read_only, stage_outputs=None):
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "guards.json").write_text(
+                    json.dumps({"called": ["load_a"], "protocols_used": [], "events": {"analysis_check": [{"check": "chk_a", "passed": True}]}}),
+                    encoding="utf-8",
+                )
+                (out / "a.txt").write_text("ok\n", encoding="utf-8")
+                return {"exit_code": 0}
+
+            gw_a2 = ExecutorToolGateway(lease_a, beads_view=store.read_only_view(), container_runner=container_good_a)
+            sub_a = gw_a2.dispatch("submit_stage_patch", {})
+            self.assertTrue(sub_a["ok"], msg=sub_a)
+            prom_a = promote(run, store, lease_a.lease_id)
+            self.assertTrue(prom_a["frozen"], msg=prom_a)
+
+            # Case 2: final_eval emits chk_a (owned by stage_a) at runtime alongside chk_b -> UNAUTHORIZED_CHECK_OWNER.
+            store.transition_task("final_eval", "in_progress", actor="host")
+            lease_f = create_task_lease(root, task_id="final_eval", write_set=["reproduce.sh", "analysis.py"], read_set=[])
+
+            def container_bad_final(code, out, shards, mode, *, read_only, stage_outputs=None):
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "guards.json").write_text(
+                    json.dumps({
+                        "called": ["load_final"],
+                        "protocols_used": [],
+                        "events": {"analysis_check": [{"check": "chk_a", "passed": True}, {"check": "chk_b", "passed": True}]},
+                    }),
+                    encoding="utf-8",
+                )
+                fname = "smoke.csv" if mode == "check" else "results.csv"
+                (out / fname).write_text("claim_id,metric,value\nc1,r_main,1.0\n", encoding="utf-8")
+                return {"exit_code": 0}
+
+            gw_f = ExecutorToolGateway(lease_f, beads_view=store.read_only_view(), container_runner=container_bad_final)
+            gw_f.dispatch("stage_write_file", {"path": "reproduce.sh", "content": "#!/bin/bash\npython3 analysis.py \"$1\"\n"})
+            gw_f.dispatch(
+                "stage_write_file",
+                {"path": "analysis.py", "content": "import primitives\nflag = len([1]) > 0\nprimitives.record_analysis_check('chk_b', flag)\n"},
+            )
+            report_f = gw_f.dispatch("stage_run_check", {})
+            self.assertEqual(report_f["stage_status"], "CHECK_FAILED")
+            self.assertIn(report_f["error_code"], {"UNVERIFIED_RUNTIME_CHECK_EVENT", "UNAUTHORIZED_CHECK_OWNER"})
+
+    def test_dag_checks_invalidated_upstream_loses_credit_immediately(self):
+        from host_execution import HostExecutionEngine
+        from repo_contract import lock_repo_contract
+        from stage_validation import GuardValidationError, evaluate_ready_for_full, validate_and_test_staged_tree
+        from staged_execution import promote
+        from task_staging import ExecutorToolGateway, create_task_lease
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            run.model = lambda client, messages, **kwargs: _auto_pass_review(client, messages)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": ["chk_a", "chk_b"],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "stage_a", "kind": "artifact_stage", "title": "Stage A",
+                            "claims": [], "checks": ["chk_a"], "depends_on": [],
+                            "owned_files": ["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"],
+                        },
+                        {
+                            "id": "final_eval", "kind": "final_pipeline", "title": "Final",
+                            "claims": ["c1"], "checks": ["chk_b"], "depends_on": ["stage_a"],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                        },
+                    ]
+                },
+            )
+
+            store.transition_task("stage_a", "in_progress", actor="host")
+            lease_a = create_task_lease(
+                root, task_id="stage_a", write_set=["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"], read_set=[]
+            )
+
+            def container(code, out, shards, mode, *, read_only, stage_outputs=None):
+                out.mkdir(parents=True, exist_ok=True)
+                if (code / "analysis.py").is_file():
+                    existing = json.loads((out / "guards.json").read_text(encoding="utf-8")) if (out / "guards.json").exists() else {}
+                    existing["called"] = list(existing.get("called", [])) + ["load_final"]
+                    existing["protocols_used"] = []
+                    existing["events"] = {"analysis_check": [{"check": "chk_b", "passed": True}]}
+                    (out / "guards.json").write_text(json.dumps(existing), encoding="utf-8")
+                    fname = "smoke.csv" if mode == "check" else "results.csv"
+                    (out / fname).write_text("claim_id,metric,value\nc1,r_main,1.0\n", encoding="utf-8")
+                else:
+                    (out / "guards.json").write_text(
+                        json.dumps({"called": ["load_a"], "protocols_used": [], "events": {"analysis_check": [{"check": "chk_a", "passed": True}]}}),
+                        encoding="utf-8",
+                    )
+                    (out / "a.txt").write_text("ok\n", encoding="utf-8")
+                return {"exit_code": 0}
+
+            gw_a = ExecutorToolGateway(lease_a, beads_view=store.read_only_view(), container_runner=container)
+            gw_a.dispatch("stage_write_file", {"path": "stages/stage_a/reproduce.sh", "content": "#!/bin/bash\npython3 run.py \"$1\"\n"})
+            gw_a.dispatch(
+                "stage_write_file",
+                {"path": "stages/stage_a/run.py", "content": "import primitives\nflag = len([1]) > 0\nprimitives.record_analysis_check('chk_a', flag)\n"},
+            )
+            self.assertTrue(gw_a.dispatch("submit_stage_patch", {})["ok"])
+            self.assertTrue(promote(run, store, lease_a.lease_id)["frozen"])
+
+            store.transition_task("final_eval", "in_progress", actor="host")
+            lease_f = create_task_lease(root, task_id="final_eval", write_set=["reproduce.sh", "analysis.py"], read_set=[])
+            gw_f = ExecutorToolGateway(lease_f, beads_view=store.read_only_view(), container_runner=container)
+            gw_f.dispatch("stage_write_file", {"path": "reproduce.sh", "content": "#!/bin/bash\npython3 analysis.py \"$1\"\n"})
+            gw_f.dispatch(
+                "stage_write_file",
+                {"path": "analysis.py", "content": "import primitives\nflag = len([1]) > 0\nprimitives.record_analysis_check('chk_b', flag)\n"},
+            )
+            sub_f = gw_f.dispatch("submit_stage_patch", {})
+            self.assertTrue(sub_f["ok"], msg=sub_f)
+            report_doc = json.loads((root / "execution" / "leases" / f"{lease_f.lease_id}.test_report.json").read_text(encoding="utf-8"))
+            fin_out = root / report_doc["execution"]["out_dir"]
+
+            # While stage_a is frozen, final readiness passes.
+            ready = evaluate_ready_for_full(
+                code_dir=lease_f.staging_dir, out_dir=fin_out, plan=plan,
+                run_root=root, task_id="final_eval", lease_id=lease_f.lease_id,
+                check_scope_files=["reproduce.sh", "analysis.py"],
+            )
+            self.assertTrue(ready["ready"])
+
+            # Invalidate stage_a -> upstream check owner immediately loses credit across readiness & pipeline gates!
+            from stage_validation import collect_check_mode_dag_evidence, resolve_dag_check_assignments, verify_pipeline_guards
+
+            eng = HostExecutionEngine(run, store, plan, {"version": 1, "milestones": [], "notes": []})
+            eng.apply("invalidate_task", {"task_id": "stage_a", "reason": "defect in upstream check"})
+
+            ready_after = evaluate_ready_for_full(
+                code_dir=lease_f.staging_dir, out_dir=fin_out, plan=plan,
+                run_root=root, task_id="final_eval", lease_id=lease_f.lease_id,
+                check_scope_files=["reproduce.sh", "analysis.py"],
+            )
+            self.assertFalse(ready_after["ready"])
+            self.assertTrue(
+                any("UPSTREAM_CHECK_OWNER_NOT_FROZEN" in r for r in ready_after["blocking_reasons"]),
+                msg=ready_after,
+            )
+            self.assertNotIn("dag_check_evidence", ready_after)
+
+            assignments_after = resolve_dag_check_assignments(root, plan, final_task_id="final_eval")
+            self.assertIsNotNone(assignments_after)
+            with self.assertRaises(GuardValidationError) as ctx_collect:
+                collect_check_mode_dag_evidence(
+                    root,
+                    lease_f.staging_dir,
+                    fin_out,
+                    plan,
+                    assignments=assignments_after,
+                    final_lease_id=lease_f.lease_id,
+                    final_scope_files=["reproduce.sh", "analysis.py"],
+                )
+            self.assertEqual(ctx_collect.exception.error_code, "UPSTREAM_CHECK_OWNER_NOT_FROZEN")
+
+            with self.assertRaises(GuardValidationError) as ctx_pipe:
+                verify_pipeline_guards(
+                    root,
+                    fin_out,
+                    plan,
+                    full=False,
+                    code_dir=lease_f.staging_dir,
+                    mode="check",
+                    dag_evidence=json.loads(
+                        (root / "execution" / "leases" / f"{lease_f.lease_id}.dag_check_evidence.json").read_text(encoding="utf-8")
+                    ),
+                )
+            self.assertEqual(ctx_pipe.exception.error_code, "UPSTREAM_CHECK_OWNER_NOT_FROZEN")
+
+    def test_dag_checks_multilevel_diamond_and_compatibility(self):
+        from host_execution import HostExecutionEngine
+        from repo_contract import lock_repo_contract
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": ["chk_root", "chk_left", "chk_right", "chk_final"],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+
+            def container(code, output, shards, mode, *, read_only, fit_output=None, stage_outputs=None):
+                output.mkdir(parents=True, exist_ok=True)
+                if (code / "root.py").is_file():
+                    (output / "guards.json").write_text(
+                        json.dumps({"called": ["load_root"], "protocols_used": [], "events": {"analysis_check": [{"check": "chk_root", "passed": True}]}}),
+                        encoding="utf-8",
+                    )
+                    (output / "root.csv").write_text("k,v\nr,1\n", encoding="utf-8")
+                elif (code / "left.py").is_file():
+                    (output / "guards.json").write_text(
+                        json.dumps({"called": ["load_left"], "protocols_used": [], "events": {"analysis_check": [{"check": "chk_left", "passed": True}]}}),
+                        encoding="utf-8",
+                    )
+                    (output / "left.csv").write_text("k,v\nl,2\n", encoding="utf-8")
+                elif (code / "right.py").is_file():
+                    (output / "guards.json").write_text(
+                        json.dumps({"called": ["load_right"], "protocols_used": [], "events": {"analysis_check": [{"check": "chk_right", "passed": True}]}}),
+                        encoding="utf-8",
+                    )
+                    (output / "right.csv").write_text("k,v\nrg,3\n", encoding="utf-8")
+                else:
+                    existing = json.loads((output / "guards.json").read_text(encoding="utf-8"))
+                    self.assertFalse(existing.get("events", {}).get("analysis_check"))
+                    existing.setdefault("called", []).append("load_final")
+                    existing.setdefault("events", {})["analysis_check"] = [{"check": "chk_final", "passed": True}]
+                    (output / "guards.json").write_text(json.dumps(existing), encoding="utf-8")
+                    fname = "smoke.csv" if mode == "check" else "results.csv"
+                    (output / fname).write_text("claim_id,metric,value\nc1,r_main,6.0\n", encoding="utf-8")
+                return {"exit_code": 0}
+
+            coord_step = {"n": 0}
+
+            def model(client, messages, **kwargs):
+                if client is run.kimi and _is_review_call(messages):
+                    return _auto_pass_review(client, messages)
+                if client is run.reviewer and len(messages) == 2 and "frozen_source" in messages[-1].get("content", ""):
+                    return {
+                        "role": "assistant",
+                        "content": json.dumps({
+                            "verdict": "PASS",
+                            "grade": "fully",
+                            "summary": "Diamond checks OK",
+                            "claims": [{"claim_id": "c1", "grade": "fully"}],
+                        }),
+                    }
+                if client is run.kimi:
+                    n = coord_step["n"]
+                    coord_step["n"] += 1
+                    if n == 0:
+                        # Also omit final_eval.checks -> host auto-assigns remaining check ('chk_final')!
+                        return _tool_call("c0", "propose_task_graph", {
+                            "rationale": "4-task diamond DAG",
+                            "tasks": [
+                                {"id": "s_root", "kind": "artifact_stage", "title": "Root", "depends_on": [], "checks": ["chk_root"], "owned_files": ["stages/s_root/reproduce.sh", "stages/s_root/root.py"]},
+                                {"id": "s_left", "kind": "artifact_stage", "title": "Left", "depends_on": ["s_root"], "checks": ["chk_left"], "owned_files": ["stages/s_left/reproduce.sh", "stages/s_left/left.py"]},
+                                {"id": "s_right", "kind": "artifact_stage", "title": "Right", "depends_on": ["s_root"], "checks": ["chk_right"], "owned_files": ["stages/s_right/reproduce.sh", "stages/s_right/right.py"]},
+                                {"id": "final_eval", "kind": "final_pipeline", "title": "Final", "depends_on": ["s_left", "s_right"], "owned_files": ["reproduce.sh", "analysis.py"]},
+                            ],
+                        })
+                    if n <= 4:
+                        tid = ["s_root", "s_left", "s_right", "final_eval"][n - 1]
+                        return _tool_call(f"c{n}", "dispatch_coder", {"task_id": tid, "brief": f"Implement {tid}"})
+                    if n == 5:
+                        return _tool_call("c5", "run_full_pipeline", {})
+                    return _tool_call("c6", "finish_execution", {"summary": "Diamond complete"})
+
+                header = messages[0]["content"]
+                if "task_id: s_root" in header:
+                    files = {"stages/s_root/reproduce.sh": "#!/bin/bash\npython3 root.py \"$1\"\n", "stages/s_root/root.py": "import primitives\nf=len([1])>0\nprimitives.record_analysis_check('chk_root', f)\n"}
+                elif "task_id: s_left" in header:
+                    files = {"stages/s_left/reproduce.sh": "#!/bin/bash\npython3 left.py \"$1\"\n", "stages/s_left/left.py": "import primitives\nf=len([1])>0\nprimitives.record_analysis_check('chk_left', f)\n"}
+                elif "task_id: s_right" in header:
+                    files = {"stages/s_right/reproduce.sh": "#!/bin/bash\npython3 right.py \"$1\"\n", "stages/s_right/right.py": "import primitives\nf=len([1])>0\nprimitives.record_analysis_check('chk_right', f)\n"}
+                else:
+                    files = {"reproduce.sh": "#!/bin/bash\npython3 analysis.py \"$1\"\n", "analysis.py": "import primitives\nf=len([1])>0\nprimitives.record_analysis_check('chk_final', f)\n"}
+                calls = [("stage_write_file", {"path": p, "content": c}) for p, c in files.items()]
+                calls.append(("submit_stage_patch", {}))
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": f"w{i}", "type": "function", "function": {"name": nm, "arguments": json.dumps(ar)}}
+                        for i, (nm, ar) in enumerate(calls)
+                    ],
+                }
+
+            run.run_container = container
+            run.model = model
+            execute_stages(run, plan)
+            run.final_checklist = "Audit final evidence."
+            run.clean_verify(plan, {"tests": []})
+
+            ver_doc = json.loads((root / "verification.done.json").read_text(encoding="utf-8"))
+            ev = json.loads((root / ver_doc["dag_check_evidence_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(ev["checks"]["chk_root"]["owner_task_id"], "s_root")
+            self.assertEqual(ev["checks"]["chk_left"]["owner_task_id"], "s_left")
+            self.assertEqual(ev["checks"]["chk_right"]["owner_task_id"], "s_right")
+            self.assertEqual(ev["checks"]["chk_final"]["owner_task_id"], "final_eval")
+
+            # Also verify split_task rejects duplicate check ownership across subtasks.
+            store2 = open_host_beads(root)
+            eng = HostExecutionEngine(run, store2, plan, {"version": 1, "milestones": [], "notes": []})
+            eng.apply("invalidate_task", {"task_id": "s_right", "reason": "test split validation"})
+            with self.assertRaisesRegex(ValueError, "multiple responsible tasks"):
+                eng.apply("split_task", {
+                    "parent_task_id": "s_right",
+                    "reason": "test duplicate check rejection",
+                    "subtasks": [
+                        {"id": "sr_1", "kind": "artifact_stage", "title": "R1", "depends_on": ["s_root"], "checks": ["chk_right"], "owned_files": ["stages/sr_1/reproduce.sh", "stages/sr_1/r1.py"]},
+                        {"id": "sr_2", "kind": "artifact_stage", "title": "R2", "depends_on": ["sr_1"], "checks": ["chk_right"], "owned_files": ["stages/sr_2/reproduce.sh", "stages/sr_2/r2.py"]},
+                    ],
+                })
+
+    def test_dag_checks_mode_isolation_and_tamper_rejection(self):
+        from repo_contract import lock_repo_contract
+        from stage_validation import GuardValidationError, verify_pipeline_guards
+        from staged_execution import promote
+        from task_staging import ExecutorToolGateway, create_task_lease
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = _make_run(root)
+            run.model = lambda client, messages, **kwargs: _auto_pass_review(client, messages)
+            plan = {
+                "claims": [{"id": "c1", "primary_metric": "r_main", "control_metrics": []}],
+                "response_source": "none",
+                "protocol": "main",
+                "rois": [],
+                "statistics": [],
+                "checks": ["chk_a"],
+                "data_access": {},
+            }
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            store.import_initial_code_plan(
+                plan,
+                {
+                    "tasks": [
+                        {
+                            "id": "stage_a", "kind": "artifact_stage", "title": "Stage A",
+                            "claims": [], "checks": ["chk_a"], "depends_on": [],
+                            "owned_files": ["stages/stage_a/reproduce.sh", "stages/stage_a/run.py"],
+                        },
+                        {
+                            "id": "final_eval", "kind": "final_pipeline", "title": "Final",
+                            "claims": ["c1"], "checks": [], "depends_on": ["stage_a"],
+                            "owned_files": ["reproduce.sh", "analysis.py"],
+                        },
+                    ]
+                },
+            )
+
+            def container(code, out, shards, mode, *, read_only, stage_outputs=None):
+                out.mkdir(parents=True, exist_ok=True)
+                if (code / "analysis.py").is_file():
+                    existing = json.loads((out / "guards.json").read_text(encoding="utf-8")) if (out / "guards.json").exists() else {}
+                    existing["called"] = list(existing.get("called", [])) + ["load_final"]
+                    (out / "guards.json").write_text(json.dumps(existing), encoding="utf-8")
+                    fname = "smoke.csv" if mode == "check" else "results.csv"
+                    (out / fname).write_text("claim_id,metric,value\nc1,r_main,1.0\n", encoding="utf-8")
+                else:
+                    (out / "guards.json").write_text(
+                        json.dumps({"called": ["load_a"], "protocols_used": [], "events": {"analysis_check": [{"check": "chk_a", "passed": True}]}}),
+                        encoding="utf-8",
+                    )
+                    (out / "a.txt").write_text(f"ok-{shards.name}\n", encoding="utf-8")
+                return {"exit_code": 0}
+
+            run.run_container = container
+            for tid, files in [
+                ("stage_a", {"stages/stage_a/reproduce.sh": "#!/bin/bash\npython3 run.py \"$1\"\n", "stages/stage_a/run.py": "import primitives\nf=len([1])>0\nprimitives.record_analysis_check('chk_a', f)\n"}),
+                ("final_eval", {"reproduce.sh": "#!/bin/bash\npython3 analysis.py \"$1\"\n", "analysis.py": "X = 1\n"}),
+            ]:
+                store.transition_task(tid, "in_progress", actor="host")
+                lease = create_task_lease(root, task_id=tid, write_set=list(files), read_set=[])
+                gw = ExecutorToolGateway(lease, beads_view=store.read_only_view(), container_runner=container)
+                for p, c in files.items():
+                    gw.dispatch("stage_write_file", {"path": p, "content": c})
+                self.assertTrue(gw.dispatch("submit_stage_patch", {})["ok"])
+                self.assertTrue(promote(run, store, lease.lease_id)["frozen"])
+
+            full_out = root / "full_out"
+            full_shards = root / "full_shards"
+            full_out.mkdir()
+            full_shards.mkdir()
+            full_res = run.run_pipeline(run.code, full_out, full_shards, "full", clean=False)
+            self.assertEqual(full_res["exit_code"], 0)
+            full_ev = full_res["dag_check_evidence"]
+
+            # Clean replay executes in clean-stages-* dir (never reuses stage_outputs cache or full evidence).
+            clean_out = root / "clean_out"
+            clean_shards = root / "clean_shards"
+            clean_out.mkdir()
+            clean_shards.mkdir()
+            clean_res = run.run_pipeline(run.code, clean_out, clean_shards, "full", clean=True)
+            self.assertEqual(clean_res["exit_code"], 0)
+            clean_ev = clean_res["dag_check_evidence"]
+            self.assertNotEqual(full_ev["checks"]["chk_a"]["out_dir"], clean_ev["checks"]["chk_a"]["out_dir"])
+            self.assertIn("clean-stages-", clean_ev["checks"]["chk_a"]["out_dir"])
+
+            # Mode mismatch is rejected.
+            with self.assertRaises(GuardValidationError) as ctx_mode:
+                verify_pipeline_guards(root, clean_out, plan, full=True, code_dir=run.code, mode="clean_verify", dag_evidence=full_ev)
+            self.assertEqual(ctx_mode.exception.error_code, "DAG_EVIDENCE_MODE_MISMATCH")
+
+            # Tampering upstream clean-verify output artifact rejects with DAG_EVIDENCE_OUT_DRIFT.
+            clean_stage_out = root / clean_ev["checks"]["chk_a"]["out_dir"]
+            (clean_stage_out / "a.txt").write_text("tampered\n", encoding="utf-8")
+            with self.assertRaises(GuardValidationError) as ctx_out:
+                verify_pipeline_guards(root, clean_out, plan, full=True, code_dir=run.code, mode="clean_verify", dag_evidence=clean_ev)
+            self.assertEqual(ctx_out.exception.error_code, "DAG_EVIDENCE_OUT_DRIFT")
+
+            # Untampered full evidence passes verify_pipeline_guards cleanly.
+            verified_full = verify_pipeline_guards(
+                root, full_out, plan, full=True, code_dir=run.code, mode="full", dag_evidence=full_ev
+            )
+            self.assertEqual(verified_full["dag_check_evidence"]["mode"], "full")
+
+            # Tampering full stage_a guards.json specifically trips DAG_EVIDENCE_GUARDS_DRIFT / OUT_DRIFT.
+            full_stage_out = root / full_ev["checks"]["chk_a"]["out_dir"]
+            fg_obj = json.loads((full_stage_out / "guards.json").read_text(encoding="utf-8"))
+            fg_obj["called"].append("tamper")
+            (full_stage_out / "guards.json").write_text(json.dumps(fg_obj), encoding="utf-8")
+            with self.assertRaises(GuardValidationError) as ctx_fg:
+                verify_pipeline_guards(root, full_out, plan, full=True, code_dir=run.code, mode="full", dag_evidence=full_ev)
+            self.assertIn(ctx_fg.exception.error_code, {"DAG_EVIDENCE_OUT_DRIFT", "DAG_EVIDENCE_GUARDS_DRIFT"})
+
 
 if __name__ == "__main__":
     unittest.main()
