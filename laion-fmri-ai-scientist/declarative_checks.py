@@ -565,11 +565,15 @@ def _checks_for_task(
         take = False
         if bind_all_in_mode:
             take = True
+        elif spec["stage"] == task_id:
+            # A stage name still assigns the check, even when this task's produces
+            # list names other logical artifacts.
+            take = True
         elif produced is not None and explicit and explicit in produced:
             take = True
         elif produced is not None and explicit:
             take = False
-        elif spec["stage"] == task_id or (spec["stage"] is None and is_final):
+        elif spec["stage"] is None and is_final:
             take = True
         if take and spec["id"] not in seen:
             seen.add(spec["id"])

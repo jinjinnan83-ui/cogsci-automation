@@ -504,6 +504,53 @@ class RealSandboxTests(unittest.TestCase):
 
 
 class FollowupFixTests(unittest.TestCase):
+    def test_produces_does_not_drop_stage_named_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / "events.csv").write_text("subject_id\ns1\n", encoding="utf-8")
+            (out / "epochs.csv").write_text("subject_id\ns1\n", encoding="utf-8")
+            plan = {
+                "declarative_checks": [
+                    {
+                        "id": "events_schema",
+                        "stage": "extract_v2",
+                        "artifact_id": "events",
+                        "rule": "schema_columns",
+                        "artifact": "events.csv",
+                        "required_columns": ["subject_id"],
+                        "min_rows": 1,
+                    },
+                    {
+                        "id": "epochs_schema",
+                        "stage": "old_epoch_task",
+                        "artifact_id": "epochs",
+                        "rule": "schema_columns",
+                        "artifact": "epochs.csv",
+                        "required_columns": ["subject_id"],
+                        "min_rows": 1,
+                    },
+                ]
+            }
+            report = evaluate_declarative_checks(
+                plan,
+                task_id="extract_v2",
+                out_dir=out,
+                mode="check",
+                produced_artifact_ids=["epochs"],
+            )
+            self.assertEqual({item["id"] for item in report["results"]}, {"events_schema", "epochs_schema"})
+            (out / "events.csv").write_text("subject_id\n", encoding="utf-8")
+            failed = evaluate_declarative_checks(
+                plan,
+                task_id="extract_v2",
+                out_dir=out,
+                mode="check",
+                produced_artifact_ids=["epochs"],
+            )
+            self.assertFalse(failed["passed"])
+            self.assertIn("events_schema", failed["failed_ids"])
+
+
     def test_produces_round_trips_through_task_metadata(self):
         from beads_host import _issue_to_plan_task, _task_metadata_payload
 
