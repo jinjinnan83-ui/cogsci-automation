@@ -1,0 +1,507 @@
+"""T06 batch 1: check-coverage closure, no implicit mounts, and real-sandbox check runs."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+
+from declarative_checks import (
+    DeclarativeCheckError,
+    close_check_coverage,
+    evaluate_declarative_checks,
+)
+from primitives import sha256_file
+from stage_validation import StageExecutionFailure
+import reproduce_agent as ra
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+def _coverage_plan() -> dict:
+    return {
+        "declarative_checks": [
+            {
+                "id": "beh_schema",
+                "stage": "extract_trials",
+                "artifact_id": "trial_summary",
+                "rule": "schema_columns",
+                "artifact": "trial_summary.csv",
+                "required_columns": ["subject_id", "condition"],
+                "min_rows": 1,
+            },
+            {
+                "id": "full_only",
+                "stage": "extract_trials",
+                "artifact_id": "trial_summary",
+                "rule": "schema_columns",
+                "artifact": "trial_summary.csv",
+                "required_columns": ["subject_id"],
+                "min_rows": 1,
+                "modes": ["full", "clean_verify"],
+            },
+        ]
+    }
+
+
+class CheckCoverageTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.out = self.root / "out"
+        self.out.mkdir()
+        (self.out / "trial_summary.csv").write_text(
+            "subject_id,condition\ns1,congruent\n",
+            encoding="utf-8",
+        )
+        self.plan = _coverage_plan()
+        (self.root / "plan.locked.json").write_text(json.dumps(self.plan), encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_renamed_task_zero_match_is_not_coverage(self):
+        missed = evaluate_declarative_checks(
+            self.plan,
+            task_id="extract_trials_v2",
+            out_dir=self.out,
+            mode="check",
+            is_final=False,
+        )
+        self.assertEqual(missed["checked_count"], 0)
+        self.assertTrue(missed["passed"])
+        sibling = evaluate_declarative_checks(
+            self.plan,
+            task_id="stats_only",
+            out_dir=self.out,
+            mode="check",
+            is_final=False,
+        )
+        self.assertEqual(sibling["checked_count"], 0)
+        self.assertTrue(sibling["passed"])
+        with self.assertRaises(DeclarativeCheckError) as caught:
+            close_check_coverage(self.plan, mode="check", reports=[missed, sibling])
+        self.assertEqual(caught.exception.error_code, "CHECK_COVERAGE_GAP")
+
+        owner = evaluate_declarative_checks(
+            self.plan,
+            task_id="extract_trials_v2",
+            out_dir=self.out,
+            mode="check",
+            produced_artifact_ids=["trial_summary"],
+        )
+        self.assertEqual(owner["checked_count"], 1)
+        self.assertEqual(owner["results"][0]["artifact_id"], "trial_summary")
+        self.assertNotEqual(owner["results"][0]["artifact_id"], "extract_trials")
+        self.assertEqual(
+            owner["results"][0]["artifact_hashes"]["trial_summary.csv"],
+            sha256_file(self.out / "trial_summary.csv"),
+        )
+        coverage = close_check_coverage(self.plan, mode="check", reports=[sibling, owner])
+        self.assertTrue(coverage["closed"])
+        self.assertEqual(coverage["expected"], ["beh_schema"])
+        self.assertEqual(coverage["executed"], ["beh_schema"])
+        self.assertEqual(len(coverage["evidence_ids"]), 1)
+
+    def test_every_mode_closes_and_stale_or_duplicate_evidence_fails(self):
+        reports = {}
+        for mode in ("check", "full", "clean_verify"):
+            report = evaluate_declarative_checks(
+                self.plan,
+                task_id="extract_trials_v2",
+                out_dir=self.out,
+                mode=mode,
+                produced_artifact_ids=["trial_summary"],
+            )
+            coverage = close_check_coverage(self.plan, mode=mode, reports=[report])
+            self.assertTrue(coverage["closed"])
+            reports[mode] = report
+        self.assertEqual(reports["check"]["checked_count"], 1)
+        self.assertEqual(set(item["id"] for item in reports["full"]["results"]), {"beh_schema", "full_only"})
+        self.assertEqual(
+            set(item["id"] for item in reports["clean_verify"]["results"]),
+            {"beh_schema", "full_only"},
+        )
+        with self.assertRaises(DeclarativeCheckError) as duplicate:
+            close_check_coverage(self.plan, mode="check", reports=[reports["check"], reports["check"]])
+        self.assertEqual(duplicate.exception.error_code, "CHECK_EVIDENCE_DUPLICATE")
+        (self.out / "trial_summary.csv").write_text(
+            "subject_id,condition\ns1,incongruent\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(DeclarativeCheckError) as stale:
+            close_check_coverage(self.plan, mode="check", reports=[reports["check"]])
+        self.assertEqual(stale.exception.error_code, "CHECK_EVIDENCE_STALE")
+
+    def test_pipeline_summary_rejects_passed_flag_without_coverage(self):
+        run = ra.Reproduction.__new__(ra.Reproduction)
+        run.root = self.root
+        run.work = self.root / "execution"
+        run.code = self.root / "candidate"
+        run.work.mkdir()
+        run.code.mkdir()
+        (run.code / "reproduce.sh").write_text("true\n", encoding="utf-8")
+        empty = {"exit_code": 0}
+        with self.assertRaises(StageExecutionFailure) as caught:
+            run._attach_final_declarative_evidence(
+                empty,
+                code=run.code,
+                output=self.out,
+                ev_mode="check",
+                final_id="final_pipeline",
+            )
+        self.assertIn("CHECK_COVERAGE_GAP", str(caught.exception))
+        self.assertNotIn("declarative_checks_evidence", empty)
+
+        (self.out / "trial_summary.csv").write_text(
+            "subject_id,condition\ns1,congruent\n",
+            encoding="utf-8",
+        )
+        for mode in ("check", "full", "clean_verify"):
+            result = {"exit_code": 0}
+            run._attach_final_declarative_evidence(
+                result,
+                code=run.code,
+                output=self.out,
+                ev_mode=mode,
+                final_id="final_pipeline",
+                produced_artifact_ids=["trial_summary"],
+            )
+            evidence = result["declarative_checks_evidence"]
+            self.assertTrue(evidence["passed"])
+            self.assertTrue(evidence["coverage"]["closed"])
+            self.assertEqual(evidence["coverage"]["mode"], mode)
+            self.assertGreater(evidence["tasks"]["final_pipeline"]["checked_count"], 0)
+
+
+class ImplicitMountTests(unittest.TestCase):
+    def _run(self, home: Path, *, domain: str, asset: str):
+        paper_dir = home / "papers"
+        paper_dir.mkdir(parents=True, exist_ok=True)
+        paper = paper_dir / "note.md"
+        paper.write_text("# note\n", encoding="utf-8")
+        env = {
+            "KIMI_BASE_URL": "https://kimi.example/v1",
+            "KIMI_API_KEY": "fixture",
+            "KIMI_MODEL": "kimi-test",
+            "DEEPSEEK_BASE_URL": "https://deepseek.example/v1",
+            "DEEPSEEK_API_KEY": "fixture",
+            "DEEPSEEK_MODEL": "deepseek-test",
+        }
+        old = {key: os.environ.get(key) for key in env}
+        os.environ.update(env)
+        try:
+            with mock.patch.object(ra, "resolve_runtime", return_value=("docker", None, "fixture")), mock.patch.object(
+                ra.Path, "home", staticmethod(lambda: home)
+            ):
+                return ra.Reproduction(SimpleNamespace(
+                    paper=paper,
+                    output=home / f"run-{domain}",
+                    runtime="fixture",
+                    allow_root=[home],
+                    asset=[asset],
+                    figure=[],
+                    seconds=60,
+                    tokens=1000,
+                    turns=1,
+                    gpu=False,
+                    domain=domain,
+                    execution_mode="legacy",
+                ))
+        finally:
+            for key, value in old.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_generic_and_auto_do_not_mount_a_host_laion_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            bundle = home / "projects" / "revision" / "laion_bundle"
+            bundle.mkdir(parents=True)
+            (bundle / "stimuli").mkdir()
+            brain = home / "projects" / "revision" / "laion_individual_bundle"
+            brain.mkdir()
+            behavior = home / "behavior"
+            behavior.mkdir()
+            (behavior / "trials.tsv").write_text("subject_id\ts1\n", encoding="utf-8")
+            for domain in ("generic", "auto"):
+                run = self._run(home, domain=domain, asset=f"behavior={behavior}")
+                self.assertEqual(run.domain, "generic")
+                self.assertEqual(set(run.assets), {"behavior"})
+                self.assertNotIn("laion", run.assets)
+                self.assertNotIn("brain", run.assets)
+
+
+def _provider_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.update({
+        "KIMI_BASE_URL": "https://kimi.example/v1",
+        "KIMI_API_KEY": "fixture",
+        "KIMI_MODEL": "kimi-test",
+        "DEEPSEEK_BASE_URL": "https://deepseek.example/v1",
+        "DEEPSEEK_API_KEY": "fixture",
+        "DEEPSEEK_MODEL": "deepseek-test",
+    })
+    return env
+
+
+def _run_lock_and_check(root: Path, *, paper: Path, asset: str, plan: dict, script: str) -> dict:
+    if shutil.which("bwrap") is None:
+        raise AssertionError("bwrap is not available; the real sandbox did not run and this case is not passed")
+    out = root / "run"
+    candidate = out / "candidate"
+    candidate.mkdir(parents=True)
+    (candidate / "reproduce.sh").write_text("#!/bin/bash\nset -eu\npython3 analysis.py \"$@\"\n", encoding="utf-8")
+    (candidate / "analysis.py").write_text(textwrap.dedent(script), encoding="utf-8")
+    plan_path = root / "plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    command = [
+        sys.executable,
+        str(ROOT / "reproduce_agent.py"),
+        str(paper),
+        "--output", str(out),
+        "--runtime", sys.executable,
+        "--backend", "bwrap",
+        "--allow-root", str(root),
+        "--asset", asset,
+        "--seconds", "120",
+        "--tokens", "1000",
+        "--turns", "1",
+        "--domain", "generic",
+        "--execution-mode", "legacy",
+        "--lock-and-check", str(plan_path),
+    ]
+    completed = subprocess.run(
+        command,
+        cwd=ROOT,
+        env=_provider_env(),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(
+            "lock-and-check failed\n"
+            + completed.stdout[-2000:]
+            + "\n"
+            + completed.stderr[-2000:]
+        )
+    done = json.loads((out / "execution" / "lock_and_check.done.json").read_text(encoding="utf-8"))
+    done["output"] = str(out)
+    return done
+
+
+class RealSandboxTests(unittest.TestCase):
+    def test_behavioral_tsv_and_eeg_check_use_the_real_sandbox(self):
+        if shutil.which("bwrap") is None:
+            self.fail("bwrap is not available; the real sandbox did not run and this case is not passed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paper = root / "paper.md"
+            paper.write_text("# A small behavioral note\n", encoding="utf-8")
+            behavior = root / "behavior"
+            behavior.mkdir()
+            trials = "subject_id\tcondition\trt_ms\ns1\tcongruent\t400\ns1\tincongruent\t500\ns2\tcongruent\t410\ns2\tincongruent\t520\n"
+            (behavior / "trials.tsv").write_text(trials, encoding="utf-8")
+            self.assertFalse(any(path.suffix.lower() in {".nii", ".nii.gz"} for path in behavior.rglob("*")))
+            plan = {
+                "claims": [{
+                    "id": "c_rt",
+                    "source": "methods",
+                    "prediction": "incongruent responses are slower",
+                    "primary_metric": "rt_diff_ms",
+                }],
+                "rois": [],
+                "conditions": ["congruent", "incongruent"],
+                "preprocessing_chain": [],
+                "paper_code_conflicts": [],
+                "undisclosed_assumptions": [],
+                "response_source": "none",
+                "statistics": [],
+                "checks": ["used_trials"],
+                "data_access": {"behavior": ["trials.tsv"]},
+                "declarative_checks": [{
+                    "id": "beh_schema",
+                    "stage": "extract_trials",
+                    "artifact_id": "trial_summary",
+                    "rule": "schema_columns",
+                    "artifact": "trial_summary.csv",
+                    "required_columns": ["subject_id", "condition", "mean_rt_ms"],
+                    "min_rows": 4,
+                    "modes": ["check", "full", "clean_verify"],
+                }],
+            }
+            done = _run_lock_and_check(
+                root,
+                paper=paper,
+                asset=f"behavior={behavior}",
+                plan=plan,
+                script='''
+                    import sys
+                    from pathlib import Path
+                    import primitives
+                    mode = sys.argv[1]
+                    table = primitives.load_input_table(
+                        "behavior", "trials.tsv",
+                        required_columns=["subject_id", "condition", "rt_ms"],
+                    )
+                    groups = {}
+                    for row in table["rows"]:
+                        groups.setdefault((row["subject_id"], row["condition"]), []).append(float(row["rt_ms"]))
+                    lines = ["subject_id,condition,mean_rt_ms"]
+                    incongruent, congruent = [], []
+                    for (subject, condition), values in sorted(groups.items()):
+                        mean = sum(values) / len(values)
+                        lines.append(f"{subject},{condition},{mean}")
+                        (incongruent if condition == "incongruent" else congruent).append(mean)
+                    diff = (sum(incongruent) / len(incongruent)) - (sum(congruent) / len(congruent))
+                    Path("/out/trial_summary.csv").write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+                    name = "smoke.csv" if mode == "check" else "results.csv"
+                    Path("/out", name).write_text(
+                        f"claim_id,metric,value\\nc_rt,rt_diff_ms,{diff}\\n",
+                        encoding="utf-8",
+                    )
+                    primitives.record_analysis_check("used_trials", True)
+                    print(f"sandbox_inputs_ok diff={diff}")
+                ''',
+            )
+            self._assert_production_check(done, root, asset_name="behavior", source=behavior / "trials.tsv")
+            discovery = json.loads((root / "run" / "execution" / "dataset_discovery.json").read_text(encoding="utf-8"))
+            self.assertEqual(discovery["modalities"], ["behavioral"])
+            out_dir = Path(done["out_dir"])
+            smoke = (out_dir / "smoke.csv").read_text(encoding="utf-8")
+            self.assertIn("105", smoke)
+            log = (root / "run" / "logs" / done["check_log"]).read_text(encoding="utf-8")
+            self.assertIn("sandbox_inputs_ok", log)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paper = root / "paper.md"
+            paper.write_text("# A small ERP note\n", encoding="utf-8")
+            eeg = root / "eeg"
+            eeg.mkdir()
+            epochs = np.zeros((4, 2, 8), dtype=np.float64)
+            epochs[0] = 0.5
+            epochs[2] = 0.5
+            epochs[1] = 2.25
+            epochs[3] = 2.25
+            times = np.linspace(0.0, 0.7, 8)
+            np.savez(eeg / "epochs.npz", X=epochs, times=times)
+            (eeg / "events.tsv").write_text(
+                "trial_id\tcondition\n0\tstandard\n1\tdeviant\n2\tstandard\n3\tdeviant\n",
+                encoding="utf-8",
+            )
+            expected = float((epochs[[1, 3]].mean(axis=0) - epochs[[0, 2]].mean(axis=0)).mean())
+            plan = {
+                "claims": [{
+                    "id": "c_erp",
+                    "source": "methods",
+                    "prediction": "deviant responses differ from standard responses",
+                    "primary_metric": "erp_diff",
+                }],
+                "rois": [],
+                "conditions": ["standard", "deviant"],
+                "preprocessing_chain": [],
+                "paper_code_conflicts": [],
+                "undisclosed_assumptions": [],
+                "response_source": "none",
+                "statistics": [],
+                "checks": ["used_epochs"],
+                "data_access": {"eeg": ["epochs.npz", "events.tsv"]},
+                "declarative_checks": [{
+                    "id": "erp_contract",
+                    "stage": "epoch_old",
+                    "artifact_id": "erp_wave",
+                    "rule": "array_contract",
+                    "artifact": "erp.npz",
+                    "required_keys": ["erp", "times"],
+                    "ndim": {"erp": 2, "times": 1},
+                    "dtype_kind": {"erp": "float"},
+                    "same_axis_len": [["erp", 1, "times", 0]],
+                    "finite": True,
+                    "modes": ["check", "full", "clean_verify"],
+                }],
+            }
+            done = _run_lock_and_check(
+                root,
+                paper=paper,
+                asset=f"eeg={eeg}",
+                plan=plan,
+                script='''
+                    import sys
+                    from pathlib import Path
+                    import numpy as np
+                    import primitives
+                    mode = sys.argv[1]
+                    signal = primitives.load_input_array("eeg", "epochs.npz", key="X")
+                    times = primitives.load_input_array("eeg", "epochs.npz", key="times")
+                    events = primitives.load_input_table(
+                        "eeg", "events.tsv", required_columns=["trial_id", "condition"],
+                    )
+                    conditions = [row["condition"] for row in events["rows"]]
+                    if len(conditions) != signal.shape[0]:
+                        raise SystemExit("trial count does not match the signal")
+                    deviant = [i for i, condition in enumerate(conditions) if condition == "deviant"]
+                    standard = [i for i, condition in enumerate(conditions) if condition == "standard"]
+                    erp = signal[deviant].mean(axis=0) - signal[standard].mean(axis=0)
+                    primitives.save_stage_artifact("erp", erp=np.asarray(erp), times=np.asarray(times))
+                    diff = float(np.asarray(erp).mean())
+                    name = "smoke.csv" if mode == "check" else "results.csv"
+                    Path("/out", name).write_text(
+                        f"claim_id,metric,value\\nc_erp,erp_diff,{diff}\\n",
+                        encoding="utf-8",
+                    )
+                    primitives.record_analysis_check("used_epochs", True)
+                    print(f"sandbox_inputs_ok diff={diff}")
+                ''',
+            )
+            self._assert_production_check(done, root, asset_name="eeg", source=eeg / "epochs.npz")
+            discovery = json.loads((root / "run" / "execution" / "dataset_discovery.json").read_text(encoding="utf-8"))
+            self.assertEqual(discovery["modalities"], ["eeg_meg"])
+            self.assertNotIn("fmri_laion", discovery["modalities"])
+            smoke_value = float((Path(done["out_dir"]) / "smoke.csv").read_text(encoding="utf-8").strip().splitlines()[1].split(",")[2])
+            self.assertAlmostEqual(smoke_value, expected, places=6)
+
+    def _assert_production_check(self, done: dict, root: Path, *, asset_name: str, source: Path) -> None:
+        out = Path(done["output"])
+        self.assertEqual(done["sandbox_backend"], "bwrap")
+        self.assertFalse(done["independent_model_review"])
+        locked = json.loads((out / "plan.locked.json").read_text(encoding="utf-8"))
+        audit = json.loads((out / "audit.json").read_text(encoding="utf-8"))
+        self.assertEqual(locked["domain"], "generic")
+        self.assertEqual(audit["plan_sha256"], sha256_file(out / "plan.locked.json"))
+        self.assertFalse(audit["independent_model_review"])
+        inputs = json.loads((out / "inputs.json").read_text(encoding="utf-8"))
+        self.assertEqual(inputs.get("domain"), "generic")
+        self.assertIn(f"asset:{asset_name}", inputs)
+        self.assertNotIn("asset:laion", inputs)
+        self.assertNotIn("asset:brain", inputs)
+        evidence_path = out / done["declarative_checks_evidence_path"]
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        self.assertTrue(evidence["coverage"]["closed"])
+        self.assertEqual(evidence["coverage"]["expected"], evidence["coverage"]["executed"])
+        self.assertGreater(evidence["tasks"]["final_pipeline"]["checked_count"], 0)
+        guards = json.loads((Path(done["out_dir"]) / "guards.json").read_text(encoding="utf-8"))
+        matched = [item for item in guards["input_reads"] if item["path"] == source.name]
+        self.assertTrue(matched)
+        self.assertEqual(matched[0]["sha256"], sha256_file(source))
+        self.assertEqual(matched[0]["read_mode"], "full")
+        log = (out / "logs" / done["check_log"]).read_text(encoding="utf-8")
+        self.assertIn("sandbox_inputs_ok", log)
+
+
+if __name__ == "__main__":
+    unittest.main()

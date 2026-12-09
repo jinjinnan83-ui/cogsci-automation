@@ -10,10 +10,12 @@ from pathlib import Path
 import numpy as np
 
 from primitives import (
+    load_input_array,
     load_input_json,
     load_input_npy,
     load_input_npz,
     load_input_table,
+    sha256_file,
 )
 from report_writer import render_deterministic_report
 import reproduce_agent as ra
@@ -73,6 +75,14 @@ class GenericInputLoaderTests(unittest.TestCase):
         self.assertEqual(load_input_json("nsd_like", "a.json", **self.kw()), {})
         guards = json.loads((self.out / "guards.json").read_text(encoding="utf-8"))
         self.assertIn("load_input_npz", guards["called"])
+        reads = {item["path"]: item for item in guards["input_reads"]}
+        self.assertEqual(reads["epochs.npz"]["sha256"], sha256_file(self.inputs / "eeg" / "epochs.npz"))
+        self.assertEqual(reads["epochs.npz"]["read_mode"], "full")
+        self.assertEqual(reads["epochs.npz"]["schema"]["shapes"]["X"], [2, 3, 4])
+        self.assertEqual(reads["trials.csv"]["schema"]["columns"], ["subject", "rt"])
+        self.assertEqual(load_input_array("eeg", "epochs.npz", key="X", **self.kw()).shape, (2, 3, 4))
+        with self.assertRaises(ValueError):
+            load_input_table("eeg", "trials.csv", required_columns=["missing"], **self.kw())
 
     def test_fail_closed(self):
         with self.assertRaises(PermissionError):

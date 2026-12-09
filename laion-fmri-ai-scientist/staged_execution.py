@@ -329,7 +329,7 @@ def implement_task(
             "It must accept `check` and `full` and write reusable artifacts (CSV/JSON and/or numpy arrays via "
             "`primitives.save_stage_artifact(name, **arrays)` which saves `/out/<name>.npz`) to `/out`. "
             "Never use bare `np.load` / `h5py` / `pickle.load`; read authorized inputs with "
-            "`primitives.load_input_npz/load_input_npy/load_input_h5/load_input_table/load_input_json(asset, rel_path)`, "
+            "`primitives.load_input_array/load_input_npz/load_input_npy/load_input_h5/load_input_table/load_input_json(asset, rel_path)`, "
             "and upstream stage `.npz` arrays with "
             "`primitives.load_stage_artifact('<dep_task_id>', '<name>')` or CSV/JSON from `/stages/<dep_task_id>/` "
             "(and `/fit/` for legacy `fit`). "

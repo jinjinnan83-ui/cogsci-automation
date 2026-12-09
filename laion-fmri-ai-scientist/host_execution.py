@@ -1341,7 +1341,10 @@ class HostExecutionEngine:
                 }
                 for k, v in (ds_cap.get("datasets") or {}).items()
             },
-            "declarative_checks": [{"id": s["id"], "rule": s["rule"], "stage": s["stage"]} for s in decl_specs],
+            "declarative_checks": [
+                {"id": s["id"], "rule": s["rule"], "stage": s["stage"], "artifact_id": s.get("artifact_id")}
+                for s in decl_specs
+            ],
         }
 
         perf_path = self.run.root / "execution" / PERFORMANCE_PROFILE_FILENAME

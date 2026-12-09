@@ -66,6 +66,7 @@ _LAION_INTERFACE_SCHEMAS: dict[str, str] = {
 _GENERIC_PRIMITIVES_HINT = (
     "Verified generic `primitives` helpers (`/support/primitives.py`):\n"
     "- Authorized input readers (prefer these over raw np.load/h5py): "
+    "`primitives.load_input_array(asset, rel_path, key=None)`, "
     "`primitives.load_input_npz(asset, rel_path, keys=None)`, `primitives.load_input_npy(asset, rel_path)`, "
     "`primitives.load_input_h5(asset, rel_path, key=None)`, `primitives.load_input_table(asset, rel_path)`, "
     "`primitives.load_input_json(asset, rel_path)`.\n"

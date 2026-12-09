@@ -107,6 +107,8 @@ def record_guard(name: str, **detail) -> None:
             events.append(detail)
     if detail:
         state["checks"][name] = detail
+    if str(name).startswith("load_input_") and detail:
+        state.setdefault("input_reads", []).append({"reader": name, **detail})
     atomic_json(path, state)
 
 
@@ -275,6 +277,16 @@ def _resolve_input_asset_file(
     return target, asset_name, effective_rel or rel_norm
 
 
+# Batch 1 reads each authorized file in full and records its sha256.
+# T06-A extension point: chunked or on-demand reads for large arrays are not
+# implemented here. Do not add EEG, fMRI, or behavioral branches to these loaders.
+_INPUT_READ_MODE = "full"
+
+
+def _input_read_evidence(target: Path, schema: dict[str, Any]) -> dict[str, Any]:
+    return {"sha256": sha256_file(target), "read_mode": _INPUT_READ_MODE, "schema": schema}
+
+
 def load_input_npz(
     asset: str,
     rel_path: str,
@@ -295,7 +307,18 @@ def load_input_npz(
         if missing:
             raise KeyError(f"Missing keys {missing} in /inputs/{asset_name}/{rel_norm}; available={available}")
         data = {k: np.asarray(raw[k]) for k in chosen}
-    record_guard("load_input_npz", asset=asset_name, path=rel_norm, keys=sorted(data.keys()))
+    schema = {
+        "keys": sorted(data.keys()),
+        "shapes": {k: [int(x) for x in np.asarray(v).shape] for k, v in data.items()},
+        "dtypes": {k: str(np.asarray(v).dtype) for k, v in data.items()},
+    }
+    record_guard(
+        "load_input_npz",
+        asset=asset_name,
+        path=rel_norm,
+        keys=sorted(data.keys()),
+        **_input_read_evidence(target, schema),
+    )
     return data
 
 
@@ -311,7 +334,14 @@ def load_input_npy(
         asset, rel_path, inputs_root=inputs_root, plan_path=plan_path
     )
     arr = np.asarray(np.load(target, allow_pickle=False))
-    record_guard("load_input_npy", asset=asset_name, path=rel_norm, shape=list(arr.shape))
+    shape = [int(x) for x in arr.shape]
+    record_guard(
+        "load_input_npy",
+        asset=asset_name,
+        path=rel_norm,
+        shape=shape,
+        **_input_read_evidence(target, {"shape": shape, "dtype": str(arr.dtype)}),
+    )
     return arr
 
 
@@ -341,14 +371,28 @@ def load_input_h5(
                     datasets[name] = {"shape": list(obj.shape), "dtype": str(obj.dtype)}
 
             handle.visititems(_visitor)
-            record_guard("load_input_h5", asset=asset_name, path=rel_norm, mode="inspect")
+            record_guard(
+                "load_input_h5",
+                asset=asset_name,
+                path=rel_norm,
+                mode="inspect",
+                **_input_read_evidence(target, {"datasets": datasets}),
+            )
             return {"keys": sorted(datasets.keys()), "datasets": datasets}
 
         ds_key = str(key).strip().lstrip("/")
         if ds_key not in handle or not isinstance(handle[ds_key], h5py.Dataset):
             raise KeyError(f"Dataset key {key!r} not found in /inputs/{asset_name}/{rel_norm}")
         arr = np.asarray(handle[ds_key][:])
-    record_guard("load_input_h5", asset=asset_name, path=rel_norm, key=ds_key, shape=list(arr.shape))
+    shape = [int(x) for x in arr.shape]
+    record_guard(
+        "load_input_h5",
+        asset=asset_name,
+        path=rel_norm,
+        key=ds_key,
+        shape=shape,
+        **_input_read_evidence(target, {"key": ds_key, "shape": shape, "dtype": str(arr.dtype)}),
+    )
     return arr
 
 
@@ -356,6 +400,7 @@ def load_input_table(
     asset: str,
     rel_path: str,
     *,
+    required_columns: Sequence[str] | None = None,
     inputs_root: Path | str | None = None,
     plan_path: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -368,7 +413,20 @@ def load_input_table(
         reader = csv.DictReader(handle, delimiter=delim)
         columns = [str(c) for c in (reader.fieldnames or [])]
         rows = [dict(r) for r in reader]
-    record_guard("load_input_table", asset=asset_name, path=rel_norm, n_rows=len(rows))
+    if required_columns is not None:
+        missing_cols = [str(c) for c in required_columns if str(c) not in columns]
+        if missing_cols:
+            raise ValueError(
+                f"Missing columns {missing_cols} in /inputs/{asset_name}/{rel_norm}; columns={columns}"
+            )
+    record_guard(
+        "load_input_table",
+        asset=asset_name,
+        path=rel_norm,
+        n_rows=len(rows),
+        columns=columns,
+        **_input_read_evidence(target, {"columns": columns, "n_rows": len(rows)}),
+    )
     return {"columns": columns, "rows": rows, "n_rows": len(rows)}
 
 
@@ -384,8 +442,53 @@ def load_input_json(
         asset, rel_path, inputs_root=inputs_root, plan_path=plan_path
     )
     data = read_json(target)
-    record_guard("load_input_json", asset=asset_name, path=rel_norm)
+    record_guard(
+        "load_input_json",
+        asset=asset_name,
+        path=rel_norm,
+        **_input_read_evidence(target, {"json_type": type(data).__name__}),
+    )
     return data
+
+
+def load_input_array(
+    asset: str,
+    rel_path: str,
+    key: str | None = None,
+    *,
+    inputs_root: Path | str | None = None,
+    plan_path: Path | str | None = None,
+) -> np.ndarray | dict[str, np.ndarray]:
+    """Load one authorized array by file suffix.
+
+    This is a format dispatcher only. It does not interpret EEG, fMRI, or
+    behavioral meaning. `.npy` ignores `key`; `.npz` returns one array when
+    `key` is set and the selected mapping otherwise; HDF5 requires `key`.
+    """
+    suffix = Path(str(rel_path)).suffix.lower()
+    if suffix == ".npy":
+        if key is not None:
+            raise ValueError("load_input_array key is only valid for .npz or HDF5 files")
+        return load_input_npy(asset, rel_path, inputs_root=inputs_root, plan_path=plan_path)
+    if suffix == ".npz":
+        data = load_input_npz(
+            asset,
+            rel_path,
+            keys=[key] if key else None,
+            inputs_root=inputs_root,
+            plan_path=plan_path,
+        )
+        return data if key is None else data[key]
+    if suffix in {".h5", ".hdf5"}:
+        if key is None:
+            raise ValueError("load_input_array requires key for HDF5 files")
+        loaded = load_input_h5(asset, rel_path, key=key, inputs_root=inputs_root, plan_path=plan_path)
+        if not isinstance(loaded, np.ndarray):
+            raise TypeError(f"HDF5 key {key!r} did not load as an array")
+        return loaded
+    raise ValueError(
+        f"load_input_array does not read suffix {suffix!r}; use load_input_table or load_input_json"
+    )
 
 
 def assert_aligned(ids_a, ids_b) -> None:

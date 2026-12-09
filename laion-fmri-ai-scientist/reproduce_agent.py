@@ -1098,6 +1098,8 @@ class Reproduction:
         self.assets = {}
         explicit_laion = any(entry.partition("=")[0] in {"laion", "laion_main"} for entry in entries)
         default_bundle = Path.home() / "projects/revision/laion_bundle"
+        # Implicit LAION/brain mounts are a laion_fmri preset only. generic and
+        # auto-detected non-LAION runs mount nothing that was not passed as --asset.
         use_default_bundle = self.domain == "laion_fmri" and not explicit_laion and default_bundle.is_dir()
         if use_default_bundle:
             self.allow_roots.append(default_bundle.resolve(strict=True))
@@ -1312,8 +1314,11 @@ class Reproduction:
         else:
             available += "\nNo brain backend available. Choose measured or none."
         response_instruction = (
-            "Set \"domain\": \"generic\", response_source (measured|none) and optionally a free-text protocol name; "
-            "rois may be [] or dataset-appropriate region/channel names. May add declarative_checks. "
+            "Set \"domain\": \"generic\" only as the prompt preset. Scientific behavior comes from the locked "
+            "plan's data_access, claims, and checks, not from a modality flag. "
+            "response_source (measured|none) and optionally a free-text protocol name; "
+            "rois may be [] or dataset-appropriate region/channel names. "
+            "Bind each declarative check to artifact_id, a stable logical product id, not to a task name. "
             if generic_domain
             else "Set response_source (measured|model|both|none) and protocol (main|face|legacy_session) for brain "
             "responses. Use none and omit protocol when analyzing no brain responses. "
@@ -1497,6 +1502,7 @@ class Reproduction:
                     "depends_on": list(issue.get("depends_on") or []),
                     "owned_files": list(meta.get("owned_files") or []),
                     "checks": list(meta.get("checks") or info.get("checks") or []),
+                    "produces": list(meta.get("produces") or []),
                     "status": str(issue.get("status") or ""),
                 }
             else:
@@ -1543,6 +1549,8 @@ class Reproduction:
         final_id: str,
         upstream_outs: Mapping[str, Path] | None = None,
         stage_decl_reports: Mapping[str, dict] | None = None,
+        produced_artifact_ids: list[str] | None = None,
+        bind_all_in_mode: bool = False,
     ) -> None:
         if final_res.get("exit_code") != 0:
             return
@@ -1552,7 +1560,11 @@ class Reproduction:
         locked_plan = read_json(plan_path) or {}
         if not locked_plan.get("declarative_checks"):
             return
-        from declarative_checks import DeclarativeCheckError, assert_declarative_checks_pass
+        from declarative_checks import (
+            DeclarativeCheckError,
+            assert_declarative_checks_pass,
+            close_check_coverage,
+        )
 
         try:
             final_decl = assert_declarative_checks_pass(
@@ -1562,19 +1574,27 @@ class Reproduction:
                 mode=ev_mode,
                 upstream_out_dirs=upstream_outs,
                 is_final=True,
+                produced_artifact_ids=produced_artifact_ids,
+                bind_all_in_mode=bind_all_in_mode,
+            )
+            all_tasks = dict(stage_decl_reports or {})
+            all_tasks[final_id] = final_decl
+            coverage = close_check_coverage(
+                locked_plan,
+                mode=ev_mode,
+                reports=list(all_tasks.values()),
             )
         except DeclarativeCheckError as exc:
             raise StageExecutionFailure(
-                f"Final stage {final_id!r} declarative check validation failed: {exc}",
+                f"Final stage {final_id!r} declarative check coverage failed: {exc.error_code}: {exc}",
                 task_id=final_id,
             ) from exc
-        all_tasks = dict(stage_decl_reports or {})
-        all_tasks[final_id] = final_decl
         decl_ev = {
             "version": 1,
             "mode": ev_mode,
             "final_task_id": final_id,
-            "passed": all(r.get("passed", True) for r in all_tasks.values()),
+            "passed": bool(coverage["closed"]),
+            "coverage": coverage,
             "tasks": all_tasks,
         }
         ev_dir = self.work / "evidence"
@@ -1625,12 +1645,14 @@ class Reproduction:
                     cache_hit=False,
                     exit_code=int(res_single.get("exit_code", 0)),
                 )
+                final_produces = list(((final_task or {}).get("metadata") or {}).get("produces") or []) or None
                 self._attach_final_declarative_evidence(
                     res_single,
                     code=code,
                     output=output,
                     ev_mode=ev_mode,
                     final_id=final_id,
+                    produced_artifact_ids=final_produces,
                 )
                 res_single["performance_summary"] = evaluate_performance_bottlenecks(self.root)
                 return res_single
@@ -1770,6 +1792,7 @@ class Reproduction:
                         )
                         stage_res = None
                     if not stage["legacy_fit"] and locked_plan.get("declarative_checks"):
+                        stage_produces = list(stage.get("produces") or []) or None
                         stage_decl = assert_declarative_checks_pass(
                             locked_plan,
                             task_id=tid,
@@ -1777,6 +1800,7 @@ class Reproduction:
                             mode=ev_mode,
                             upstream_out_dirs=upstream_outs,
                             is_final=False,
+                            produced_artifact_ids=stage_produces,
                         )
                         if stage_decl.get("checked_count"):
                             stage_decl_reports[tid] = stage_decl
@@ -1913,6 +1937,7 @@ class Reproduction:
                 final_res["dag_check_evidence"] = dag_ev
                 final_res["dag_check_evidence_path"] = ev_path.resolve().relative_to(self.root.resolve()).as_posix()
                 final_res["dag_check_evidence_sha256"] = sha256_file(ev_path)
+            final_produces = list(((final_task or {}).get("metadata") or {}).get("produces") or []) or None
             self._attach_final_declarative_evidence(
                 final_res,
                 code=code,
@@ -1921,13 +1946,23 @@ class Reproduction:
                 final_id=final_task["id"] if final_task is not None else "final_pipeline",
                 upstream_outs=final_upstream,
                 stage_decl_reports=stage_decl_reports,
+                produced_artifact_ids=final_produces,
             )
             final_res["performance_summary"] = evaluate_performance_bottlenecks(self.root)
             return final_res
 
         fit = code / "fit"
         if not fit.exists():
-            return self.run_container(code, output, shards, mode, read_only=True)
+            res_plain = self.run_container(code, output, shards, mode, read_only=True)
+            self._attach_final_declarative_evidence(
+                res_plain,
+                code=code,
+                output=output,
+                ev_mode=ev_mode,
+                final_id="final_pipeline",
+                bind_all_in_mode=True,
+            )
+            return res_plain
         if not (fit / "reproduce.sh").is_file():
             raise ValueError("fit/reproduce.sh is required for the fit stage")
         key = canonical_sha256({
@@ -1961,7 +1996,16 @@ class Reproduction:
                 raise FitStageFailure(f"Fit artifact validation failed: {exc}") from exc
             if not clean:
                 atomic_json(record, {"directory": attempt, "files": files})
-        return self.run_analysis(code, output, shards, mode, fit_out)
+        res_fit = self.run_analysis(code, output, shards, mode, fit_out)
+        self._attach_final_declarative_evidence(
+            res_fit,
+            code=code,
+            output=output,
+            ev_mode=ev_mode,
+            final_id="final_pipeline",
+            bind_all_in_mode=True,
+        )
+        return res_fit
 
     def run_analysis(self, code, output, shards, mode, fit_out=None, *, stage_outputs=None):
         if stage_outputs:
@@ -2629,6 +2673,64 @@ class Reproduction:
         ]
         atomic_text(self.root / "report.md", "\n".join(lines) + "\n")
 
+    def lock_and_check(self, plan_file: Path) -> int:
+        """Discover assets, validate a plan, lock it, and run ``check`` in the real sandbox.
+
+        This does not call a planner or reviewer model. ``audit.json`` records a
+        host structural lock, not an independent scientific review.
+        """
+        from capability_catalog import describe_dataset
+
+        plan_path = Path(plan_file)
+        if plan_path.is_symlink() or not plan_path.is_file():
+            raise ValueError(f"lock-and-check plan is missing: {plan_path}")
+        plan = read_json(plan_path)
+        if not isinstance(plan, dict):
+            raise ValueError("lock-and-check plan must be a JSON object")
+        discovery = describe_dataset(self.root, assets=self.assets, plan=plan)
+        atomic_json(self.work / "dataset_discovery.json", discovery)
+        if self.domain == "generic":
+            plan["domain"] = "generic"
+        validate_plan(plan)
+        self._validate_data_access(plan)
+        feasibility_issues = validate_plan_evidence_feasibility(plan, assets=self.assets)
+        if feasibility_issues:
+            detail = "; ".join(f"{item['code']}: {item['problem']}" for item in feasibility_issues)
+            raise ValueError(detail)
+        preflight = check_stat_reachability(plan)
+        if preflight["blocking_issues"]:
+            raise ValueError(str(preflight["blocking_issues"]))
+        if not (self.code / "reproduce.sh").is_file():
+            raise ValueError("candidate/reproduce.sh is required before lock-and-check")
+        staged = self.root / "plan.pending.json"
+        atomic_json(staged, plan)
+        atomic_json(self.root / "audit.json", {
+            "verdict": "PASS",
+            "blocking_issues": [],
+            "plan_sha256": sha256_file(staged),
+            "reviewer": "host-structural-lock",
+            "independent_model_review": False,
+        })
+        staged.replace(self.root / "plan.locked.json")
+        result = self.dispatch("run_check", {}, plan)
+        if result.get("exit_code") != 0:
+            raise RuntimeError(f"check failed ({result.get('log')}): {result.get('tail', '')}")
+        if plan.get("declarative_checks"):
+            coverage = (result.get("declarative_checks_evidence") or {}).get("coverage") or {}
+            if not coverage.get("closed"):
+                raise RuntimeError("check finished without closing declarative check coverage")
+        atomic_json(self.work / "lock_and_check.done.json", {
+            "status": "checked",
+            "sandbox_backend": self.backend,
+            "discovery_modalities": discovery.get("modalities"),
+            "plan_sha256": sha256_file(self.root / "plan.locked.json"),
+            "out_dir": str(self.last_out_dir) if self.last_out_dir else "",
+            "check_log": result.get("log"),
+            "declarative_checks_evidence_path": result.get("declarative_checks_evidence_path"),
+            "independent_model_review": False,
+        })
+        return 0
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -2656,7 +2758,9 @@ def main() -> int:
     parser.add_argument("--revise-plan", default="",
                         help="Revise an existing plan.locked.json locally with the given reason and re-audit before executing")
     parser.add_argument("--domain", choices=("auto", "laion_fmri", "generic"), default="auto",
-                        help="Prompt/validation domain (auto: LAION unless only non-LAION assets are mounted)")
+                        help="Prompt preset only (auto: LAION unless only non-LAION assets are mounted)")
+    parser.add_argument("--lock-and-check", type=Path, default=None,
+                        help="Validate this plan, lock it, and run check in the real sandbox without a planner model")
     parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
     if getattr(args, "context_bytes", None) is None:
@@ -2675,6 +2779,8 @@ def main() -> int:
     run = None
     try:
         run = Reproduction(args)
+        if getattr(args, "lock_and_check", None):
+            return run.lock_and_check(args.lock_and_check)
         revise_reason = str(getattr(args, "revise_plan", "") or "")
         plan, preflight = (
             run.plan_and_audit(revision_reason=revise_reason)

@@ -11,6 +11,7 @@ import csv
 import itertools
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -30,6 +31,7 @@ DECLARATIVE_RULE_TYPES = frozenset({
 })
 _VALID_MODES = frozenset({"check", "full", "clean_verify"})
 _CROSS_STAGE_PREFIX = "@stages/"
+_ARTIFACT_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
 
 class DeclarativeCheckError(ValueError):
@@ -98,6 +100,14 @@ def validate_declarative_checks_spec(plan: Mapping[str, Any]) -> list[dict[str, 
             if bad_modes:
                 raise DeclarativeCheckError("INVALID_DECLARATIVE_SPEC", f"declarative_checks[{cid!r}] invalid modes: {bad_modes}")
             modes = sorted({str(m) for m in raw_modes})
+
+        if "artifact_id" in item:
+            raw_artifact_id = item.get("artifact_id")
+            if not isinstance(raw_artifact_id, str) or not _ARTIFACT_ID_RE.fullmatch(raw_artifact_id):
+                raise DeclarativeCheckError(
+                    "INVALID_DECLARATIVE_SPEC",
+                    f"declarative_checks[{cid!r}].artifact_id must match [A-Za-z0-9_.-]{{1,80}}",
+                )
 
         params = dict(item)
         if rule in {"schema_columns", "no_duplicate_keys", "group_completeness", "value_bounds", "array_contract"}:
@@ -505,6 +515,68 @@ def _eval_single_rule(
     raise DeclarativeCheckError("INVALID_DECLARATIVE_SPEC", f"Unknown rule: {rule!r}")
 
 
+def _logical_artifact_id(spec: Mapping[str, Any]) -> str:
+    """Stable product id. Explicit `artifact_id` wins; otherwise the file refs, never the task name."""
+    explicit = spec.get("artifact_id")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    refs: list[str] = []
+    if spec.get("artifact"):
+        refs.append(str(spec["artifact"]))
+    for side in ("left", "right", "target", "reference"):
+        sub = spec.get(side)
+        if isinstance(sub, Mapping) and sub.get("artifact"):
+            refs.append(f"{side}:{sub['artifact']}")
+    return "files:" + "|".join(refs) if refs else f"check:{spec['id']}"
+
+
+def _evidence_id(*, check_id: str, mode: str, artifact_id: str, hashes: Mapping[str, str], passed: bool) -> str:
+    return canonical_sha256({
+        "check_id": check_id,
+        "mode": mode,
+        "artifact_version": {"artifact_id": artifact_id, "sha256": dict(hashes)},
+        "passed": bool(passed),
+    })
+
+
+def _checks_for_task(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    task_id: str,
+    mode: str,
+    is_final: bool,
+    produced_artifact_ids: Sequence[str] | None,
+    bind_all_in_mode: bool,
+) -> list[Mapping[str, Any]]:
+    """Select checks for one task.
+
+    `stage` (a task name) is only the legacy route. An explicit `artifact_id`
+    is selected when the current task produces that id, including after the
+    task is renamed. `bind_all_in_mode` is the single-output run: every check
+    for this mode binds to that one artifact directory.
+    """
+    produced = None if produced_artifact_ids is None else {str(item) for item in produced_artifact_ids}
+    chosen: list[Mapping[str, Any]] = []
+    seen: set[str] = set()
+    for spec in specs:
+        if mode not in spec["modes"]:
+            continue
+        explicit = spec.get("artifact_id") if isinstance(spec.get("artifact_id"), str) else ""
+        take = False
+        if bind_all_in_mode:
+            take = True
+        elif produced is not None and explicit and explicit in produced:
+            take = True
+        elif produced is not None and explicit:
+            take = False
+        elif spec["stage"] == task_id or (spec["stage"] is None and is_final):
+            take = True
+        if take and spec["id"] not in seen:
+            seen.add(spec["id"])
+            chosen.append(spec)
+    return chosen
+
+
 def evaluate_declarative_checks(
     plan: Mapping[str, Any],
     *,
@@ -513,16 +585,26 @@ def evaluate_declarative_checks(
     mode: str,
     upstream_out_dirs: Mapping[str, Path] | None = None,
     is_final: bool = False,
+    produced_artifact_ids: Sequence[str] | None = None,
+    bind_all_in_mode: bool = False,
 ) -> dict[str, Any]:
-    """Deterministically evaluate declarative_checks assigned to `task_id` in `mode`."""
+    """Evaluate declarative checks for one task.
+
+    A task-name miss still returns ``passed=true`` and ``checked_count=0``.
+    That local result is not coverage. Call `close_check_coverage` on the
+    mode's reports before treating the run as passed.
+    """
     if mode not in _VALID_MODES:
         raise ValueError(f"Unsupported declarative check mode: {mode!r}")
     specs = validate_declarative_checks_spec(plan)
-    applicable = [
-        s for s in specs
-        if (s["stage"] == task_id or (s["stage"] is None and is_final))
-        and mode in s["modes"]
-    ]
+    applicable = _checks_for_task(
+        specs,
+        task_id=task_id,
+        mode=mode,
+        is_final=is_final,
+        produced_artifact_ids=produced_artifact_ids,
+        bind_all_in_mode=bind_all_in_mode,
+    )
     resolved_out = Path(out_dir).resolve()
     if resolved_out.is_symlink():
         raise DeclarativeCheckError("UNSAFE_ARTIFACT_REF", f"Output directory cannot be a symlink: {out_dir}")
@@ -535,20 +617,35 @@ def evaluate_declarative_checks(
             out_dir=resolved_out,
             upstream_out_dirs=upstream_out_dirs,
         )
+        logical_id = _logical_artifact_id(spec)
+        version = {"artifact_id": logical_id, "sha256": dict(hashes)}
         results.append({
             "id": spec["id"],
             "rule": spec["rule"],
             "passed": bool(passed),
             "message": message,
-            "artifact_hashes": hashes,
+            "artifact_id": logical_id,
+            "artifact_hashes": dict(hashes),
+            "artifact_version": version,
+            "evidence_id": _evidence_id(
+                check_id=spec["id"],
+                mode=mode,
+                artifact_id=logical_id,
+                hashes=hashes,
+                passed=bool(passed),
+            ),
         })
         if not passed:
             failed_ids.append(spec["id"])
 
+    binding = "all_in_mode" if bind_all_in_mode else ("artifact_id" if produced_artifact_ids is not None else "stage_name")
     return {
         "version": 1,
         "mode": mode,
         "task_id": task_id,
+        "binding": binding,
+        "out_dir": str(resolved_out),
+        "upstream_out_dirs": {str(k): str(Path(v).resolve()) for k, v in (upstream_out_dirs or {}).items()},
         "passed": len(failed_ids) == 0,
         "checked_count": len(results),
         "failed_count": len(failed_ids),
@@ -566,6 +663,8 @@ def assert_declarative_checks_pass(
     mode: str,
     upstream_out_dirs: Mapping[str, Path] | None = None,
     is_final: bool = False,
+    produced_artifact_ids: Sequence[str] | None = None,
+    bind_all_in_mode: bool = False,
 ) -> dict[str, Any]:
     """Run `evaluate_declarative_checks` and fail closed if any applicable contract fails."""
     report = evaluate_declarative_checks(
@@ -575,6 +674,8 @@ def assert_declarative_checks_pass(
         mode=mode,
         upstream_out_dirs=upstream_out_dirs,
         is_final=is_final,
+        produced_artifact_ids=produced_artifact_ids,
+        bind_all_in_mode=bind_all_in_mode,
     )
     if not report["passed"]:
         failures = [f"{r['id']} ({r['rule']}): {r['message']}" for r in report["results"] if not r["passed"]]
@@ -583,3 +684,103 @@ def assert_declarative_checks_pass(
             f"Declarative verification failed for task {task_id!r} (mode={mode}): " + "; ".join(failures),
         )
     return report
+
+
+def close_check_coverage(
+    plan: Mapping[str, Any],
+    *,
+    mode: str,
+    reports: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Require expected checks == executed checks, each with one current artifact version.
+
+    A local report with ``checked_count == 0`` and ``passed == true`` does not
+    satisfy a check whose ``stage`` still names a task that was renamed or split.
+    """
+    if mode not in _VALID_MODES:
+        raise ValueError(f"Unsupported declarative check mode: {mode!r}")
+    specs = [spec for spec in validate_declarative_checks_spec(plan) if mode in spec["modes"]]
+    expected = [spec["id"] for spec in specs]
+    executed: list[str] = []
+    evidence_ids: list[str] = []
+    for report in reports:
+        if not isinstance(report, Mapping):
+            raise DeclarativeCheckError("CHECK_EVIDENCE_INVALID", "coverage report must be an object")
+        if report.get("mode") != mode:
+            raise DeclarativeCheckError(
+                "CHECK_COVERAGE_GAP",
+                f"Report mode {report.get('mode')!r} does not match run mode {mode!r}",
+            )
+        results = list(report.get("results") or [])
+        if results and not report.get("out_dir"):
+            raise DeclarativeCheckError("CHECK_EVIDENCE_INVALID", "executed checks lack out_dir")
+        out_dir = Path(str(report["out_dir"])) if report.get("out_dir") else None
+        upstream = {str(key): Path(str(value)) for key, value in (report.get("upstream_out_dirs") or {}).items()}
+        for result in results:
+            if not isinstance(result, Mapping):
+                raise DeclarativeCheckError("CHECK_EVIDENCE_INVALID", "check result must be an object")
+            check_id = str(result.get("id") or "")
+            if result.get("passed") is not True:
+                raise DeclarativeCheckError(
+                    "CHECK_EVIDENCE_INVALID",
+                    f"Check {check_id!r} has no valid passing evidence",
+                )
+            hashes = result.get("artifact_hashes")
+            version = result.get("artifact_version")
+            artifact_id = result.get("artifact_id")
+            if not isinstance(hashes, Mapping) or not hashes or not isinstance(artifact_id, str) or not artifact_id:
+                raise DeclarativeCheckError(
+                    "CHECK_EVIDENCE_INVALID",
+                    f"Check {check_id!r} is missing a logical artifact id or content hash",
+                )
+            if not isinstance(version, Mapping) or version.get("sha256") != dict(hashes) or version.get("artifact_id") != artifact_id:
+                raise DeclarativeCheckError(
+                    "CHECK_EVIDENCE_INVALID",
+                    f"Check {check_id!r} artifact_version is not bound to the current artifact",
+                )
+            expected_eid = _evidence_id(
+                check_id=check_id,
+                mode=mode,
+                artifact_id=artifact_id,
+                hashes=hashes,
+                passed=True,
+            )
+            if result.get("evidence_id") != expected_eid:
+                raise DeclarativeCheckError(
+                    "CHECK_EVIDENCE_INVALID",
+                    f"Check {check_id!r} evidence_id does not match its artifact version",
+                )
+            if out_dir is None:
+                raise DeclarativeCheckError("CHECK_EVIDENCE_INVALID", f"Check {check_id!r} has no out_dir")
+            for ref, expected_hash in hashes.items():
+                path = _resolve_artifact_path(str(ref), out_dir=out_dir, upstream_out_dirs=upstream)
+                actual = sha256_file(path)
+                if actual != expected_hash:
+                    raise DeclarativeCheckError(
+                        "CHECK_EVIDENCE_STALE",
+                        f"Check {check_id!r} evidence hash for {ref!r} does not match the current artifact",
+                    )
+            executed.append(check_id)
+            evidence_ids.append(str(result["evidence_id"]))
+    duplicates = sorted({item for item in executed if executed.count(item) > 1})
+    if duplicates or len(evidence_ids) != len(set(evidence_ids)):
+        raise DeclarativeCheckError(
+            "CHECK_EVIDENCE_DUPLICATE",
+            f"mode={mode}: each required check needs one evidence record; duplicate checks={duplicates}",
+        )
+    if set(executed) != set(expected) or len(executed) != len(expected):
+        missing = sorted(set(expected) - set(executed))
+        extra = sorted(set(executed) - set(expected))
+        raise DeclarativeCheckError(
+            "CHECK_COVERAGE_GAP",
+            f"mode={mode}: expected checks {sorted(expected)} but executed {executed}; "
+            f"missing={missing} extra={extra}. A renamed or split task that leaves "
+            "declarative_checks.stage on the old task name is not a pass.",
+        )
+    return {
+        "closed": True,
+        "mode": mode,
+        "expected": sorted(expected),
+        "executed": list(executed),
+        "evidence_ids": list(evidence_ids),
+    }
