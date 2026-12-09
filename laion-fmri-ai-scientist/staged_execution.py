@@ -41,6 +41,8 @@ from stage_review import (
     review_promote_and_freeze,
     resume_staged_transactions,
 )
+from capability_catalog import render_capability_hint_for_worker
+from declarative_checks import validate_declarative_checks_spec
 from stage_validation import get_intermediate_stage_info
 from task_memory import (
     record_check_outcome,
@@ -80,37 +82,14 @@ def _extract_error_locations(*texts: object, limit: int = 6) -> list[dict[str, A
     return locations
 
 
-def _build_primitive_schema_hint(run_root: Path, plan: Mapping[str, Any]) -> str:
-    """Summarize locked primitives return contracts and discovered table columns for Turn 1."""
-    lines = [
-        "Verified `/support/primitives.py` return schemas (do NOT guess alternative field names):",
-        "- `load_metadata()` -> `{'path': str, 'n': int, 'image_name': ndarray(str), 'dataset': ndarray(str), 'participant': ndarray(str), 'unique_or_shared': ndarray(str), 'n_reps': ndarray(str), 'index': dict}`.",
-        "- `load_responses(subject, roi, protocol='main')` -> `{'y': float64(N,), 'image_id': str(N,), 'session': str(N,), 'run': str(N,), 'beta_index': ndarray, 'meta': {'subject', 'roi', 'protocol', 'target_key', 'n_support', 'n_trials', 'normalization', 'normalization_pool'}}` (`meta['normalization_pool']` is a protocol-level string label; no per-trial mask).",
-        "- `load_noise_ceiling(roi=None)` -> `{'path': str, 'units': 'correlation', 'rows': [{'roi': str, 'across_subject_nc_mean': float, ...}]}`.",
-        "- `load_nc_values(subject, roi, protocol='main')` -> `{'nc_all': float64, 'support_index': int64, 'nc_support': float64, 'n_support': int, 'n_mask': int, 'nc_threshold': float, 'units': 'percent_variance'}`.",
-        "- Use `probe_input_schema(path)` on authorized `/inputs/<asset>/...` or `/stages/<dep_id>/...` JSON/CSV/NPZ artifacts whenever you need exact keys, columns, or array shapes/dtypes without reading full files.",
-    ]
-    rc_path = Path(run_root) / "repo_contract.locked.json"
-    if rc_path.is_file() and not rc_path.is_symlink():
-        try:
-            rc = read_json(rc_path)
-            laion_tables = ((rc.get("assets") or {}).get("laion") or {}).get("tables") or {}
-            meta_tbl = laion_tables.get("stimuli/task-images_metadata.csv")
-            if isinstance(meta_tbl, Mapping):
-                n_reps_schema = (meta_tbl.get("schema") or {}).get("n_reps") or {}
-                vals = list((n_reps_schema.get("value_counts") or {}).keys())
-                if vals:
-                    lines.append(
-                        f"- Locked metadata table `n_reps` values are encoded strings {vals} (parse with digits/str, never direct float cast)."
-                    )
-            nc_tbl = laion_tables.get("noise_ceiling/noise_ceiling_summary.csv")
-            if isinstance(nc_tbl, Mapping):
-                cols = list((nc_tbl.get("schema") or {}).keys())
-                if cols:
-                    lines.append(f"- Locked `noise_ceiling_summary.csv` columns: {cols}.")
-        except (ValueError, OSError):
-            pass
-    return "\n".join(lines)
+def _build_primitive_schema_hint(
+    run_root: Path,
+    plan: Mapping[str, Any],
+    *,
+    assets: Mapping[str, Path | str] | None = None,
+) -> str:
+    """Summarize active dataset adapter schemas, primitives helpers, and capabilities for Turn 1."""
+    return render_capability_hint_for_worker(run_root, plan, assets=assets)
 
 REPORT_BLOCKER_SCHEMA = {
     "type": "function",
@@ -406,7 +385,17 @@ def implement_task(
             "and strictly grounded in verified schemas (avoid speculative fallback parsers), or call `report_blocker` if a module split is required. "
         )
     )
-    schema_hint = _build_primitive_schema_hint(run.root, plan)
+    schema_hint = _build_primitive_schema_hint(run.root, plan, assets=getattr(run, "assets", None))
+    decl_specs = [
+        {"id": s["id"], "rule": s["rule"], "modes": s["modes"]}
+        for s in validate_declarative_checks_spec(plan)
+        if s["stage"] == tid or (s["stage"] is None and not is_intermediate)
+    ]
+    decl_note = (
+        f"\nHost-enforced declarative_checks for this stage: {json.dumps(decl_specs, ensure_ascii=False)}"
+        if decl_specs
+        else ""
+    )
     instruction = (
         "You are the coding agent for this stage; the coordinator/reviewer will inspect your patch after you submit. "
         + staging_start_note
@@ -419,6 +408,7 @@ def implement_task(
         + blocker_note
         + "\n"
         + stage_contract_note
+        + decl_note
         + "\n"
         + schema_hint
         + "\nOwned files: " + json.dumps(norm_task["owned_files"], ensure_ascii=False)

@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from beads_host import BEADS_DB_FILENAME, BEADS_DIRNAME, COMPLETED_STATUSES, HostBeadsStore, open_host_beads
+from capability_catalog import describe_dataset
+from declarative_checks import validate_declarative_checks_spec
 from prompt_assembler import validate_assembler_slice_specs
 from repo_contract import (
     atomic_json,
@@ -1319,6 +1321,23 @@ class HostExecutionEngine:
                 allowed_actions.append("inspect_stage_artifact")
             allowed_actions.append("compact_history")
 
+        ds_cap = describe_dataset(self.run.root, assets=getattr(self.run, "assets", None), plan=self.plan)
+        decl_specs = validate_declarative_checks_spec(self.plan) if self.plan.get("declarative_checks") else []
+        dataset_capabilities = {
+            "modalities": ds_cap["modalities"],
+            "datasets": {
+                k: {
+                    "adapter": v.get("adapter"),
+                    "modality": v.get("modality"),
+                    "tables": sorted((v.get("tables") or {}).keys())[:12],
+                    "arrays": sorted((v.get("arrays") or {}).keys())[:12],
+                    "units": v.get("units"),
+                }
+                for k, v in (ds_cap.get("datasets") or {}).items()
+            },
+            "declarative_checks": [{"id": s["id"], "rule": s["rule"], "stage": s["stage"]} for s in decl_specs],
+        }
+
         snap = {
             "locked_plan_summary": {
                 "response_source": self.plan.get("response_source", "measured"),
@@ -1337,7 +1356,9 @@ class HostExecutionEngine:
                 "statistics": self.plan.get("statistics", []),
                 "require_figures": self.plan.get("require_figures", False),
                 "data_access": self.plan.get("data_access", {}),
+                "declarative_checks_count": len(decl_specs),
             },
+            "dataset_capabilities": dataset_capabilities,
             "environment": self.run.environment_note(self.plan),
             "beads_dag": dag_view,
             "complexity_alerts": complexity_alerts,
@@ -1393,6 +1414,8 @@ class HostExecutionEngine:
                 raise ValueError("tasks must be a non-empty list")
             normalized = [_normalize_single_stage_task(t, self.plan, run_root=self.run.root) for t in raw_tasks]
             _finalize_omitted_final_checks(normalized, self.plan)
+            if self.plan.get("declarative_checks"):
+                validate_declarative_checks_spec(self.plan)
             coverage = validate_pipeline_dag_topology(self.plan, normalized)
             self.store.import_initial_code_plan(self.plan, {"tasks": normalized})
             self._emit_milestone(

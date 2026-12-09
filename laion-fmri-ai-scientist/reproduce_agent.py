@@ -22,6 +22,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Mapping
 
 from stage_validation import FitStageFailure, StageExecutionFailure
 from llm import LLMClient, LLMContextLimit, LLMError
@@ -1048,9 +1049,9 @@ class Reproduction:
             **({"staged_coder": self.staged_coder, "staged_scheduler": self.staged_scheduler}
                if self.execution_mode == "staged" else {}),
             "stage_modules": {name: sha256_file(ROOT / name) for name in (
-                "host_execution.py", "kimi_coordinator.py", "staged_execution.py", "stage_review.py",
-                "stage_validation.py", "task_memory.py", "task_staging.py", "beads_host.py",
-                "prompt_assembler.py", "repo_contract.py",
+                "capability_catalog.py", "declarative_checks.py", "host_execution.py", "kimi_coordinator.py",
+                "staged_execution.py", "stage_review.py", "stage_validation.py", "task_memory.py",
+                "task_staging.py", "beads_host.py", "prompt_assembler.py", "repo_contract.py",
             )},
             "runner": sha256_file(Path(__file__).resolve()),
             "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),
@@ -1418,13 +1419,76 @@ class Reproduction:
             raise ValueError("Cycle detected among intermediate artifact stages in Beads")
         return ordered, final_task
 
+    def _attach_final_declarative_evidence(
+        self,
+        final_res: dict,
+        *,
+        code: Path,
+        output: Path,
+        ev_mode: str,
+        final_id: str,
+        upstream_outs: Mapping[str, Path] | None = None,
+        stage_decl_reports: Mapping[str, dict] | None = None,
+    ) -> None:
+        if final_res.get("exit_code") != 0:
+            return
+        plan_path = self.root / "plan.locked.json"
+        if not plan_path.is_file():
+            return
+        locked_plan = read_json(plan_path) or {}
+        if not locked_plan.get("declarative_checks"):
+            return
+        from declarative_checks import DeclarativeCheckError, assert_declarative_checks_pass
+
+        try:
+            final_decl = assert_declarative_checks_pass(
+                locked_plan,
+                task_id=final_id,
+                out_dir=output,
+                mode=ev_mode,
+                upstream_out_dirs=upstream_outs,
+                is_final=True,
+            )
+        except DeclarativeCheckError as exc:
+            raise StageExecutionFailure(
+                f"Final stage {final_id!r} declarative check validation failed: {exc}",
+                task_id=final_id,
+            ) from exc
+        all_tasks = dict(stage_decl_reports or {})
+        all_tasks[final_id] = final_decl
+        decl_ev = {
+            "version": 1,
+            "mode": ev_mode,
+            "final_task_id": final_id,
+            "passed": all(r.get("passed", True) for r in all_tasks.values()),
+            "tasks": all_tasks,
+        }
+        ev_dir = self.work / "evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        code_short = canonical_sha256(file_map(code))[:16]
+        ev_path = ev_dir / f"{ev_mode}-{code_short}-{uuid.uuid4().hex[:8]}.declarative_checks.json"
+        atomic_json(ev_path, decl_ev)
+        final_res["declarative_checks_evidence"] = decl_ev
+        final_res["declarative_checks_evidence_path"] = ev_path.resolve().relative_to(self.root.resolve()).as_posix()
+        final_res["declarative_checks_evidence_sha256"] = sha256_file(ev_path)
+
     def run_pipeline(self, code: Path, output: Path, shards: Path, mode: str, *, clean=False) -> dict:
         """Run upstream artifact stages in topological isolation and expose verified outputs read-only."""
+        ev_mode = "clean_verify" if clean else mode
         dag = self._beads_pipeline_stages()
         if dag is not None:
             inter_stages, final_task = dag
             if not inter_stages:
-                return self.run_container(code, output, shards, mode, read_only=True)
+                res_single = self.run_container(code, output, shards, mode, read_only=True)
+                self._attach_final_declarative_evidence(
+                    res_single,
+                    code=code,
+                    output=output,
+                    ev_mode=ev_mode,
+                    final_id=final_task["id"] if final_task is not None else "final_pipeline",
+                )
+                return res_single
+            from declarative_checks import DeclarativeCheckError, assert_declarative_checks_pass
             from stage_validation import (
                 GuardValidationError,
                 _resolve_check_scope_files,
@@ -1454,6 +1518,7 @@ class Reproduction:
             stage_out_map: dict[str, Path] = {}
             stage_files_map: dict[str, dict] = {}
             stage_evidence_map: dict[str, dict] = {}
+            stage_decl_reports: dict[str, dict] = {}
             for stage in inter_stages:
                 tid = stage["task_id"]
                 stage_dir = code / stage["stage_dir"]
@@ -1519,7 +1584,18 @@ class Reproduction:
                             intermediate_stage=not stage["legacy_fit"],
                         )
                         stage_res = None
-                except (GuardValidationError, ValueError, OSError) as exc:
+                    if not stage["legacy_fit"] and locked_plan.get("declarative_checks"):
+                        stage_decl = assert_declarative_checks_pass(
+                            locked_plan,
+                            task_id=tid,
+                            out_dir=stage_out,
+                            mode=ev_mode,
+                            upstream_out_dirs=upstream_outs,
+                            is_final=False,
+                        )
+                        if stage_decl.get("checked_count"):
+                            stage_decl_reports[tid] = stage_decl
+                except (GuardValidationError, DeclarativeCheckError, ValueError, OSError) as exc:
                     raise StageExecutionFailure(
                         f"Stage {tid!r} artifact validation failed: {exc}",
                         task_id=tid,
@@ -1629,6 +1705,15 @@ class Reproduction:
                 final_res["dag_check_evidence"] = dag_ev
                 final_res["dag_check_evidence_path"] = ev_path.resolve().relative_to(self.root.resolve()).as_posix()
                 final_res["dag_check_evidence_sha256"] = sha256_file(ev_path)
+            self._attach_final_declarative_evidence(
+                final_res,
+                code=code,
+                output=output,
+                ev_mode=ev_mode,
+                final_id=final_task["id"] if final_task is not None else "final_pipeline",
+                upstream_outs=final_upstream,
+                stage_decl_reports=stage_decl_reports,
+            )
             return final_res
 
         fit = code / "fit"
@@ -1956,6 +2041,9 @@ class Reproduction:
                 if result.get("dag_check_evidence_path"):
                     done_payload["dag_check_evidence_path"] = result["dag_check_evidence_path"]
                     done_payload["dag_check_evidence_sha256"] = result.get("dag_check_evidence_sha256")
+                if result.get("declarative_checks_evidence_path"):
+                    done_payload["declarative_checks_evidence_path"] = result["declarative_checks_evidence_path"]
+                    done_payload["declarative_checks_evidence_sha256"] = result.get("declarative_checks_evidence_sha256")
                 atomic_json(self.root / "execution.done.json", done_payload)
         else:
             self.retry_count += 1
@@ -2170,6 +2258,10 @@ class Reproduction:
                     "dag_check_evidence_path": result["dag_check_evidence_path"],
                     "dag_check_evidence_sha256": result.get("dag_check_evidence_sha256"),
                 } if result.get("dag_check_evidence_path") else {}),
+                **({
+                    "declarative_checks_evidence_path": result["declarative_checks_evidence_path"],
+                    "declarative_checks_evidence_sha256": result.get("declarative_checks_evidence_sha256"),
+                } if result.get("declarative_checks_evidence_path") else {}),
             }
             atomic_json(record, verification)
         out = relative_file(self.root, verification["directory"])
@@ -2253,6 +2345,12 @@ class Reproduction:
             "plan": plan, "design_resolution": preflight["tests"], "rows": rows,
             "guards": verified_clean_guards, "frozen_source": code_for_review,
         }
+        decl_rel = verification.get("declarative_checks_evidence_path")
+        if isinstance(decl_rel, str) and decl_rel:
+            decl_path = relative_file(self.root, decl_rel)
+            if sha256_file(decl_path) != verification.get("declarative_checks_evidence_sha256"):
+                raise ValueError("Saved clean_verify declarative_checks_evidence hash mismatch")
+            evidence_payload["declarative_checks"] = read_json(decl_path)
         if omitted_frozen_sources:
             evidence_payload["omitted_frozen_sources"] = omitted_frozen_sources
         review_evidence = json.dumps(evidence_payload, ensure_ascii=False)

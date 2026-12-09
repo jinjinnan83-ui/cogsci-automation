@@ -1724,6 +1724,32 @@ def evaluate_ready_for_full(
                     "awaiting T04-C DeepSeek independent review confirmation (Δ7)"
                 )
 
+    decl_report: dict | None = None
+    if plan.get("declarative_checks"):
+        from declarative_checks import DeclarativeCheckError, evaluate_declarative_checks
+
+        eff_tid = task_id or (assignments["final_task_id"] if assignments is not None else "final_pipeline")
+        is_final_eval = (
+            get_intermediate_stage_info(Path(run_root), eff_tid) is None
+            if (run_root is not None and eff_tid)
+            else True
+        )
+        up_dirs = _resolve_upstream_out_dirs_for_declarative(run_root, eff_tid)
+        try:
+            decl_report = evaluate_declarative_checks(
+                plan,
+                task_id=eff_tid,
+                out_dir=out_dir,
+                mode="check",
+                upstream_out_dirs=up_dirs,
+                is_final=is_final_eval,
+            )
+            for item in decl_report.get("results") or []:
+                if not item.get("passed"):
+                    blocking.append(f"[DECLARATIVE_CHECK_FAILED] {item['id']} ({item['rule']}): {item['message']}")
+        except DeclarativeCheckError as exc:
+            blocking.append(f"[{exc.error_code}] {exc}")
+
     aggregated_checks = (
         sorted(dag_check_evidence["checks"].keys())
         if dag_check_evidence is not None
@@ -1749,7 +1775,30 @@ def evaluate_ready_for_full(
         "not_testable_audit": nt_audit,
         "analysis_checks_recorded": aggregated_checks,
         **({"dag_check_evidence": sanitized_dag_evidence} if sanitized_dag_evidence is not None else {}),
+        **({"declarative_checks": decl_report} if decl_report is not None else {}),
     }
+
+
+def _resolve_upstream_out_dirs_for_declarative(run_root: Path | None, task_id: str | None) -> dict[str, Path]:
+    if run_root is None or not task_id:
+        return {}
+    resolved_root = Path(run_root).resolve()
+    issues = _load_active_beads_issues(resolved_root)
+    target = next((it for it in issues if it.get("id") == task_id), None)
+    deps = list((target or {}).get("depends_on") or [])
+    if not deps:
+        return {}
+    try:
+        from host_execution import resolve_frozen_stage_manifest
+
+        manifest = resolve_frozen_stage_manifest(resolved_root, deps)
+        return {
+            str(dep_id): Path(str(entry["out_dir"])).resolve()
+            for dep_id, entry in manifest.items()
+            if isinstance(entry, Mapping) and entry.get("out_dir")
+        }
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 class FitStageFailure(ValueError):
@@ -2757,6 +2806,23 @@ def validate_and_test_staged_tree(
             "; ".join(smoke_nt["issues"]),
         )
 
+    decl_stage_report: dict | None = None
+    if plan.get("declarative_checks"):
+        from declarative_checks import DeclarativeCheckError, assert_declarative_checks_pass
+
+        up_dirs = _resolve_upstream_out_dirs_for_declarative(run_root, task_id)
+        try:
+            decl_stage_report = assert_declarative_checks_pass(
+                plan,
+                task_id=task_id,
+                out_dir=out_dir,
+                mode="check",
+                upstream_out_dirs=up_dirs,
+                is_final=(stage_info is None),
+            )
+        except DeclarativeCheckError as exc:
+            raise GuardValidationError(exc.error_code, str(exc)) from exc
+
     # 4) Evaluate `ReadyForFull` explicitly so `run_check(full=False)` is NEVER conflated with full readiness.
     ready_info = evaluate_ready_for_full(
         code_dir=staging_dir,
@@ -2819,6 +2885,7 @@ def validate_and_test_staged_tree(
             "claims_seen": sorted({r["claim_id"] for r in smoke_rows}),
         },
         "ready_for_full": ready_info,
+        **({"declarative_checks_verification": decl_stage_report} if decl_stage_report is not None else {}),
         **({
             "dag_check_evidence_artifact": dag_evidence_artifact,
             "dag_check_evidence_sha256": dag_evidence_sha256,

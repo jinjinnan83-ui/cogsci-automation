@@ -48,8 +48,8 @@ Architecture & Hard Boundaries:
      * Refine the brief and re-dispatch via `dispatch_coder` (resuming its staging draft).
    - Once ALL active Beads tasks are `frozen`, call `run_full_pipeline`. If a specific stage fails in full mode, `invalidate_task` that stage, fix or split it, re-freeze downstream tasks, and re-run `run_full_pipeline`.
    - Once `run_full_pipeline` succeeds (`execution_done_current=true`), immediately call `finish_execution`.
-4. Context Governance:
-   - Your authoritative memory is the live External State Anchor (Beads DAG, persistent attempt state, `allowed_actions`, frozen artifact inventory, and `coordinator_ledger`) regenerated every turn.
+4. Context Governance & Dataset Capabilities:
+   - Your authoritative memory is the live External State Anchor (`dataset_capabilities` reporting active modality/adapters and host-enforced `declarative_checks`, Beads DAG, persistent attempt state, `complexity_alerts`, `allowed_actions`, frozen artifact inventory, and `coordinator_ledger`) regenerated every turn.
    - Completed milestones are automatically archived; call `compact_history` anytime you want to record a concise strategic note and fold old turns.
 """
 
