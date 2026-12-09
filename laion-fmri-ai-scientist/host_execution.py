@@ -39,6 +39,18 @@ from stage_validation import (
     compute_task_contract_slices_hash,
     get_intermediate_stage_info,
 )
+from task_memory import (
+    _task_memory_path,
+    apply_split_inheritance_to_children,
+    evaluate_task_complexity,
+    has_pending_inherited_draft,
+    load_task_memory,
+    materialize_inherited_draft_for_task,
+    prepare_split_inheritance_plan,
+    record_review_outcome,
+    render_task_memory_for_worker,
+    summarize_task_memory_for_coordinator,
+)
 from task_staging import (
     ExecutorToolGateway,
     LeaseViolationError,
@@ -876,6 +888,9 @@ def build_attempt_resume_context(lease: TaskLease, attempt: Mapping[str, Any]) -
             summary = str(last_review.get("summary") or "").strip()
             if summary:
                 lines.append("  Summary: " + summary[:2400])
+    mem_block = render_task_memory_for_worker(lease.run_root, lease.task_id, lease=lease)
+    if mem_block:
+        lines.append(mem_block)
     return "\n".join(lines)
 
 
@@ -1223,20 +1238,41 @@ class HostExecutionEngine:
 
         dag_view: list[dict[str, Any]] = []
         submittable_ids: list[str] = []
+        complexity_alerts: list[dict[str, Any]] = []
         for issue in issues:
             tid = issue["id"]
             meta = issue.get("metadata") or {}
             att = attempts.get(tid)
             att_view = None
+            att_status = None
             if isinstance(att, dict):
-                if tid in ready_set and att.get("status") == "CHECKED":
+                att_status = att.get("status")
+                if tid in ready_set and att_status == "CHECKED":
                     submittable_ids.append(tid)
                 att_view = {
                     "lease_id": att.get("lease_id"),
-                    "status": att.get("status"),
+                    "status": att_status,
                     "last_check": att.get("last_check"),
                     "last_review": att.get("last_review"),
                 }
+            mem_file = _task_memory_path(self.run.root, tid)
+            mem_doc = load_task_memory(self.run.root, tid) if (mem_file.is_file() or mem_file.is_symlink()) else {}
+            mem_summary = summarize_task_memory_for_coordinator(self.run.root, tid) if mem_doc else None
+            complexity = evaluate_task_complexity(
+                mem_doc,
+                task_status=issue["status"],
+                attempt_status=att_status,
+                global_worker_turns_total=worker_total,
+            )
+            if complexity["reevaluation_required"]:
+                complexity_alerts.append({
+                    "task_id": tid,
+                    "status": issue["status"],
+                    "attempt_status": att_status,
+                    "triggers": complexity["triggers"],
+                    "recommended_actions": complexity["recommended_actions"],
+                    "advisory_message": complexity["advisory_message"],
+                })
             dag_view.append({
                 "id": tid,
                 "kind": meta.get("kind") or ("final_pipeline" if meta.get("claims") else "artifact_stage"),
@@ -1248,6 +1284,8 @@ class HostExecutionEngine:
                 "owned_files": list(meta.get("owned_files") or []),
                 "attempt": att_view,
                 "frozen_artifacts": frozen_inv.get(tid),
+                "memory_summary": mem_summary,
+                "complexity": complexity,
             })
 
         allowed_actions: list[str] = []
@@ -1277,7 +1315,7 @@ class HostExecutionEngine:
             else ""
         )
         if not terminal:
-            if frozen_inv or any(i["status"] == "frozen" for i in issues):
+            if frozen_inv or any(i["status"] == "frozen" for i in issues) or bool(attempts):
                 allowed_actions.append("inspect_stage_artifact")
             allowed_actions.append("compact_history")
 
@@ -1302,6 +1340,7 @@ class HostExecutionEngine:
             },
             "environment": self.run.environment_note(self.plan),
             "beads_dag": dag_view,
+            "complexity_alerts": complexity_alerts,
             "ready_task_ids": ready_ids,
             "submittable_task_ids": sorted(submittable_ids),
             "active_draft_task_ids": active_draft_ids,
@@ -1398,6 +1437,18 @@ class HostExecutionEngine:
             resume_lease: TaskLease | None = None
             resume_context = ""
             att = (host_state.get("attempts") or {}).get(tid)
+            if not (isinstance(att, dict) and att.get("lease_id")) and has_pending_inherited_draft(self.run.root, tid):
+                mat_lease = materialize_inherited_draft_for_task(
+                    self.run.root,
+                    self.store,
+                    tid,
+                    plan=self.plan,
+                    match_window_lines=STAGED_MATCH_WINDOW_LINES,
+                )
+                if mat_lease is not None:
+                    with _serial_lock(self.run.root):
+                        host_state = reconcile_host_state_unlocked(self.run.root, self.store)["state"]
+                    att = (host_state.get("attempts") or {}).get(tid)
             if isinstance(att, dict) and att.get("lease_id"):
                 try:
                     resume_lease = load_task_lease(self.run.root, str(att["lease_id"]), actor="host")
@@ -1406,6 +1457,8 @@ class HostExecutionEngine:
                     clear_task_attempts(self.run.root, [tid], mark_leases_stale=True, stale_reason="invalid_resume")
                     resume_lease = None
                     resume_context = ""
+            if resume_lease is None:
+                resume_context = render_task_memory_for_worker(self.run.root, tid)
 
             impl_fn = self._implement_task_fn
             if impl_fn is None:
@@ -1529,6 +1582,8 @@ class HostExecutionEngine:
                 return {"ok": False, "task_id": tid, "lease_id": lease.lease_id, **sub_res}
 
             promo_res = promote(self.run, self.store, lease.lease_id)
+            review_summary = normalize_review_outcome(promo_res)
+            record_review_outcome(self.run.root, tid, review_summary)
             if promo_res.get("status") == "promoted_frozen":
                 clear_task_attempts(self.run.root, [tid], expected_lease_id=lease.lease_id)
                 report_path = self.run.work / "leases" / f"{lease.lease_id}.test_report.json"
@@ -1560,7 +1615,7 @@ class HostExecutionEngine:
                     "artifact_previews": previews,
                 }
 
-            review_summary = normalize_review_outcome(promo_res)
+            review_summary_already = review_summary  # normalized above
             with _serial_lock(self.run.root):
                 post_state, _ = _load_or_migrate_host_state_unlocked(self.run.root)
                 post_att = (post_state.get("attempts") or {}).get(tid)
@@ -1573,7 +1628,7 @@ class HostExecutionEngine:
                     demote_attempt_to_draft_unlocked(
                         self.run.root,
                         lease,
-                        last_review=review_summary,
+                        last_review=review_summary_already,
                         clear_check_binding=True,
                         only_if_same_lease=True,
                     )
@@ -1640,6 +1695,24 @@ class HostExecutionEngine:
             _finalize_omitted_final_checks(candidate_active, self.plan)
             validate_pipeline_dag_topology(self.plan, candidate_active)
 
+            parent_lease: TaskLease | None = None
+            parent_att = (host_state.get("attempts") or {}).get(parent_id)
+            if isinstance(parent_att, dict) and parent_att.get("lease_id"):
+                try:
+                    loaded_pl = load_task_lease(self.run.root, str(parent_att["lease_id"]), actor="host")
+                    if loaded_pl.task_id == parent_id:
+                        parent_lease = loaded_pl
+                except (LeaseViolationError, FileNotFoundError, ValueError, OSError):
+                    parent_lease = None
+            inheritance_plan = prepare_split_inheritance_plan(
+                self.run.root,
+                parent_task_id=parent_id,
+                parent_owned_files=parent_owned,
+                parent_lease=parent_lease,
+                subtasks=normalized_subs,
+                raw_subtasks=raw_subs,
+            )
+
             split_res = self.store.split_task(
                 self.plan,
                 parent_id,
@@ -1661,6 +1734,14 @@ class HostExecutionEngine:
             }
             fallback_cleaned = _cleanup_unfrozen_parent_files(self.run, parent_owned, remaining_owned)
             cleaned_files = sorted(set(split_res.get("cleaned_unfrozen_files") or []) | set(fallback_cleaned))
+            inh_result = apply_split_inheritance_to_children(
+                self.run.root,
+                self.store,
+                inheritance_plan=inheritance_plan,
+                subtasks=normalized_subs,
+                plan=self.plan,
+                match_window_lines=STAGED_MATCH_WINDOW_LINES,
+            )
             self.done_path.unlink(missing_ok=True)
             self._emit_milestone(
                 "task_split",
@@ -1670,9 +1751,10 @@ class HostExecutionEngine:
                     "handoff_task_ids": split_res["handoff_task_ids"],
                     "reason": reason[:300],
                     "cleaned_files": cleaned_files,
+                    "inherited_drafts": inh_result,
                 },
             )
-            return {**split_res, "cleaned_unfrozen_files": cleaned_files}
+            return {**split_res, "cleaned_unfrozen_files": cleaned_files, "inherited_drafts": inh_result}
 
         if command == "invalidate_task":
             if command not in allowed:

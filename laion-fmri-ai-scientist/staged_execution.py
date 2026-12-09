@@ -42,10 +42,20 @@ from stage_review import (
     resume_staged_transactions,
 )
 from stage_validation import get_intermediate_stage_info
+from task_memory import (
+    record_check_outcome,
+    record_dispatch_start,
+    record_review_outcome,
+    record_verified_probe_fact,
+    record_worker_turn_telemetry,
+    sync_task_memory_authoritative_unlocked,
+    update_task_memory_advisory,
+)
 from task_staging import TaskLease, prepare_scheduled_task_session
 
 
 _READ_ONLY_TOOLS = frozenset({"read_file", "search_code", "probe_input_schema"})
+_NON_PROGRESS_TOOLS = _READ_ONLY_TOOLS | {"update_task_memory"}
 _MAX_READONLY_STREAK = 4
 _TRACEBACK_LOC_RE = re.compile(r'File "([^"]+)", line (\d+)(?:, in ([^\n]+))?')
 
@@ -127,6 +137,27 @@ REPORT_BLOCKER_SCHEMA = {
                 "suggestion": {"type": "string"},
             },
             "required": ["blocker_type", "reason"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+UPDATE_TASK_MEMORY_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "update_task_memory",
+        "description": (
+            "Record brief advisory progress notes (`completed`, `pending`, `next_action`, `notes`) in persistent "
+            "task memory for future resume dispatches. Advisory only: never accepted as verified facts or checks."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "completed": {"type": "array", "items": {"type": "string"}},
+                "pending": {"type": "array", "items": {"type": "string"}},
+                "next_action": {"type": "string"},
+                "notes": {"type": "array", "items": {"type": "string"}},
+            },
             "additionalProperties": False,
         },
     },
@@ -347,6 +378,7 @@ def implement_task(
             "Exercise all locked `plan.statistics` primitives (including `paired_inference` for `exact_sign_flip`) in BOTH `check` and `full`."
         )
     blocker_note = (
+        "Use `update_task_memory` sparingly to save advisory `pending`/`next_action` notes across dispatches. "
         "If this stage is too complex for one clean patch, an upstream stage output is missing a required field, "
         "or you hit an unresolvable blocker, call `report_blocker` immediately so the Coordinator can split or repair upstream."
         if allow_report_blocker
@@ -444,8 +476,10 @@ def implement_task(
             clear_check_binding=True,
             only_if_same_lease=True,
         )
+        sync_task_memory_authoritative_unlocked(run.root, norm_task, lease=lease_obj)
 
     def _on_check_completed(lease_obj: TaskLease, check_res: dict) -> None:
+        record_check_outcome(run.root, lease_obj.task_id, check_res)
         if check_res.get("stage_status") == "CHECK_PASSED":
             record_attempt_checked(run.root, lease_obj, check_res)
         else:
@@ -455,6 +489,18 @@ def implement_task(
                 last_check=_compact_check(check_res),
                 clear_check_binding=True,
                 only_if_same_lease=True,
+            )
+
+    def _on_probe_completed(lease_obj: TaskLease, norm_label: str, target: Path, probe_out: dict) -> None:
+        fhash = str(probe_out.get("file_hash") or "")
+        if fhash:
+            record_verified_probe_fact(
+                run.root,
+                lease_obj.task_id,
+                probe_path=norm_label,
+                file_sha256=fhash,
+                probe_result=probe_out,
+                host_file_path=target,
             )
 
     session = prepare_scheduled_task_session(
@@ -473,14 +519,17 @@ def implement_task(
         frozen_stage_manifest=frozen_manifest,
         on_staging_mutated=_on_staging_mutated,
         on_check_completed=_on_check_completed,
+        on_probe_completed=_on_probe_completed,
         include_probe_tool=True,
     )
     gw_box["gw"] = session["gateway"]
     active_attempt = register_active_attempt(run.root, session["lease"], preserve_checked_if_same_lease=True)
+    record_dispatch_start(run.root, norm_task, session["lease"])
     prefix = session["prompt"]["messages"]
     tools = list(session["tools"])
     if allow_report_blocker:
         tools.append(REPORT_BLOCKER_SCHEMA)
+        tools.append(UPDATE_TASK_MEMORY_SCHEMA)
 
     turns: list[dict] = []
     lease = session["lease"].lease_id
@@ -585,10 +634,12 @@ def implement_task(
             for call in calls
             if isinstance(call, dict) and isinstance(call.get("function"), dict)
         ]
-        if turn_tool_names and all(name in _READ_ONLY_TOOLS for name in turn_tool_names):
+        is_readonly_turn = bool(turn_tool_names) and all(name in _NON_PROGRESS_TOOLS for name in turn_tool_names)
+        if is_readonly_turn:
             readonly_streak += 1
         else:
             readonly_streak = 0
+        turn_telemetry_recorded = False
 
         for call in calls:
             name = call["function"]["name"]
@@ -602,15 +653,24 @@ def implement_task(
                     results.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(ack)})
                     atomic_json(dispatch_log, turns)
                     atomic_json(log, prior_turns + turns)
+                    if not turn_telemetry_recorded:
+                        record_worker_turn_telemetry(run.root, tid, is_readonly=False, lease=session["lease"])
+                        turn_telemetry_recorded = True
                     return _finish_unfrozen("blocked", blocker=parsed_args)
-                result = session["gateway"].dispatch(name, parsed_args)
+                if allow_report_blocker and name == "update_task_memory":
+                    result = update_task_memory_advisory(run.root, tid, parsed_args)
+                else:
+                    result = session["gateway"].dispatch(name, parsed_args)
                 if name == "stage_run_check" or (
                     name == "submit_stage_patch" and result.get("stage_status") != "VALIDATED_AWAITING_REVIEW"
                 ):
                     last_check = _compact_check(result)
+                    if name == "submit_stage_patch":
+                        record_check_outcome(run.root, tid, result)
                 if result.get("stage_status") == "VALIDATED_AWAITING_REVIEW":
                     result = promote(run, store, lease)
                     last_review = normalize_review_outcome(result)
+                    record_review_outcome(run.root, tid, last_review)
                     if result.get("status") != "promoted_frozen":
                         demote_attempt_to_draft(
                             run.root,
@@ -625,6 +685,9 @@ def implement_task(
             atomic_json(dispatch_log, turns)
             atomic_json(log, prior_turns + turns)
             if result.get("status") == "promoted_frozen":
+                if not turn_telemetry_recorded:
+                    record_worker_turn_telemetry(run.root, tid, is_readonly=is_readonly_turn, lease=session["lease"])
+                    turn_telemetry_recorded = True
                 clear_task_attempts(run.root, [tid], expected_lease_id=lease)
                 report_path = run.work / "leases" / f"{lease}.test_report.json"
                 out_artifacts: dict[str, str] = {}
@@ -644,6 +707,8 @@ def implement_task(
                     "out_artifacts": sorted(out_artifacts.keys()),
                     "artifact_previews": previews,
                 }
+        if not turn_telemetry_recorded:
+            record_worker_turn_telemetry(run.root, tid, is_readonly=is_readonly_turn, lease=session["lease"])
 
     if raise_on_failure:
         raise RuntimeError(f"Task {tid} exhausted its execution turn budget")

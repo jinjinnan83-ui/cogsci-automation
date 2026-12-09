@@ -40,9 +40,10 @@ Architecture & Hard Boundaries:
    - DeepSeek coding workers are ephemeral conversations operating on a Host-persisted staging attempt (`DRAFT` or `CHECKED`) bound to a `TaskLease`. When a task is paused mid-work and re-dispatched, the Host resumes the SAME staging draft automatically and gives the worker the Host-computed turn slice (`worker_turns_per_dispatch`).
    - Scheduling priority: submit `CHECKED` tasks (`submittable_task_ids`) first; if an unblocked task already has an active `DRAFT` attempt (`active_draft_task_ids`), finish or freeze it (or split it if `blocked`) before switching to another root task so freezing never invalidates an in-flight draft's `base_tree_hash`.
    - You can read bounded slices of frozen code (`scope="candidate"`), frozen stage check outputs (`scope="stage_output"`), or an active staging draft (`scope="staging"`, requires `task_id`) via `inspect_stage_artifact` to diagnose blocked/paused work. Workers can inspect input/upstream schemas with `probe_input_schema` and read frozen upstream text/CSV/JSON artifacts via `read_file('/stages/<dep_id>/<file>')` or `search_code(..., path='/stages/<dep_id>/')`.
-3. Dynamic Recovery & Splitting:
-   - If a coding worker reports `blocked`, hits `context_limit_exceeded`, or struggles repeatedly:
-     * Split a non-frozen task into 2..6 smaller stages via `split_task`, OR
+3. Dynamic Recovery, Complexity Alerts & Splitting:
+   - The Host monitors complexity & stall signals (`complexity_alerts`: turns > 30, consecutive readonly > 5, readonly ratio > 50%, repeated identical error >= 3, file > 40 KB, dispatches > 3, budget share > 30%). Treat alerts as a signal to inspect (`inspect_stage_artifact(scope="staging")`) and re-evaluate — NEVER split a `CHECKED` / nearly finished task mechanically.
+   - If a coding worker reports `blocked`, hits `context_limit_exceeded`, or a complexity alert shows genuine over-scoping/stalling:
+     * Split a non-frozen task into 2..6 smaller stages via `split_task` (Host automatically preserves verified facts & task memory and can inherit staged files via exact path match or explicit `inherit_files: {"stages/sub/file.py": "stages/parent/file.py"}`, always forcing inherited child code back to `DRAFT`), OR
      * Invalidate a frozen upstream stage via `invalidate_task` if its exported artifacts are missing required evidence, OR
      * Refine the brief and re-dispatch via `dispatch_coder` (resuming its staging draft).
    - Once ALL active Beads tasks are `frozen`, call `run_full_pipeline`. If a specific stage fails in full mode, `invalidate_task` that stage, fix or split it, re-freeze downstream tasks, and re-run `run_full_pipeline`.
@@ -82,6 +83,14 @@ COORDINATOR_TOOLS = [
                                 "owned_files": {"type": "array", "items": {"type": "string"}},
                                 "claims": {"type": "array", "items": {"type": "string"}},
                                 "checks": {"type": "array", "items": {"type": "string"}},
+                                "inherit_files": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                    "description": (
+                                        "Optional map {subtask_dst_path: parent_src_path} to carry forward staged/candidate "
+                                        "files as a fresh DRAFT on the child lease (omit for exact path auto-match; {} to skip)."
+                                    ),
+                                },
                                 "contract_slices": {
                                     "type": "array",
                                     "items": {
@@ -179,6 +188,14 @@ COORDINATOR_TOOLS = [
                                 "owned_files": {"type": "array", "items": {"type": "string"}},
                                 "claims": {"type": "array", "items": {"type": "string"}},
                                 "checks": {"type": "array", "items": {"type": "string"}},
+                                "inherit_files": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                    "description": (
+                                        "Optional map {subtask_dst_path: parent_src_path} to carry forward staged/candidate "
+                                        "files as a fresh DRAFT on the child lease (omit for exact path auto-match; {} to skip)."
+                                    ),
+                                },
                                 "contract_slices": {
                                     "type": "array",
                                     "items": {
@@ -359,10 +376,16 @@ def _next_action_nudge(anchor: dict) -> str:
         return "All active tasks are frozen. Call `run_full_pipeline` now."
     if anchor.get("submittable_task_ids"):
         return f"Call `submit_checked_attempt` for {anchor['submittable_task_ids']} to review/freeze with 0 worker turns."
+    alerts = anchor.get("complexity_alerts") or []
+    alert_note = (
+        f" Note: complexity_alerts active for {[a.get('task_id') for a in alerts]} — consider inspecting staging draft or splitting if stalled."
+        if alerts
+        else ""
+    )
     if anchor["ready_task_ids"] and "dispatch_coder" in anchor.get("allowed_actions", []):
         return (
             f"Call `dispatch_coder` for one of the ready tasks {anchor['ready_task_ids']} "
-            "(or `split_task` / `invalidate_task` if repairing)."
+            f"(or `split_task` / `invalidate_task` if repairing).{alert_note}"
         )
     return f"Choose one of allowed_actions={anchor.get('allowed_actions', [])}."
 

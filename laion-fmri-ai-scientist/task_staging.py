@@ -1202,6 +1202,7 @@ class ExecutorToolGateway:
         frozen_stage_manifest: Mapping[str, Mapping[str, object]] | None = None,
         on_staging_mutated: Callable[[TaskLease, str], None] | None = None,
         on_check_completed: Callable[[TaskLease, dict], None] | None = None,
+        on_probe_completed: Callable[[TaskLease, str, Path, dict], None] | None = None,
         include_probe_tool: bool = False,
     ) -> None:
         if not isinstance(lease, TaskLease):
@@ -1238,9 +1239,10 @@ class ExecutorToolGateway:
         self._post_stage_validator = post_stage_validator
         self._frozen_stage_manifest = copy.deepcopy(dict(frozen_stage_manifest)) if frozen_stage_manifest is not None else None
         # Lock contract: on_staging_mutated runs INSIDE dispatch()'s _serial_lock (must not re-lock);
-        # on_check_completed runs from _tool_stage_run_check OUTSIDE _serial_lock.
+        # on_check_completed and on_probe_completed run OUTSIDE _serial_lock.
         self._on_staging_mutated = on_staging_mutated
         self._on_check_completed = on_check_completed
+        self._on_probe_completed = on_probe_completed
         self._include_probe_tool = bool(include_probe_tool)
         self.last_mutation_detail: dict | None = None
 
@@ -1527,6 +1529,8 @@ class ExecutorToolGateway:
             if isinstance(out.get("arrays"), dict):
                 out["arrays"] = {k: out["arrays"][k] for k in list(out["arrays"].keys())[:16]}
             out["truncated"] = True
+        if self._on_probe_completed is not None:
+            self._on_probe_completed(self._lease, norm_label, target, copy.deepcopy(out))
         return out
 
     def _tool_search_code(self, args: dict) -> dict:
@@ -2408,6 +2412,7 @@ def prepare_scheduled_task_session(
     frozen_stage_manifest: Mapping[str, Mapping[str, object]] | None = None,
     on_staging_mutated: Callable[[TaskLease, str], None] | None = None,
     on_check_completed: Callable[[TaskLease, dict], None] | None = None,
+    on_probe_completed: Callable[[TaskLease, str, Path, dict], None] | None = None,
     include_probe_tool: bool = False,
 ) -> dict:
     """Host orchestration entry point wiring T03 (`beads_host` + `prompt_assembler`) to T04-A.
@@ -2485,6 +2490,7 @@ def prepare_scheduled_task_session(
         frozen_stage_manifest=frozen_stage_manifest,
         on_staging_mutated=on_staging_mutated,
         on_check_completed=on_check_completed,
+        on_probe_completed=on_probe_completed,
         include_probe_tool=include_probe_tool,
     )
     assembled = assemble_prompt(
