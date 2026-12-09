@@ -930,6 +930,80 @@ class Batch1ReviewFixesTests(unittest.TestCase):
             self.assertEqual(by_id2["prep_summary"]["produces"], ["trial_summary"])
             self.assertEqual(by_id2["prep_load"]["produces"], [])
 
+    def test_split_rejects_child_claiming_a_surviving_task_artifact(self):
+        from beads_host import open_host_beads
+        from host_execution import HostExecutionEngine
+        from repo_contract import lock_repo_contract
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = ra.Reproduction.__new__(ra.Reproduction)
+            run.root = root
+            run.work = root / "execution"
+            run.code = root / "candidate"
+            run.work.mkdir()
+            run.code.mkdir()
+            run.assets = {}
+            run.inputs = {}
+            run.domain = "generic"
+            run.worker_turns = 8
+            run.args = SimpleNamespace(gpu=False, turns=20, seconds=60, context_bytes=64_000)
+            plan = self._generic_plan()
+            (root / "plan.locked.json").write_text(json.dumps(plan), encoding="utf-8")
+            lock_repo_contract(root, assets={}, plan=plan)
+            store = open_host_beads(root)
+            engine = HostExecutionEngine(run, store, plan, {"milestones": [], "notes": []})
+            engine.apply("propose_task_graph", {
+                "rationale": "Sibling already owns the artifact",
+                "tasks": [
+                    {
+                        "id": "keep_owner",
+                        "kind": "artifact_stage",
+                        "title": "Keep owner",
+                        "depends_on": [],
+                        "owned_files": ["stages/keep_owner/reproduce.sh", "stages/keep_owner/run.py"],
+                        "produces": ["trial_summary"],
+                    },
+                    {
+                        "id": "split_me",
+                        "kind": "artifact_stage",
+                        "title": "Split me",
+                        "depends_on": [],
+                        "owned_files": ["stages/split_me/reproduce.sh", "stages/split_me/run.py"],
+                    },
+                    {
+                        "id": "final_eval",
+                        "kind": "final_pipeline",
+                        "title": "Final",
+                        "depends_on": ["keep_owner", "split_me"],
+                        "owned_files": ["reproduce.sh", "analysis.py"],
+                    },
+                ],
+            })
+            with self.assertRaisesRegex(ValueError, "both claim produces"):
+                engine.apply("split_task", {
+                    "parent_task_id": "split_me",
+                    "reason": "Child must not steal the sibling artifact",
+                    "handoff_task_ids": ["child_b"],
+                    "subtasks": [
+                        {
+                            "id": "child_a",
+                            "kind": "artifact_stage",
+                            "title": "Child A",
+                            "depends_on": [],
+                            "owned_files": ["stages/child_a/reproduce.sh", "stages/child_a/run.py"],
+                            "produces": ["trial_summary"],
+                        },
+                        {
+                            "id": "child_b",
+                            "kind": "artifact_stage",
+                            "title": "Child B",
+                            "depends_on": ["child_a"],
+                            "owned_files": ["stages/child_b/reproduce.sh", "stages/child_b/run.py"],
+                        },
+                    ],
+                })
+
 
 if __name__ == "__main__":
     unittest.main()

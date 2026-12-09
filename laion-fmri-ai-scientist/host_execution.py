@@ -1751,6 +1751,7 @@ class HostExecutionEngine:
                     "primary_claims": list(meta.get("primary_claims") or meta.get("claims") or []),
                     "checks": list(meta.get("checks") or []),
                     "owned_files": list(meta.get("owned_files") or []),
+                    "produces": list(meta.get("produces") or []),
                     "depends_on": deps,
                 })
             candidate_active.extend(normalized_subs)
