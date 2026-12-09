@@ -550,6 +550,29 @@ class FollowupFixTests(unittest.TestCase):
             self.assertFalse(failed["passed"])
             self.assertIn("events_schema", failed["failed_ids"])
 
+            (out / "events.csv").write_text("subject_id\ns1\n", encoding="utf-8")
+            claimed = ["epochs"]
+            producer = evaluate_declarative_checks(
+                plan,
+                task_id="extract_v2",
+                out_dir=out,
+                mode="check",
+                produced_artifact_ids=["epochs"],
+                claimed_artifact_ids=claimed,
+            )
+            named = evaluate_declarative_checks(
+                plan,
+                task_id="old_epoch_task",
+                out_dir=out,
+                mode="check",
+                claimed_artifact_ids=claimed,
+            )
+            self.assertEqual([item["id"] for item in producer["results"]], ["events_schema", "epochs_schema"])
+            self.assertEqual(named["checked_count"], 0)
+            self.assertTrue(named["passed"])
+            coverage = close_check_coverage(plan, mode="check", reports=[producer, named])
+            self.assertEqual(coverage["executed"], ["events_schema", "epochs_schema"])
+
 
     def test_produces_round_trips_through_task_metadata(self):
         from beads_host import _issue_to_plan_task, _task_metadata_payload

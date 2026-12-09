@@ -1745,6 +1745,7 @@ def evaluate_ready_for_full(
                 upstream_out_dirs=up_dirs,
                 is_final=is_final_eval,
                 produced_artifact_ids=_produces_for_task(run_root, eff_tid),
+                claimed_artifact_ids=_claimed_artifact_ids(run_root),
             )
             for item in decl_report.get("results") or []:
                 if not item.get("passed"):
@@ -1897,6 +1898,13 @@ def get_intermediate_stage_info(root: Path, task_id: str) -> dict | None:
     return None
 
 
+def _produces_from_issue(issue: Mapping[str, Any]) -> list[str]:
+    raw = (issue.get("metadata") or {}).get("produces") or []
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if isinstance(item, str) and item]
+
+
 def _produces_for_task(run_root: Path | None, task_id: str | None) -> list[str] | None:
     """Logical artifact ids this Beads task declares, when that list is non-empty."""
     if run_root is None or not task_id:
@@ -1904,11 +1912,21 @@ def _produces_for_task(run_root: Path | None, task_id: str | None) -> list[str] 
     for issue in _load_active_beads_issues(Path(run_root)):
         if issue.get("id") != task_id:
             continue
-        raw = (issue.get("metadata") or {}).get("produces") or []
-        if isinstance(raw, list) and raw:
-            return [str(item) for item in raw]
-        return None
+        found = _produces_from_issue(issue)
+        return found or None
     return None
+
+
+def _claimed_artifact_ids(run_root: Path | None) -> list[str] | None:
+    """Artifact ids claimed by any task in the active Beads DAG."""
+    if run_root is None:
+        return None
+    claimed: list[str] = []
+    for issue in _load_active_beads_issues(Path(run_root)):
+        claimed.extend(_produces_from_issue(issue))
+    if not claimed:
+        return None
+    return list(dict.fromkeys(claimed))
 
 
 def _load_active_beads_issues(run_root: Path) -> list[dict]:
@@ -2865,6 +2883,7 @@ def validate_and_test_staged_tree(
                 upstream_out_dirs=up_dirs,
                 is_final=(stage_info is None),
                 produced_artifact_ids=_produces_for_task(run_root, task_id),
+                claimed_artifact_ids=_claimed_artifact_ids(run_root),
             )
         except DeclarativeCheckError as exc:
             raise GuardValidationError(exc.error_code, str(exc)) from exc

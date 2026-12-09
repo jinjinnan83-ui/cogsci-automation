@@ -1550,6 +1550,7 @@ class Reproduction:
         upstream_outs: Mapping[str, Path] | None = None,
         stage_decl_reports: Mapping[str, dict] | None = None,
         produced_artifact_ids: list[str] | None = None,
+        claimed_artifact_ids: list[str] | None = None,
         bind_all_in_mode: bool = False,
     ) -> None:
         if final_res.get("exit_code") != 0:
@@ -1575,6 +1576,7 @@ class Reproduction:
                 upstream_out_dirs=upstream_outs,
                 is_final=True,
                 produced_artifact_ids=produced_artifact_ids,
+                claimed_artifact_ids=claimed_artifact_ids,
                 bind_all_in_mode=bind_all_in_mode,
             )
             all_tasks = dict(stage_decl_reports or {})
@@ -1657,6 +1659,11 @@ class Reproduction:
                 res_single["performance_summary"] = evaluate_performance_bottlenecks(self.root)
                 return res_single
             from declarative_checks import DeclarativeCheckError, assert_declarative_checks_pass
+
+            claimed_artifact_ids = list(dict.fromkeys(
+                [str(item) for stage in inter_stages for item in (stage.get("produces") or [])]
+                + [str(item) for item in (((final_task or {}).get("metadata") or {}).get("produces") or [])]
+            )) or None
             from stage_validation import (
                 GuardValidationError,
                 _resolve_check_scope_files,
@@ -1801,6 +1808,7 @@ class Reproduction:
                             upstream_out_dirs=upstream_outs,
                             is_final=False,
                             produced_artifact_ids=stage_produces,
+                            claimed_artifact_ids=claimed_artifact_ids,
                         )
                         if stage_decl.get("checked_count"):
                             stage_decl_reports[tid] = stage_decl
@@ -1947,6 +1955,7 @@ class Reproduction:
                 upstream_outs=final_upstream,
                 stage_decl_reports=stage_decl_reports,
                 produced_artifact_ids=final_produces,
+                claimed_artifact_ids=claimed_artifact_ids,
             )
             final_res["performance_summary"] = evaluate_performance_bottlenecks(self.root)
             return final_res

@@ -546,34 +546,37 @@ def _checks_for_task(
     mode: str,
     is_final: bool,
     produced_artifact_ids: Sequence[str] | None,
+    claimed_artifact_ids: Sequence[str] | None,
     bind_all_in_mode: bool,
 ) -> list[Mapping[str, Any]]:
     """Select checks for one task.
 
-    `stage` (a task name) is only the legacy route. An explicit `artifact_id`
-    is selected when the current task produces that id, including after the
-    task is renamed. `bind_all_in_mode` is the single-output run: every check
-    for this mode binds to that one artifact directory.
+    An explicit ``artifact_id`` that some task produces belongs only to that
+    producer. A stage name still assigns a check when no current task claims
+    its artifact id. ``bind_all_in_mode`` is the single-output run.
     """
     produced = None if produced_artifact_ids is None else {str(item) for item in produced_artifact_ids}
+    claimed = None if claimed_artifact_ids is None else {str(item) for item in claimed_artifact_ids}
     chosen: list[Mapping[str, Any]] = []
     seen: set[str] = set()
     for spec in specs:
         if mode not in spec["modes"]:
             continue
         explicit = spec.get("artifact_id") if isinstance(spec.get("artifact_id"), str) else ""
+        owned_elsewhere = bool(
+            explicit
+            and claimed is not None
+            and explicit in claimed
+            and (produced is None or explicit not in produced)
+        )
         take = False
         if bind_all_in_mode:
             take = True
-        elif spec["stage"] == task_id:
-            # A stage name still assigns the check, even when this task's produces
-            # list names other logical artifacts.
+        elif explicit and produced is not None and explicit in produced:
             take = True
-        elif produced is not None and explicit and explicit in produced:
-            take = True
-        elif produced is not None and explicit:
+        elif owned_elsewhere:
             take = False
-        elif spec["stage"] is None and is_final:
+        elif spec["stage"] == task_id or (spec["stage"] is None and is_final):
             take = True
         if take and spec["id"] not in seen:
             seen.add(spec["id"])
@@ -590,6 +593,7 @@ def evaluate_declarative_checks(
     upstream_out_dirs: Mapping[str, Path] | None = None,
     is_final: bool = False,
     produced_artifact_ids: Sequence[str] | None = None,
+    claimed_artifact_ids: Sequence[str] | None = None,
     bind_all_in_mode: bool = False,
 ) -> dict[str, Any]:
     """Evaluate declarative checks for one task.
@@ -607,6 +611,7 @@ def evaluate_declarative_checks(
         mode=mode,
         is_final=is_final,
         produced_artifact_ids=produced_artifact_ids,
+        claimed_artifact_ids=claimed_artifact_ids,
         bind_all_in_mode=bind_all_in_mode,
     )
     resolved_out = Path(out_dir).resolve()
@@ -668,6 +673,7 @@ def assert_declarative_checks_pass(
     upstream_out_dirs: Mapping[str, Path] | None = None,
     is_final: bool = False,
     produced_artifact_ids: Sequence[str] | None = None,
+    claimed_artifact_ids: Sequence[str] | None = None,
     bind_all_in_mode: bool = False,
 ) -> dict[str, Any]:
     """Run `evaluate_declarative_checks` and fail closed if any applicable contract fails."""
@@ -679,6 +685,7 @@ def assert_declarative_checks_pass(
         upstream_out_dirs=upstream_out_dirs,
         is_final=is_final,
         produced_artifact_ids=produced_artifact_ids,
+        claimed_artifact_ids=claimed_artifact_ids,
         bind_all_in_mode=bind_all_in_mode,
     )
     if not report["passed"]:
