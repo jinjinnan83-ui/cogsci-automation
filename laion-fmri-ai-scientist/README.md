@@ -16,6 +16,8 @@
 
 ## 分阶段执行
 
-单篇复现入口默认使用 `--execution-mode staged`。宿主按锁定计划创建两个 Beads 任务。拟合任务交付中间数据，分析任务从只读的 `/fit` 读取数据，完成锁定统计、结果表和图。每次提交都经过租约校验、真实的快速检查和独立审阅。统计修复可以复用已验收的快速检查产物和对应版本的全量拟合产物。最终的 `clean_verify` 从原始输入重新执行两阶段。
+完整接入指南（跨环境部署、API 配置、CLI 参数与常见排错）见仓库根目录 [README.md](../README.md)。
 
-`execution/freeze_manifest.json` 记录冻结代码，`execution/leases/` 保存提交与审阅证据，`execution/*.turns.json` 保存各租约的工具对话。需要运行原有单脚本流程时，可在新输出目录使用 `--execution-mode legacy`。
+单篇复现入口默认使用 `--execution-mode staged --staged-scheduler kimi`。宿主通过统一执行引擎（`host_execution.py`）与 Kimi 协调器维护动态 Beads 任务 DAG（0..N 个中间 `artifact_stage` + 1 个终端 `final_pipeline`），支持分布式 `plan.checks` 归属、双层持久化 Task Memory、复杂度诊断与 `split_task` 草稿继承。每个阶段在独立租约下完成静态守卫、真实 `bwrap`/`docker` 快速检查与异构独立审阅后晋升冻结；最终的 `clean_verify` 始终从原始输入独立重跑全流程并经受控槽位生成 `report.md`。
+
+`execution/freeze_manifest.json` 记录冻结代码，`execution/host_state.json` 记录预算与可恢复尝试，`execution/leases/` 保存提交与审阅证据，`execution/performance_profile.json` 记录阶段性能画像。需要固定两阶段或原有单脚本流程时，可分别使用 `--staged-scheduler static` 或 `--execution-mode legacy`。
