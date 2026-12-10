@@ -816,21 +816,13 @@ def render_capability_hint_for_worker(
     if is_laion:
         lines.append("Verified `/support/primitives.py` return schemas (do NOT guess alternative field names):")
         lines.append(f"- {_LAION_INTERFACE_SCHEMAS['load_metadata'].replace('(path=None)', '()')}.")
-        lines.append(f"- {_LAION_INTERFACE_SCHEMAS['load_responses']} (`meta['normalization_pool']` is a protocol-level string label; no per-trial mask).")
+        lines.append(f"- {_LAION_INTERFACE_SCHEMAS['load_responses']}.")
         lines.append(f"- {_LAION_INTERFACE_SCHEMAS['load_noise_ceiling']}.")
         lines.append(f"- {_LAION_INTERFACE_SCHEMAS['load_nc_values']}.")
         lines.append(
             "- Use `probe_input_schema(path)` on authorized `/inputs/<asset>/...` or `/stages/<dep_id>/...` JSON/CSV/NPZ artifacts whenever you need exact keys, columns, or array shapes/dtypes without reading full files."
         )
         laion_tables = ((rc_assets.get("laion") or {}).get("tables")) or {}
-        meta_tbl = laion_tables.get("stimuli/task-images_metadata.csv")
-        if isinstance(meta_tbl, Mapping):
-            n_reps_schema = (meta_tbl.get("schema") or {}).get("n_reps") or {}
-            vals = list((n_reps_schema.get("value_counts") or {}).keys())
-            if vals:
-                lines.append(
-                    f"- Locked metadata table `n_reps` values are encoded strings {vals} (parse with digits/str, never direct float cast)."
-                )
         nc_tbl = laion_tables.get("noise_ceiling/noise_ceiling_summary.csv")
         if isinstance(nc_tbl, Mapping):
             cols = list((nc_tbl.get("schema") or {}).keys())

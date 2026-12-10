@@ -652,56 +652,19 @@ def validate_plan(plan: dict, *, legacy_identifiers=False, domain=None) -> None:
                 raise ValueError(f"data_access[{asset_name}] must use relative paths without '..': {entry!r}")
 
 
-def _asset_capabilities(assets: dict[str, Path] | None, repo_contract: dict | None) -> dict[str, bool]:
-    """Inspect mounted assets / repo_contract for per-trial normalization masks or raw voxel data."""
-    tokens: list[str] = []
-    if isinstance(repo_contract, dict):
-        for asset_data in (repo_contract.get("assets") or {}).values():
-            if not isinstance(asset_data, dict):
-                continue
-            for key in ("declared_subpaths", "top_entries"):
-                tokens.extend(str(x).lower() for x in (asset_data.get(key) or []))
-            for key in ("manifests", "tables"):
-                submap = asset_data.get(key)
-                if isinstance(submap, dict):
-                    tokens.extend(str(k).lower() for k in submap)
-    if isinstance(assets, dict):
-        for root in assets.values():
-            if isinstance(root, Path) and root.is_dir():
-                for p in root.iterdir():
-                    if not p.name.startswith("."):
-                        tokens.append(p.name.lower())
-                        if p.is_dir():
-                            for sub in p.iterdir():
-                                if not sub.name.startswith("."):
-                                    tokens.append(f"{p.name}/{sub.name}".lower())
-    has_mask = any(
-        any(kw in tok for kw in ("normalization_mask", "pool_mask", "trial_pool", "norm_pool_mask"))
-        for tok in tokens
-    )
-    has_raw_voxel = any(
-        any(kw in tok for kw in ("unnormalized_voxel", "raw_bold", "unnormalized_response"))
-        for tok in tokens
-    )
-    return {
-        "has_per_trial_normalization_mask": has_mask,
-        "has_raw_unnormalized_responses": has_raw_voxel,
-    }
-
-
 def validate_plan_evidence_feasibility(
     plan: dict,
     *,
     assets: dict[str, Path] | None = None,
     repo_contract: dict | None = None,
 ) -> list[dict]:
-    """Verify planned checks and preprocessing assertions have achievable evidence in the mounted bundle."""
+    """Verify planned resource and declarative check requirements are feasible for the mounted bundle."""
+    del repo_contract
     response_source = plan.get("response_source", "measured")
-    protocol = plan.get("protocol")
-    general_issues: list[dict] = []
+    issues: list[dict] = []
     if assets is not None:
         if response_source in {"model", "both"} and "brain" not in assets:
-            general_issues.append({
+            issues.append({
                 "code": "UNFULFILLABLE_PLAN_EVIDENCE",
                 "paths": ["plan.response_source"],
                 "problem": f"response_source={response_source!r} needs a mounted 'brain' encoder asset, but none is mounted.",
@@ -714,7 +677,7 @@ def validate_plan_evidence_feasibility(
             and isinstance(access, dict)
             and not any(access.get(name) for name in assets)
         ):
-            general_issues.append({
+            issues.append({
                 "code": "UNFULFILLABLE_PLAN_EVIDENCE",
                 "paths": ["plan.data_access"],
                 "problem": "response_source needs data, but plan.data_access declares no readable subpaths for any mounted asset.",
@@ -725,88 +688,12 @@ def validate_plan_evidence_feasibility(
         try:
             validate_declarative_checks_spec(plan)
         except DeclarativeCheckError as exc:
-            general_issues.append({
+            issues.append({
                 "code": "INVALID_DECLARATIVE_SPEC",
                 "paths": ["plan.declarative_checks"],
                 "problem": str(exc),
                 "fix": "Rewrite plan.declarative_checks to satisfy the supported rule schema.",
             })
-    if plan.get("domain") == "generic":
-        return general_issues
-    if response_source not in {"measured", "both"} or protocol not in {"main", "face"}:
-        return general_issues
-
-    caps = _asset_capabilities(assets, repo_contract)
-    if caps["has_per_trial_normalization_mask"]:
-        return general_issues
-
-    steps = [str(s) for s in (plan.get("preprocessing_chain") or [])]
-    assumptions = [str(s) for s in (plan.get("undisclosed_assumptions") or [])]
-    claims_text = " ".join(str(c.get("prediction") or "") for c in (plan.get("claims") or []) if isinstance(c, dict))
-    checks = [str(c) for c in (plan.get("checks") or [])]
-    combined = "\n".join(steps + assumptions + [claims_text]).lower()
-    steps_low = "\n".join(steps).lower()
-
-    acknowledges_boundary = any(
-        phrase in combined
-        for phrase in (
-            "cannot be independently verified",
-            "cannot independently verify",
-            "not independently verifiable",
-            "does not provide per-trial",
-            "no per-trial normalization",
-            "protocol-level normalization_pool",
-            "protocol-level string label",
-            "protocol-level label",
-            "unverifiable boundary",
-            "不可独立验证",
-        )
-    )
-
-    demands_trial_pool_derivation = any(
-        kw in steps_low
-        for kw in (
-            "never as a substitute for the normalization-pool",
-            "never as a substitute for normalization",
-            "obtain each subject's actual main-protocol training-trial set from the load_responses",
-            "obtain each subject's actual",
-            "training-trial/normalization-pool",
-        )
-    ) or (
-        "load_responses" in steps_low
-        and ("training-trial" in steps_low or "trial-level normalization" in steps_low)
-        and ("define training images from that set" in steps_low or "normalization-pool mapping" in steps_low)
-    )
-
-    demands_recompute_or_trial_absence = (
-        "recomputed with normalization" in steps_low
-        or "recompute responses with normalization" in steps_low
-        or (
-            "absent from the normalization pool" in steps_low
-            and ("all its trials" in steps_low or "test_excluded_from_normalization_pool" in checks)
-            and not acknowledges_boundary
-        )
-    )
-
-    issues: list[dict] = list(general_issues)
-    if demands_trial_pool_derivation or demands_recompute_or_trial_absence:
-        issues.append({
-            "code": "UNFULFILLABLE_PLAN_EVIDENCE",
-            "paths": ["plan.preprocessing_chain", "plan.checks", "plan.undisclosed_assumptions"],
-            "problem": (
-                "plan.preprocessing_chain / plan.checks requires per-trial normalization-pool membership proof "
-                "or response re-normalization, but mounted LAION ROI-mean bundles via primitives.load_responses() "
-                "only expose ROI-level eligibility and a protocol-level meta['normalization_pool'] string label "
-                "(no per-trial normalization mask or unnormalized voxel responses)."
-            ),
-            "fix": (
-                "Either provide verifiable per-trial normalization-pool mask assets, OR revise "
-                "plan.preprocessing_chain, plan.checks, and plan.undisclosed_assumptions so the stage verifies "
-                "image-level unique_or_shared train/test disjointness, records the protocol-level "
-                "meta['normalization_pool'] label and ROI eligibility assertion, and explicitly declares "
-                "upstream per-trial exclusion as an unverifiable boundary."
-            ),
-        })
     return issues
 
 

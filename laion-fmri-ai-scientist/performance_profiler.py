@@ -342,7 +342,7 @@ def evaluate_performance_bottlenecks(
                 "wall_seconds": round(w_total, 4),
                 "wall_share": share,
                 "recommended_actions": [
-                    "Vectorize inner loops / hoist invariant decompositions across ROIs or folds",
+                    "Profile hot paths and consider algorithmic or vectorized optimization",
                     "Invalidate via invalidate_task(..., capture_baseline=True) before optimizing",
                     "Verify numerical equivalence against captured baseline while keeping clean_verify independent",
                 ],

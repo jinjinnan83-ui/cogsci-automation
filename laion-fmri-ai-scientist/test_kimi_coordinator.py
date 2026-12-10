@@ -2863,7 +2863,7 @@ class KimiCoordinatorTests(unittest.TestCase):
                 lease_new_2.lease_id,
             )
 
-    def test_p1_plan_evidence_feasibility_rejects_unfulfillable_reg3_plan_and_accepts_revised(self):
+    def test_p1_plan_evidence_feasibility_checks_assets_and_declarative_specs(self):
         from reproduce_agent import ROOT, Reproduction, sha256_file, validate_plan_evidence_feasibility
 
         with tempfile.TemporaryDirectory() as directory:
@@ -2871,47 +2871,41 @@ class KimiCoordinatorTests(unittest.TestCase):
             laion_dir = tmp / "laion_bundle"
             (laion_dir / "stimuli").mkdir(parents=True)
             (laion_dir / "stimuli" / "task-images_metadata.csv").write_text(
-                "image_name,unique_or_shared,n_reps\nimg1,unique,4rep\nimg2,shared,12rep\n",
-                encoding="utf-8",
-            )
-            (laion_dir / "noise_ceiling").mkdir(parents=True)
-            (laion_dir / "noise_ceiling" / "noise_ceiling_summary.csv").write_text(
-                "roi,across_subject_nc_mean\nFFA1,0.52\n",
+                "image_name,unique_or_shared,n_reps\nimg1,unique,4\nimg2,shared,12\n",
                 encoding="utf-8",
             )
             run_root = tmp / "run_seeded"
             run_root.mkdir()
-            reg3_unfulfillable_plan = {
-                "claims": [
-                    {
-                        "id": "c1",
-                        "source": "Fig 3",
-                        "prediction": "CLIP outperforms ResNet50.",
-                        "primary_metric": "r2_diff",
-                        "control_metrics": [],
-                    }
-                ],
-                "rois": ["V1v", "FFA1", "EBA", "PPA"],
-                "conditions": ["clip", "resnet50"],
-                "preprocessing_chain": [
-                    "Before fitting anything, obtain each subject's actual main-protocol training-trial set from the load_responses metadata and verify its eligibility and normalization-pool mapping. Define training images from that set and test images from the remaining eligible measured images; use unique_or_shared labels only after verification, never as a substitute for the normalization-pool metadata.",
-                    "Lock the resulting train/test image IDs before fitting. Assert disjointness within every subject, keep all repetitions of an image in the same partition, and explicitly assert that every test image, including every shared test image and all its trials, is absent from the normalization pool. Register this assertion as test_excluded_from_normalization_pool; if it fails, do not evaluate until responses have been recomputed with normalization based only on the locked training images.",
-                ],
+            base_plan = {
+                "claims": [{
+                    "id": "c1",
+                    "source": "Fig 3",
+                    "prediction": "Model A outperforms Model B.",
+                    "primary_metric": "r2_diff",
+                    "control_metrics": [],
+                }],
+                "rois": ["V1v", "FFA1"],
+                "conditions": ["model_a", "model_b"],
+                "preprocessing_chain": ["Use load_metadata() and load_responses()."],
                 "paper_code_conflicts": [],
-                "undisclosed_assumptions": ["ROI mean responses only."],
+                "undisclosed_assumptions": [],
                 "response_source": "measured",
                 "protocol": "main",
                 "statistics": [],
-                "checks": ["unique_shared_split_isolation", "test_excluded_from_normalization_pool"],
-                "data_access": {"laion": ["stimuli/task-images_metadata.csv", "noise_ceiling/noise_ceiling_summary.csv"]},
+                "checks": ["split_isolation"],
+                "data_access": {"laion": ["stimuli/task-images_metadata.csv"]},
             }
-            issues = validate_plan_evidence_feasibility(reg3_unfulfillable_plan, assets={"laion": laion_dir})
-            self.assertEqual(len(issues), 1)
-            self.assertEqual(issues[0]["code"], "UNFULFILLABLE_PLAN_EVIDENCE")
+            self.assertEqual(validate_plan_evidence_feasibility(base_plan, assets={"laion": laion_dir}), [])
 
-            # Seeded plan.locked.json + audit.json PASS path must fail BEFORE worker dispatch!
+            # Missing brain encoder when response_source="model" fails feasibility.
+            model_plan = {**base_plan, "response_source": "model"}
+            issues = validate_plan_evidence_feasibility(model_plan, assets={"laion": laion_dir})
+            self.assertEqual([i["code"] for i in issues], ["UNFULFILLABLE_PLAN_EVIDENCE"])
+
+            # Invalid declarative_checks fails feasibility even on a seeded plan.locked.json.
+            bad_decl_plan = {**base_plan, "declarative_checks": [{"id": "bad", "rule": "unknown_rule"}]}
             plan_path = run_root / "plan.locked.json"
-            plan_path.write_text(json.dumps(reg3_unfulfillable_plan), encoding="utf-8")
+            plan_path.write_text(json.dumps(bad_decl_plan), encoding="utf-8")
             (run_root / "audit.json").write_text(
                 json.dumps({"verdict": "PASS", "plan_sha256": sha256_file(plan_path), "blocking_issues": []}),
                 encoding="utf-8",
@@ -2920,19 +2914,8 @@ class KimiCoordinatorTests(unittest.TestCase):
             run_obj.root = run_root
             run_obj.assets = {"laion": laion_dir}
             run_obj.spec = (ROOT / "prompts" / "laion_spec.md").read_text(encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "UNFULFILLABLE_PLAN_EVIDENCE"):
+            with self.assertRaisesRegex(ValueError, "INVALID_DECLARATIVE_SPEC"):
                 run_obj.plan_and_audit()
-
-            # Revised plan scoped to unique_or_shared + protocol-level normalization_pool + explicit boundary passes!
-            revised_plan = dict(reg3_unfulfillable_plan)
-            revised_plan["preprocessing_chain"] = [
-                "Use load_metadata()['unique_or_shared'] to partition unique training images from shared test images and assert strict image-ID disjointness.",
-                "Record primitives.load_responses(subject, roi, protocol='main')['meta']['normalization_pool'] protocol-level label and eligibility; upstream per-trial normalization pool exclusion cannot be independently verified from ROI-mean bundle responses.",
-            ]
-            revised_plan["undisclosed_assumptions"] = [
-                "Upstream per-trial exclusion from the normalization pool is an unverifiable boundary in the ROI-mean bundle."
-            ]
-            self.assertEqual(validate_plan_evidence_feasibility(revised_plan, assets={"laion": laion_dir}), [])
 
     def test_p2a_revise_issues_persisted_and_delivered_to_resumed_worker_both_paths(self):
         from host_execution import (
@@ -3306,7 +3289,6 @@ class KimiCoordinatorTests(unittest.TestCase):
             implement_task(run, store, plan, store.read_only_view().get_task("s2_prep"), "Check hints", allow_report_blocker=True, raise_on_failure=False)
             self.assertIn("probe_input_schema", captured_tools)
             self.assertIn("across_subject_nc_mean", captured_prompts[0])
-            self.assertIn("4rep", captured_prompts[0])
 
             # Default mvp_tool_schemas() stays unchanged for T04-A!
             self.assertEqual(tuple(t["function"]["name"] for t in mvp_tool_schemas()), MVP_TOOL_NAMES)
