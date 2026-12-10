@@ -9,49 +9,58 @@
 系统采用**“宿主单一权威状态机 + 异构双模型协作 + 只读隔离沙箱”**的分层设计。模型只提出意图（计划、DAG、代码修改、提交命令），所有权限校验、预算扣减、哈希绑定、沙箱运行与冻结晋升均由 Python 宿主裁决。
 
 ```mermaid
-flowchart TD
-    subgraph L1["1. 入口与契约锁定层"]
-        CLI["reproduce_agent.py<br/>CLI / plan_and_audit / clean_verify"]
-        RC["repo_contract.py<br/>prompt_assembler.py"]
-    end
+flowchart TB
+    CLI["reproduce_agent.py<br/>CLI / plan_and_audit / clean_verify"]
 
-    subgraph L2["2. 宿主执行引擎与动态调度层"]
+    subgraph Control["宿主控制中枢（唯一裁决与状态边界）"]
         HE["host_execution.py<br/>HostExecutionEngine (snapshot / apply)"]
-        KC["kimi_coordinator.py<br/>Kimi 协调器循环"]
-        BD["beads_host.py<br/>Beads SQLite DAG (单写者)"]
-        TM["task_memory.py<br/>双层记忆 / 复杂度诊断 / 草稿继承"]
+        KC["kimi_coordinator.py<br/>Kimi 协调器（只提意图）"]
+        KC <-- "snapshot() / apply(cmd)" --> HE
     end
 
-    subgraph L3["3. Worker 会话与隔离验证层"]
+    subgraph Stores["持久化单一权威状态（_serial_lock 保护）"]
+        BD[("beads_host.py<br/>.beads/beads.db<br/>DAG / 状态 / produces")]
+        HS[("host_state.json<br/>全局轮数 / 活动 lease / DRAFT·CHECKED")]
+        TM[("task_memory.py<br/>双层记忆 / 7 项复杂度诊断")]
+        PP[("performance_profiler.py<br/>性能画像 / 瓶颈信号 / 等价基线")]
+        FM[("freeze_manifest.json<br/>冻结哈希 + bound_hashes")]
+    end
+
+    subgraph Exec["沙箱执行与验证闭环（锁外运行）"]
         SE["staged_execution.py<br/>DeepSeek Worker 会话"]
         TS["task_staging.py<br/>TaskLease / ExecutorToolGateway"]
-        SV["stage_validation.py<br/>AST/Shell 守卫 / Δ6 / Δ7 / ReadyForFull"]
-        DC["declarative_checks.py<br/>声明式规则 + close_check_coverage"]
-        PR["primitives.py<br/>受信任数据层 / 统计原语 / guards.json"]
+        SV["stage_validation.py<br/>AST / Δ6 / Δ7 / ReadyForFull"]
+        DC["declarative_checks.py<br/>artifact_id + close_check_coverage"]
+        PR["primitives.py<br/>只读数据层 / 统计原语 / guards.json"]
+        SE --> TS --> SV --> DC
+        SV --> PR
     end
 
-    subgraph L4["4. 审阅晋升、性能与报告层"]
-        SR["stage_review.py<br/>异构审阅 / 事务日志晋升 / 失效传播"]
-        PP["performance_profiler.py<br/>性能画像 / 瓶颈信号 / 数值等价门禁"]
-        CC["capability_catalog.py<br/>资产发现 / 能力目录 / Schema 探查"]
-        RW["report_writer.py<br/>零数字幻觉槽位报告"]
+    subgraph Governance["独立审阅、发现与报告"]
+        SR["stage_review.py<br/>异构审阅 / 事务日志晋升 / 级联 stale"]
+        CC["capability_catalog.py + repo_contract.py<br/>资产发现 / 契约切片"]
+        RW["report_writer.py<br/>槽位渲染 / 零数字幻觉门禁"]
     end
 
-    CLI --> RC
-    CLI --> KC
-    KC <--> HE
-    HE --> BD
-    HE --> TM
+    CLI -- "锁定计划后启动" --> KC
+    CLI -- "独立复跑后生成" --> RW
+    CLI -. "clean_verify 失败退回 repair_note" .-> HE
+
+    HE <--> BD
+    HE <--> HS
+    HE <--> TM
+    HE <--> PP
+    HE <--> FM
     HE --> CC
-    HE --> PP
-    HE --> SE
-    SE --> TS
-    TS --> SV
-    SV --> DC
-    SV --> PR
-    HE --> SR
-    SR --> BD
-    CLI --> RW
+
+    HE -- "dispatch_coder / 续派草稿" --> SE
+    TS -. "写回 DRAFT/CHECKED（unlocked 回调）" .-> HS
+    SV -. "记录 check 性能" .-> PP
+    SE -- "暂停 / blocked / 校验通过" --> HE
+
+    HE -- "submit / invalidate" --> SR
+    SR -- "PASS 原子晋升" --> FM
+    SR -- "REVISE 写回意见 / stale 级联" --> HE
 ```
 
 ### 核心状态的单一权威来源（Single Source of Truth）

@@ -3,18 +3,56 @@
 面向 LAION-fMRI（并支持显式挂载其他只读数据束）的单篇认知神经科学论文自动复现系统。系统由**异构双模型**协作完成：规划与独立审查、动态多阶段任务拆解、沙箱隔离执行、冻结晋升、独立干净复跑（`clean_verify`）以及防数字幻觉的实证报告生成。
 
 ```mermaid
-flowchart LR
-    P[论文 PDF / Markdown + 图表] --> A[规划与独立科学审查]
-    D[只读数据资产 /inputs/*] --> A
-    A --> L[锁定 plan.locked.json + audit.json]
-    L --> C[Kimi 协调器 + 宿主执行引擎]
-    C --> B[Beads 动态任务 DAG]
-    B --> W[DeepSeek 编码 Worker]
-    W --> S[真实 bwrap / Docker 沙箱 check]
-    S --> R[异构独立代码审阅 + 冻结]
-    R --> F[全量执行 full + 覆盖闭合]
-    F --> V[独立干净复跑 clean_verify + 终审]
-    V --> M[受控槽位报告 report.md]
+flowchart TB
+    Inputs["输入：论文 PDF/MD + 图表 + 只读资产 /inputs/*"]
+
+    subgraph Phase1["阶段一：规划与独立科学审查闭环"]
+        direction TB
+        Plan["Kimi 规划器"] --> Gate1{"宿主校验<br/>validate_plan / preflight"}
+        Gate1 -- "Schema/统计不通过" --> Repair["局部 Schema Repair"] --> Plan
+        Gate1 -- "通过" --> PlanRev["DeepSeek 独立规划审阅"]
+        PlanRev -- "REVISE（带字段定位）" --> Plan
+        PlanRev -- "PASS" --> Locked["锁定 plan.locked.json + audit.json"]
+    end
+
+    subgraph Phase2["阶段二：宿主中枢驱动的动态 DAG 与多闭环执行"]
+        direction TB
+        State[("持久化权威状态<br/>Beads DAG / host_state<br/>task_memory / freeze_manifest<br/>performance_profile")]
+        Host["宿主执行引擎 HostExecutionEngine<br/>snapshot() / apply()"]
+        Coord["Kimi 协调器<br/>（读 snapshot，提命令）"]
+
+        State <--> Host
+        Host -- "状态锚点 + 复杂度/性能信号" --> Coord
+        Coord -- "propose / split / invalidate" --> Host
+
+        subgraph WorkerLoop["单任务编码与沙箱校验内闭环（TaskLease）"]
+            Worker["DeepSeek Worker<br/>编辑 staging 草稿"] --> Check["真实 bwrap/Docker check<br/>AST / Δ6 / Δ7 / 声明式检查"]
+            Check -- "失败 → 退回 DRAFT + 记录记忆" --> Worker
+            Check -- "通过 → CHECKED（绑定哈希）" --> Submit["提交审阅"]
+        end
+
+        Host -- "dispatch_coder（可续派同一草稿）" --> Worker
+        Worker -- "轮数用尽暂停 / report_blocker" --> Host
+        Host -- "submit_checked_attempt（0 轮收尾）" --> Submit
+
+        Submit --> CodeRev["Kimi 异构独立代码审阅"]
+        CodeRev -- "REVISE → 意见写回草稿" --> Host
+        CodeRev -- "PASS → 原子晋升并冻结" --> Host
+
+        Host -- "全部任务 frozen → run_full_pipeline" --> Full["全量拓扑执行 full<br/>+ close_check_coverage"]
+        Full -- "某阶段失败 → invalidate_task 级联 stale" --> Host
+    end
+
+    subgraph Phase3["阶段三：独立干净复跑与实证报告"]
+        direction TB
+        Clean["clean_verify<br/>跳过缓存从原始输入重跑"] --> FinalRev["独立终审 + 图表核验"]
+        FinalRev -- "PASS" --> Report["report_writer 槽位渲染<br/>零数字幻觉门禁 → report.md"]
+    end
+
+    Inputs --> Plan
+    Locked --> Host
+    Full -- "全量通过 → finish_execution" --> Clean
+    FinalRev -- "失败 / REVISE → repair_note 退回修复" --> Host
 ```
 
 ## 目录结构
