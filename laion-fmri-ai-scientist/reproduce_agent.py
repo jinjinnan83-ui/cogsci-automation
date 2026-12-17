@@ -880,10 +880,15 @@ def verify_statistical_events(guards_path: Path, plan: dict, *, mode: str = "ful
         if test in {"paired_t", "paired_tost"}:
             expected["alpha"] = float(spec.get("alpha", .05))
         ran_exact = any(all(event.get(k) == v for k, v in expected.items()) for event in events.get(test, []))
-        deferred_ok = allow_deferred and any(
-            ev.get("test") == test and ev.get("planned_n") == spec["n"]
-            for ev in deferred_events
-        )
+        def _deferred_matches(ev: dict) -> bool:
+            if ev.get("test") != test or ev.get("planned_n") != spec["n"]:
+                return False
+            for k in ("alternative", "margin", "alpha", "n_roi"):
+                if k in ev and k in expected and ev.get(k) != expected[k]:
+                    return False
+            return True
+
+        deferred_ok = allow_deferred and any(_deferred_matches(ev) for ev in deferred_events)
         if not ran_exact and not deferred_ok:
             raise ValueError(f"Full run did not execute {test} with {expected}")
         family_size = spec.get("family_size", 1)
@@ -1478,8 +1483,14 @@ class Reproduction:
                 "testability_review_required": plan_binding.get("testability_review_required"),
                 "contract_sha256": plan_binding.get("contract_sha256"),
             }
+            reviewer_system = self.plan_checklist
+            if generic_domain:
+                from prompt_composer import compose_prompt
+
+                composed_rev = compose_prompt(role="reviewer", catalog=plan_catalog, plan=plan, domain="generic")
+                reviewer_system = self.plan_checklist + "\n\n" + composed_rev["text"]
             audit = json_object(self.model(self.reviewer, [
-                {"role": "system", "content": self.plan_checklist},
+                {"role": "system", "content": reviewer_system},
                 {"role": "user", "content": json.dumps({
                     "laion_spec": self.spec, "domain_spec": self.spec, "domain": getattr(self, "domain", "laion_fmri"),
                     "paper": paper, "paper_excerpt_meta": excerpt_meta,
@@ -1508,6 +1519,7 @@ class Reproduction:
                     catalog=plan_catalog,
                     binding=plan_binding,
                     domain=getattr(self, "domain", "laion_fmri"),
+                    plan_path_override=staged,
                 )
                 atomic_json(self.root / "audit.json", {
                     **audit,
@@ -2594,15 +2606,24 @@ class Reproduction:
             replay_equiv_rel: str | None = None
             replay_equiv_sha: str | None = None
             done_marker = self.root / "execution.done.json"
-            if done_marker.is_file():
-                try:
-                    done_doc = read_json(done_marker) or {}
+            if done_marker.exists() or done_marker.is_symlink():
+                if done_marker.is_symlink() or not done_marker.is_file():
+                    if clean_struct_manifest is not None:
+                        raise ValueError("Cannot verify replay numerical equivalence: execution.done.json is invalid")
+                else:
+                    try:
+                        done_doc = read_json(done_marker) or {}
+                    except (OSError, ValueError) as exc:
+                        if clean_struct_manifest is not None:
+                            raise ValueError(f"Cannot verify replay numerical equivalence: invalid execution.done.json ({exc})") from exc
+                        done_doc = {}
                     ref_path_str = done_doc.get("path")
-                except (OSError, ValueError):
-                    ref_path_str = None
-                if isinstance(ref_path_str, str) and ref_path_str:
-                    ref_dir = Path(ref_path_str)
-                    if ref_dir.is_dir():
+                    ref_dir = Path(ref_path_str) if isinstance(ref_path_str, str) and ref_path_str else None
+                    if clean_struct_manifest is not None and (ref_dir is None or not ref_dir.is_dir()):
+                        raise ValueError(
+                            f"Cannot verify replay numerical equivalence: full output directory missing ({ref_path_str!r})"
+                        )
+                    if ref_dir is not None and ref_dir.is_dir():
                         replay_equiv = verify_replay_numerical_equivalence(
                             ref_dir, out, plan, clean_manifest=clean_struct_manifest
                         )
@@ -2855,6 +2876,7 @@ class Reproduction:
             catalog=catalog,
             binding=plan_binding,
             domain=self.domain,
+            plan_path_override=staged,
         )
         atomic_json(self.root / "audit.json", {
             "verdict": "PASS",

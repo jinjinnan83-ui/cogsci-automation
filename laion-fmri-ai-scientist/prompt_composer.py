@@ -13,6 +13,7 @@ from typing import Any, Mapping
 
 from primitives import atomic_json, canonical_sha256, read_json, sha256_file
 from repo_contract import REPO_CONTRACT_FILENAME, ROOT
+from task_staging import LeaseViolationError, _assert_no_symlink_chain
 
 PROMPT_COMPOSER_VERSION = "t06f-v1"
 EXPERIMENT_CONTEXT_FILENAME = "experiment_context.json"
@@ -136,8 +137,13 @@ def compose_prompt(
     components: list[dict[str, str]] = []
     blocks: list[str] = []
     for rel in rel_paths:
-        target = (p_root / rel).resolve()
-        if not target.is_relative_to(p_root) or not target.is_file() or target.is_symlink():
+        raw_target = p_root / rel
+        try:
+            _assert_no_symlink_chain(p_root, raw_target)
+        except (ValueError, LeaseViolationError) as exc:
+            raise FileNotFoundError(f"Prompt component traverses symlink: {rel!r}") from exc
+        target = raw_target.resolve()
+        if not target.is_relative_to(p_root) or not target.is_file():
             raise FileNotFoundError(f"Prompt component missing or unsafe: {rel!r}")
         text = target.read_text(encoding="utf-8").strip()
         components.append({
@@ -163,34 +169,47 @@ def build_experiment_context(
     binding: Mapping[str, Any] | None = None,
     domain: str | None = None,
     prompts_root: Path | str | None = None,
+    plan_path_override: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build one unified, hash-bound Locked Experiment Context shared across all agents."""
     from capability_catalog import get_registered_adapters
 
     root = Path(run_root).resolve()
     inputs_path = root / "inputs.json"
-    plan_path = root / "plan.locked.json"
+    if plan_path_override is not None:
+        raw_pp = Path(plan_path_override)
+        plan_path = raw_pp.parent.resolve() / raw_pp.name
+    else:
+        plan_path = root / "plan.locked.json"
     rc_path = root / REPO_CONTRACT_FILENAME
 
-    inputs_sha = sha256_file(inputs_path) if inputs_path.is_file() and not inputs_path.is_symlink() else None
-    rc_sha = sha256_file(rc_path) if rc_path.is_file() and not rc_path.is_symlink() else None
-    plan_sha = (
-        sha256_file(plan_path)
-        if plan_path.is_file() and not plan_path.is_symlink()
-        else canonical_sha256(plan)
-    )
+    def _safe_sha(p: Path) -> str | None:
+        if not p.exists():
+            return None
+        _assert_no_symlink_chain(root, p)
+        return sha256_file(p) if p.is_file() else None
+
+    inputs_sha = _safe_sha(inputs_path)
+    rc_sha = _safe_sha(rc_path)
+    plan_sha = _safe_sha(plan_path) or canonical_sha256(plan)
 
     eff_catalog = dict(catalog or {})
-    if not eff_catalog and (root / "execution" / "capability_catalog.json").is_file():
+    cat_path = root / "execution" / "capability_catalog.json"
+    if not eff_catalog and cat_path.exists():
         try:
-            eff_catalog = read_json(root / "execution" / "capability_catalog.json") or {}
+            _assert_no_symlink_chain(root, cat_path)
+            if cat_path.is_file():
+                eff_catalog = read_json(cat_path) or {}
         except (OSError, ValueError):
             eff_catalog = {}
 
     eff_binding = dict(binding or {})
-    if not eff_binding and (root / "execution" / "plan_binding.json").is_file():
+    bind_path = root / "execution" / "plan_binding.json"
+    if not eff_binding and bind_path.exists():
         try:
-            eff_binding = read_json(root / "execution" / "plan_binding.json") or {}
+            _assert_no_symlink_chain(root, bind_path)
+            if bind_path.is_file():
+                eff_binding = read_json(bind_path) or {}
         except (OSError, ValueError):
             eff_binding = {}
 
@@ -261,6 +280,15 @@ def build_experiment_context(
             "experimental_units": plan.get("experimental_units"),
             "design": plan.get("design"),
             "claim_ids": [c.get("id") for c in (plan.get("claims") or []) if isinstance(c, Mapping)],
+            "claims": [
+                {
+                    k: c[k]
+                    for k in ("id", "primary_metric", "control_metrics", "requires", "evidence", "expected_testability")
+                    if k in c
+                }
+                for c in (plan.get("claims") or [])
+                if isinstance(c, Mapping)
+            ],
             "analysis_ids": [a.get("id") for a in (plan.get("analyses") or []) if isinstance(a, Mapping)],
             "checks": list(plan.get("checks") or []),
             "declarative_checks_count": len(plan.get("declarative_checks") or []),
@@ -286,6 +314,7 @@ def write_experiment_context(
     binding: Mapping[str, Any] | None = None,
     domain: str | None = None,
     prompts_root: Path | str | None = None,
+    plan_path_override: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build and atomically persist `execution/experiment_context.json`."""
     root = Path(run_root).resolve()
@@ -298,6 +327,7 @@ def write_experiment_context(
         binding=binding,
         domain=domain,
         prompts_root=prompts_root,
+        plan_path_override=plan_path_override,
     )
     atomic_json(exec_dir / EXPERIMENT_CONTEXT_FILENAME, ctx)
     return ctx

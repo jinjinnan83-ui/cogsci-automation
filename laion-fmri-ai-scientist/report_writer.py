@@ -34,6 +34,28 @@ _HARMLESS_STAT_TERMS_RE = re.compile(
 )
 
 
+def _effective_resp_source(plan: Mapping[str, Any]) -> str:
+    raw = plan.get("response_source")
+    if isinstance(raw, str) and raw:
+        return raw
+    if plan.get("plan_version") == 2:
+        design = plan.get("design")
+        if isinstance(design, Mapping) and design.get("type") == "simulation":
+            return "none"
+    return "measured"
+
+
+def _dynamic_report_title(plan: Mapping[str, Any]) -> str:
+    is_laion = plan.get("domain") != "generic" and plan.get("plan_version", 1) == 1
+    if is_laion:
+        return "# LAION 复现实验报告"
+    design = plan.get("design") if isinstance(plan.get("design"), Mapping) else None
+    dtype = str(design.get("type") or "").strip() if design else ""
+    if dtype:
+        return f"# 科研复现实验报告（{dtype}）"
+    return "# 科研复现实验报告"
+
+
 def _format_structured_results_table(
     structured_results: Mapping[str, Any],
     replay_equivalence: Mapping[str, Any] | None = None,
@@ -85,7 +107,6 @@ def render_deterministic_report(
 ) -> str:
     """Render the exact host-deterministic fallback Markdown report."""
     tests = list(preflight.get("tests") or [])
-    is_laion = plan.get("domain") != "generic" and plan.get("plan_version", 1) == 1
     exp_units = plan.get("experimental_units") if isinstance(plan.get("experimental_units"), Mapping) else None
     units_line = (
         [f"实验单位：推断单位=`{exp_units.get('inference')}`，观测单位=`{exp_units.get('observation')}`。", ""]
@@ -101,13 +122,13 @@ def render_deterministic_report(
             _format_structured_results_table(structured_results, replay_equivalence),
         ]
     lines = [
-        "# LAION 复现实验报告" if is_laion else "# 科研复现实验报告",
+        _dynamic_report_title(plan),
         "",
         f"**结论评级**：`{grade}`",
         "",
         summary.strip(),
         "",
-        f"响应来源：`{plan.get('response_source', 'measured')}`。",
+        f"响应来源：`{_effective_resp_source(plan)}`。",
         "",
         *units_line,
         f"终审范围：{audit_scope}",
@@ -254,10 +275,9 @@ def build_report_slot_catalog(
         slots[key] = value
         provenance[key] = meta
 
-    is_laion = plan.get("domain") != "generic" and plan.get("plan_version", 1) == 1
     register(
         "{{report:title}}",
-        "# LAION 复现实验报告" if is_laion else "# 科研复现实验报告",
+        _dynamic_report_title(plan),
         {"source": "plan.locked.json", "field": "title"},
     )
     register("{{audit:grade}}", str(grade), {"source": "final_audit.json", "field": "grade"})
@@ -265,7 +285,7 @@ def build_report_slot_catalog(
     register("{{audit:scope}}", audit_scope, {"source": "final_audit.json", "field": "audit_scope"})
     register(
         "{{plan:response_source}}",
-        str(plan.get("response_source", "measured")),
+        _effective_resp_source(plan),
         {"source": "plan.locked.json", "field": "response_source"},
     )
     if isinstance(plan.get("experimental_units"), Mapping):
@@ -282,10 +302,12 @@ def build_report_slot_catalog(
             if m not in method_names:
                 method_names.append(m)
     for st in plan.get("statistics") or []:
-        if isinstance(st, Mapping) and isinstance(st.get("test"), str) and st["test"].strip():
-            m = st["test"].strip()
-            if m not in method_names:
-                method_names.append(m)
+        if isinstance(st, Mapping):
+            for mfield in ("test", "method"):
+                if isinstance(st.get(mfield), str) and st[mfield].strip():
+                    m = st[mfield].strip()
+                    if m not in method_names:
+                        method_names.append(m)
     if method_names:
         register("{{plan:methods}}", ", ".join(method_names), {"source": "plan.locked.json", "field": "methods"})
         for m_idx, m_name in enumerate(method_names, 1):
@@ -504,15 +526,15 @@ def render_single_pass(draft: str, slots: Mapping[str, str]) -> str:
 def _report_system_prompt() -> str:
     return (
         "你是科研复现报告撰写 Agent（只读、不可改代码、不可改评级）。\n"
-        "请根据提供的锁定计划、统计分辨率预检、正式 results.csv 行与槽位清单"
+        "请根据提供的锁定计划、统计分辨率预检、正式 results.csv 行、结构化高维结果清单与槽位清单"
         "（以及附带的实验图表），用中文撰写一份结构清晰的科研复现实验报告，返回 JSON 对象：\n"
         '{"markdown": "<完整的 Markdown 正文>"}\n'
         "严格约束：\n"
-        "1. 只能使用清单中已登记的 `{{...}}` 占位符引用数值、表格、图表和评级；严禁发明未知槽位。\n"
+        "1. 只能使用清单中已登记的 `{{...}}` 占位符引用标题、方法名、数值、表格、高维产物、图表和评级；严禁发明未知槽位。\n"
         "2. 必须包含：`{{audit:grade}}`、`{{audit:summary}}`、`{{results:file}}`，"
         "每条可测锁定主张至少引用一个对应的 `{{metric:r...}}` 槽位，"
         "所有 `not_testable` 主张只需引用对应的 `{{boundary:r...}}` 槽位（无需重复引用同一行的 `{{metric:r...}}`），"
-        "以及清单中列出的全部 `{{figure:f...}}` 图片槽位。\n"
+        "以及清单中列出的全部 `{{figure:f...}}` 图片槽位；若清单包含 `{{table:structured_results}}` / `{{structured:s...}}` / `{{equivalence:summary}}`，请一并引用以呈现已验证的高维结果与复跑等价性；方法名称可使用 `{{plan:methods}}` 或 `{{method:m...}}` 槽位，标题可使用 `{{report:title}}`。\n"
         "3. 不得在 `{{...}}` 槽位之外手写任何阿拉伯数字、百分号 `%`、中英文数量词或评级词"
         "（fully/mostly/partially/mostly not/not at all/unclear）；"
         "不要手写 Markdown 表格或 `![...](...)` 图片语法，表格与图片请使用宿主槽位。\n"
@@ -530,7 +552,7 @@ def _catalog_prompt_payload(
 ) -> dict[str, Any]:
     return {
         "plan_claims": plan.get("claims") or [],
-        "response_source": plan.get("response_source", "measured"),
+        "response_source": _effective_resp_source(plan),
         "rois": plan.get("rois") or [],
         "preflight_tests": preflight.get("tests") or [],
         "rows_with_index": [
@@ -554,6 +576,11 @@ def _catalog_prompt_payload(
             },
             "not_testable_boundary_slots": catalog["boundary_slots"],
             "figure_slots": catalog["figure_slots"],
+            "structured_result_slots": catalog.get("structured_slots") or [],
+            "optional_slots": [
+                tok for tok in ("{{report:title}}", "{{plan:methods}}", "{{table:structured_results}}", "{{equivalence:summary}}")
+                if tok in catalog["slots"]
+            ],
         },
     }
 

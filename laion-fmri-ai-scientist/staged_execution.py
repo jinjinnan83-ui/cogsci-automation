@@ -347,17 +347,27 @@ def implement_task(
             if assigned_checks
             else "All `plan.checks` are owned by upstream stages—do NOT duplicate `primitives.record_analysis_check` here. "
         )
+        from experiment_plan import plan_allows_deferred_check_stats
+
+        stat_exec_note = (
+            "In `check` mode, follow `plan.execution_policy.check_sampling` and call "
+            "`primitives.record_deferred_statistic(...)` for any confirmatory test whose locked `n` cannot be run on "
+            "the smoke subsample (while still implementing and executing the real statistical primitive call in `full` and `clean_verify`)."
+            if plan_allows_deferred_check_stats(plan)
+            else "Exercise all locked `plan.statistics` primitives (including `paired_inference` for `exact_sign_flip`) in BOTH `check` and `full`."
+        )
         stage_contract_note = (
             "This task is the final pipeline stage owning top-level `reproduce.sh` (mounted at `/code`). "
             "It accepts `check` and `full`, reads upstream frozen artifacts read-only from `/stages/<dep_id>/` "
             "(or `/fit/` for legacy `fit`, and `primitives.load_stage_artifact('<dep_id>', '<name>')` for `.npz` arrays), "
             + final_checks_note
             + "Writes `/out/smoke.csv` (in `check`) or `/out/results.csv` (in `full`) with columns "
-            "`claim_id,metric,value`, and produces required figures under `/out/figures/`. "
+            "`claim_id,metric,value`, saves any planned high-dimensional structured results via "
+            "`primitives.save_structured_result(...)` under `/out/results/`, and produces required figures under `/out/figures/`. "
             "If any row uses `metric='not_testable'`, also write `/out/not_testable_evidence.json` with "
-            "{\"claims\": {\"<claim_id>\": {\"kind\": \"missing_asset_path\"|\"unmounted_asset\"|\"missing_contract_feature\", "
+            "{\"claims\": {\"<claim_id>\": {\"kind\": \"missing_asset_path\"|\"unmounted_asset\"|\"missing_contract_feature\"|\"missing_catalog_capability\", "
             "\"asset\": \"<asset_name>\", \"target\": \"<relative_path_or_feature>\"}}} (omit `target` only for `unmounted_asset`). "
-            "Exercise all locked `plan.statistics` primitives (including `paired_inference` for `exact_sign_flip`) in BOTH `check` and `full`."
+            + stat_exec_note
         )
     blocker_note = (
         "Use `update_task_memory` sparingly to save advisory `pending`/`next_action` notes across dispatches. "
@@ -399,6 +409,15 @@ def implement_task(
         if decl_specs
         else ""
     )
+    composed_worker_note = ""
+    if plan.get("plan_version") == 2 or plan.get("domain") == "generic":
+        from prompt_composer import compose_prompt
+
+        cat_file = run.root / "execution" / "capability_catalog.json"
+        cached_cat = read_json(cat_file) if cat_file.is_file() else None
+        composed_worker_note = "\n" + compose_prompt(
+            role="worker", catalog=cached_cat, plan=plan, domain=plan.get("domain")
+        )["text"]
     instruction = (
         "You are the coding agent for this stage; the coordinator/reviewer will inspect your patch after you submit. "
         + staging_start_note
@@ -414,6 +433,7 @@ def implement_task(
         + decl_note
         + "\n"
         + schema_hint
+        + composed_worker_note
         + "\nOwned files: " + json.dumps(norm_task["owned_files"], ensure_ascii=False)
         + upstream_block
         + ("\n" + resume_context if resume_context else "")

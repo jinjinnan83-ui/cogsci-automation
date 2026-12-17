@@ -1542,8 +1542,12 @@ def verify_objective_not_testable_evidence(
 
             eff_catalog = discover(mounted, run_root=run_root, plan=plan)
             probe_plan = {
+                **{
+                    k: plan[k]
+                    for k in ("plan_version", "design", "resources", "preprocessing", "analyses", "data_access")
+                    if k in plan
+                },
                 "claims": [{"id": cid, "requires": [cap_name.strip()], "expected_testability": "not_testable"}],
-                "data_access": plan.get("data_access") or {},
             }
             feas = evaluate_five_state_feasibility(probe_plan, eff_catalog)
             cap_state = (feas.get("capability_matrix") or {}).get(cap_name.strip(), {}).get("state")
@@ -3327,6 +3331,19 @@ def verify_clean_replay_compatibility(
         dag_evidence=result.get("dag_check_evidence"),
     )
     rows = ra.load_results(out_dir / "results.csv", plan, full=True)
+    from structured_results import load_and_verify_result_manifest, verify_replay_numerical_equivalence
+
+    clean_struct_manifest = load_and_verify_result_manifest(out_dir, plan, mode="clean_verify")
+    replay_equiv = None
+    done_marker = resolved_root / "execution.done.json"
+    if clean_struct_manifest is not None and done_marker.is_file():
+        done_doc = read_json(done_marker) or {}
+        ref_path_str = done_doc.get("path")
+        if not isinstance(ref_path_str, str) or not ref_path_str or not Path(ref_path_str).is_dir():
+            raise ValueError("Cannot verify replay numerical equivalence: execution.done.json path is missing")
+        replay_equiv = verify_replay_numerical_equivalence(
+            Path(ref_path_str), out_dir, plan, clean_manifest=clean_struct_manifest
+        )
     if plan.get("require_figures") and not list((out_dir / "figures").glob("*.png")):
         raise ValueError("Independent replay did not produce figures under figures/")
 
@@ -3337,6 +3354,8 @@ def verify_clean_replay_compatibility(
         "artifacts": artifacts,
         "guards": guards,
         "rows": rows,
+        "structured_results": clean_struct_manifest,
+        "replay_equivalence": replay_equiv,
     }
 
 

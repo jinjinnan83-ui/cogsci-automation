@@ -875,9 +875,22 @@ def save_structured_result(
     if not axes_list:
         raise ValueError("axes must be a nonempty sequence of axis/column labels")
 
-    base_out = Path(out_dir).resolve() if out_dir is not None else Path(os.environ.get("LAION_OUT_DIR", "/out")).resolve()
+    if _is_sandbox_support_mount():
+        base_out = Path("/out").resolve()
+    elif out_dir is not None:
+        raw_out = Path(out_dir)
+        if raw_out.is_symlink():
+            raise ValueError(f"Structured result out_dir cannot be a symlink: {out_dir}")
+        _reject_inputs_path(raw_out, "out_dir")
+        base_out = raw_out.resolve()
+    else:
+        base_out = _resolve_trusted_dir("LAION_OUT_DIR", "/out", label="LAION_OUT_DIR")
+
     results_dir = base_out / "results"
+    if results_dir.is_symlink():
+        raise ValueError("Structured results directory cannot be a symlink")
     results_dir.mkdir(parents=True, exist_ok=True)
+    results_dir_resolved = results_dir.resolve()
 
     # Infer format & target path safely under results/
     if artifact_rel is None:
@@ -897,16 +910,27 @@ def save_structured_result(
             raise ValueError(f"Illegal artifact_rel path: {artifact_rel!r}")
         rel = clean
 
-    target = (base_out / rel).resolve()
-    if not target.is_relative_to(results_dir):
+    if rel == "results/result_manifest.json" or Path(rel).name == "guards.json":
+        raise ValueError(f"Protected manifest/guard path cannot be overwritten: {rel!r}")
+
+    # Verify zero symlinks on every intermediate segment and leaf before resolving/writing.
+    probe = base_out
+    for part in Path(rel).parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise ValueError(f"Structured result path traverses symlink segment: {rel!r}")
+    raw_target = base_out / rel
+    raw_target.parent.mkdir(parents=True, exist_ok=True)
+    target = raw_target.resolve()
+    if not target.is_relative_to(results_dir_resolved):
         raise ValueError(f"Structured result artifact must stay inside results/: {rel!r}")
-    target.parent.mkdir(parents=True, exist_ok=True)
 
     suffix = target.suffix.lower()
     fmt = suffix.lstrip(".")
     shape: list[int] = []
     dtype_str = "structured"
     array_keys: list[str] = []
+    primary_key_name: str | None = None
     columns: list[str] = []
 
     if suffix == ".npz":
@@ -916,8 +940,8 @@ def save_structured_result(
             payload = {str(k): np.asarray(v) for k, v in data.items()}
         else:
             raise ValueError("NPZ structured result requires a numpy array or nonempty dict of arrays")
-        primary_key = next(iter(payload.keys()))
-        primary_arr = payload[primary_key]
+        primary_key_name = next(iter(payload.keys()))
+        primary_arr = payload[primary_key_name]
         for k_arr, v_arr in payload.items():
             if v_arr.dtype.kind in {"f", "c"} and not np.all(np.isfinite(v_arr)):
                 raise ValueError(f"Structured result {rid!r} array {k_arr!r} contains non-finite values")
@@ -968,14 +992,18 @@ def save_structured_result(
     }
     if array_keys:
         entry["array_keys"] = array_keys
+    if primary_key_name is not None:
+        entry["primary_key"] = primary_key_name
     if columns:
         entry["columns"] = columns
     if isinstance(extra, Mapping) and extra:
         entry["extra"] = dict(extra)
 
     manifest_path = results_dir / "result_manifest.json"
+    if manifest_path.is_symlink():
+        raise ValueError("results/result_manifest.json cannot be a symlink")
     manifest: dict[str, Any] = {"version": 1, "results": []}
-    if manifest_path.is_file() and not manifest_path.is_symlink():
+    if manifest_path.is_file():
         try:
             loaded = read_json(manifest_path)
             if isinstance(loaded, dict) and isinstance(loaded.get("results"), list):

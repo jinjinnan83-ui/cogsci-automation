@@ -31,6 +31,7 @@ from repo_contract import (
     value_pattern,
 )
 from task_staging import (
+    LeaseViolationError,
     _assert_no_symlink_chain,
     _has_binary_extension,
     is_inputs_path,
@@ -168,8 +169,10 @@ def _iter_authorized_files_with_truncation(
     max_files: int = _MAX_DISCOVERY_FILES,
 ) -> tuple[list[tuple[str, Path]], bool]:
     """Enumerate safe regular files inside `asset_root` respecting `data_access` and rejecting symlinks."""
+    if asset_root.is_symlink():
+        return [], False
     resolved_root = asset_root.resolve()
-    if resolved_root.is_symlink() or not resolved_root.exists():
+    if not resolved_root.exists():
         return [], False
     if resolved_root.is_file():
         if _subpath_allowed("", list(declared_subpaths) if declared_subpaths is not None else None, is_dir=False):
@@ -776,8 +779,9 @@ def _extract_sidecar_meta_for_file(
                     merged[k] = v
             if src_rel not in sources:
                 sources.append(src_rel)
-        # Bundle-level verified acquisition fields (never overwrite per-file modality from a generic bundle manifest).
-        for top_key in ("sampling_rate_hz", "SamplingFrequency", "sfreq", "unit", "units", "axes", "channels"):
+        # Bundle-level verified acquisition metadata only (never copy axes/unit onto unrelated files;
+        # per-file axes/unit must come from direct <stem>.json sidecar or explicit `resources[file]` entry).
+        for top_key in ("sampling_rate_hz", "SamplingFrequency", "sfreq", "channels"):
             if top_key in doc and top_key not in merged:
                 merged[top_key] = doc[top_key]
                 if src_rel not in sources:
@@ -1123,7 +1127,7 @@ def _discover_asset_resources(
                 len(primary_shape) >= 2
                 and primary_shape[-1] == primary_shape[-2]
                 and primary_shape[-1] > 1
-                and any(isinstance(d.get("modality"), str) and d["modality"] == "connectivity" for d in [sidecar])
+                and sidecar.get("modality") == "connectivity"
             ):
                 if "connectivity" not in mod_tags:
                     mod_tags.append("connectivity")
@@ -1817,14 +1821,26 @@ def verify(
             for spec in contract["result_specs"]:
                 if not isinstance(spec, Mapping):
                     continue
+                req_modes = spec.get("required_in_modes")
+                if isinstance(req_modes, list) and req_modes:
+                    if mode not in req_modes:
+                        continue
+                elif mode not in {"full", "clean_verify"}:
+                    continue
                 artifact_rel = spec.get("artifact")
                 if isinstance(artifact_rel, str) and artifact_rel.strip():
                     clean_rel = artifact_rel.strip().lstrip("/")
-                    if ".." in clean_rel.split("/"):
+                    if ".." in clean_rel.split("/") or Path(clean_rel).name == "guards.json":
                         issues.append({"code": "UNSAFE_ARTIFACT_REF", "message": f"Illegal result artifact ref: {artifact_rel!r}"})
                         continue
-                    target = out_dir / clean_rel
-                    if not target.is_file() or target.is_symlink():
+                    raw_target = out_dir / clean_rel
+                    try:
+                        _assert_no_symlink_chain(out_dir, raw_target)
+                    except (ValueError, LeaseViolationError) as exc:
+                        issues.append({"code": "UNSAFE_ARTIFACT_REF", "message": str(exc)})
+                        continue
+                    target = raw_target.resolve()
+                    if not target.is_relative_to(out_dir.resolve()) or not target.is_file():
                         issues.append({
                             "code": "MISSING_RESULT_ARTIFACT",
                             "message": f"Declared result_spec artifact {clean_rel!r} not found in {out_dir}",

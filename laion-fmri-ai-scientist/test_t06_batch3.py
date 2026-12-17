@@ -242,6 +242,89 @@ class StructuredHighDimResultsAndEquivalenceTests(unittest.TestCase):
                 load_and_verify_result_manifest(empty_out, plan, mode="full")
             self.assertEqual(gap.exception.error_code, "SPEC_COVERAGE_GAP")
 
+            # Audit regression 1: multi-array NPZ where primary key is NOT alphabetically first!
+            multi_out = root / "multi_out"
+            multi_out.mkdir()
+            old_g2 = os.environ.get("LAION_GUARDS_PATH")
+            os.environ["LAION_GUARDS_PATH"] = str(multi_out / "guards.json")
+            try:
+                primitives.save_structured_result(
+                    "rsa_matrix",
+                    {"zeta_rdm": rdm, "alpha_labels": np.array(["s0", "s1", "s2", "s3"])},
+                    claim_id="C1_rsa",
+                    kind="matrix",
+                    axes=["stimulus", "stimulus"],
+                    unit="dissimilarity",
+                    out_dir=multi_out,
+                )
+                # Protected manifest overwrite is forbidden!
+                with self.assertRaisesRegex(ValueError, "Protected"):
+                    primitives.save_structured_result(
+                        "bad_over",
+                        {"x": 1},
+                        claim_id="C1_rsa",
+                        kind="table",
+                        axes=["a"],
+                        unit="u",
+                        artifact_rel="results/result_manifest.json",
+                        out_dir=multi_out,
+                    )
+            finally:
+                if old_g2 is None:
+                    os.environ.pop("LAION_GUARDS_PATH", None)
+                else:
+                    os.environ["LAION_GUARDS_PATH"] = old_g2
+            ver_multi = load_and_verify_result_manifest(multi_out, plan, mode="full")
+            self.assertIsNotNone(ver_multi)
+
+            # Audit regression 2: symlinked results/ dir escaping out_dir is rejected!
+            ext_dir = root / "external_dir"
+            ext_dir.mkdir()
+            shutil.copytree(multi_out / "results", ext_dir / "stolen")
+            sym_out = root / "sym_out"
+            sym_out.mkdir()
+            os.symlink(ext_dir / "stolen", sym_out / "results")
+            with self.assertRaises(StructuredResultError) as sym_err:
+                load_and_verify_result_manifest(sym_out, plan, mode="full")
+            self.assertEqual(sym_err.exception.error_code, "UNSAFE_ARTIFACT_REF")
+
+            # Audit regression 3: capability_catalog.verify in check mode respects required_in_modes (no false miss)
+            v_check_ok = verify(contract, empty_out, mode="check", plan=plan)
+            self.assertTrue(v_check_ok["verified"], v_check_ok["issues"])
+
+            # Audit regression 4: invalid required_in_modes rejected & multi-hop UNSUPPORTED propagates
+            bad_modes_plan = copy.deepcopy(plan)
+            bad_modes_plan["result_specs"][0]["required_in_modes"] = ["never"]
+            with self.assertRaisesRegex(ValueError, "required_in_modes"):
+                validate_experiment_plan_v2(bad_modes_plan)
+
+            from capability_catalog import bind, discover
+
+            fif_dir = root / "fif_study"
+            fif_dir.mkdir()
+            (fif_dir / "raw.fif").write_bytes(b"FIF")
+            cat_fif = discover({"fif_study": fif_dir})
+            multihop_plan = {
+                "plan_version": 2,
+                "experimental_units": {"inference": "subject", "observation": "trial"},
+                "design": {"type": "within_subject"},
+                "conditions": ["a"],
+                "resources": [{"id": "raw", "asset": "fif_study", "path": "raw.fif"}],
+                "observations": [{"id": "obs1"}],
+                "preprocessing": [{"id": "step1", "inputs": ["raw"], "outputs": ["mid_feat"], "derives": ["mid_feat"]}],
+                "analyses": [{"id": "step2", "method": "m", "inputs": ["mid_feat"], "outputs": ["final_metric"], "derives": ["final_metric"]}],
+                "claims": [{
+                    "id": "C1", "source": "s", "prediction": "p", "primary_metric": "m1",
+                    "requires": ["final_metric"], "evidence": ["final_metric"],
+                    "expected_testability": "not_testable",
+                }],
+                "data_access": {"fif_study": ["raw.fif"]},
+            }
+            c_mh = bind(multihop_plan, cat_fif)
+            self.assertFalse(c_mh["feasible"])
+            self.assertEqual(c_mh["capability_matrix"]["final_metric"]["state"], "UNSUPPORTED")
+            self.assertTrue(any(it["code"] == "UNSUPPORTED_NOT_TESTABLE_FORBIDDEN" for it in c_mh["blocking_issues"]))
+
     def test_replay_numerical_equivalence_all_methods_and_drift_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -459,6 +459,9 @@ def _verify_final_frozen_invariants(
 def run_kimi_coordinator(run, plan: dict, repair_note: str | Exception = "") -> None:
     """Thin Kimi Coordinator loop delegating all validation, budgets, and state changes to HostExecutionEngine."""
     lock_repo_contract(run.root, assets=run.assets, plan=plan)
+    from prompt_composer import write_experiment_context
+
+    write_experiment_context(run.root, plan=plan, domain=getattr(run, "domain", plan.get("domain")))
     store = open_host_beads(run.root)
     for lease in resume_staged_transactions(run.root, store):
         result = promote(run, store, lease)

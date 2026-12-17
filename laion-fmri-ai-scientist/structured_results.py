@@ -8,6 +8,7 @@ verifies numerical equivalence between `full` and independent `clean_verify` rep
 from __future__ import annotations
 
 import csv
+import json
 import math
 from pathlib import Path
 from typing import Any, Mapping
@@ -15,10 +16,19 @@ from typing import Any, Mapping
 import numpy as np
 
 from experiment_plan import VALID_EQUIVALENCE_METHODS, VALID_RESULT_FORMATS, VALID_RESULT_KINDS
-from primitives import canonical_sha256, read_json, sha256_file
+from primitives import canonical_sha256, sha256_file
+from task_staging import LeaseViolationError, _assert_no_symlink_chain
 
 RESULT_MANIFEST_REL = "results/result_manifest.json"
 REPLAY_EQUIVALENCE_FILENAME = "replay_equivalence.json"
+
+
+def _read_strict_json(path: Path) -> Any:
+    """Parse JSON while strictly rejecting non-finite constants (NaN/Infinity)."""
+    def _reject_nonfinite(tok: str) -> Any:
+        raise StructuredResultError("NON_FINITE_RESULT", f"{path.name} contains non-finite JSON constant {tok!r}")
+
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
 
 
 class StructuredResultError(ValueError):
@@ -31,16 +41,30 @@ class StructuredResultError(ValueError):
 
 def _safe_result_path(out_dir: Path, rel_path: str) -> Path:
     clean = str(rel_path or "").strip().lstrip("/")
-    if not clean or ".." in clean.split("/") or not clean.startswith("results/"):
+    if (
+        not clean
+        or ".." in clean.split("/")
+        or not clean.startswith("results/")
+        or clean == RESULT_MANIFEST_REL
+        or Path(clean).name == "guards.json"
+    ):
         raise StructuredResultError(
             "UNSAFE_ARTIFACT_REF",
             f"Structured result artifact must be a safe path under 'results/': {rel_path!r}",
         )
-    base = out_dir.resolve()
-    results_root = (base / "results").resolve()
+    raw_base = Path(out_dir)
+    if raw_base.is_symlink():
+        raise StructuredResultError("UNSAFE_ARTIFACT_REF", f"Output root cannot be a symlink: {out_dir}")
+    base = raw_base.resolve()
+    raw_results_dir = base / "results"
+    if raw_results_dir.is_symlink():
+        raise StructuredResultError("UNSAFE_ARTIFACT_REF", "results/ directory cannot be a symlink")
     raw_target = base / clean
-    if raw_target.is_symlink():
-        raise StructuredResultError("UNSAFE_ARTIFACT_REF", f"Structured result cannot be a symlink: {clean!r}")
+    try:
+        _assert_no_symlink_chain(base, raw_target)
+    except (ValueError, LeaseViolationError) as exc:
+        raise StructuredResultError("UNSAFE_ARTIFACT_REF", str(exc)) from exc
+    results_root = raw_results_dir.resolve()
     target = raw_target.resolve()
     if not target.is_relative_to(results_root):
         raise StructuredResultError("UNSAFE_ARTIFACT_REF", f"Structured result escapes results/: {clean!r}")
@@ -147,7 +171,7 @@ def _verify_single_artifact_content(target: Path, entry: Mapping[str, Any]) -> d
         return {"actual_shape": actual_shape, "columns": cols, "n_rows": len(rows)}
 
     if suffix == "json":
-        doc = read_json(target)
+        doc = _read_strict_json(target)
         return {"json_type": type(doc).__name__}
 
     raise StructuredResultError("ARTIFACT_SCHEMA_MISMATCH", f"Unsupported structured result suffix: {suffix!r}")
@@ -165,13 +189,16 @@ def load_and_verify_result_manifest(
     Fails closed via `StructuredResultError` on missing required artifacts, hash tampering,
     non-finite values, or schema mismatches.
     """
-    base_out = Path(out_dir).resolve()
+    raw_out = Path(out_dir)
+    if raw_out.is_symlink():
+        raise StructuredResultError("UNSAFE_ARTIFACT_REF", f"Output directory cannot be a symlink: {out_dir}")
+    base_out = raw_out.resolve()
     manifest_path = base_out / RESULT_MANIFEST_REL
     raw_specs = [s for s in (plan.get("result_specs") or []) if isinstance(s, Mapping) and _is_structured_spec(s)]
     required_specs = [s for s in raw_specs if _spec_required_in_mode(s, mode)]
     spec_by_id = {str(s["id"]): s for s in raw_specs if s.get("id")}
 
-    if not manifest_path.exists():
+    if not manifest_path.exists() and not manifest_path.is_symlink():
         if required_specs:
             missing_ids = sorted(str(s["id"]) for s in required_specs)
             raise StructuredResultError(
@@ -181,11 +208,17 @@ def load_and_verify_result_manifest(
             )
         return None
 
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise StructuredResultError("UNSAFE_ARTIFACT_REF", f"{RESULT_MANIFEST_REL} cannot be a symlink")
+    try:
+        _assert_no_symlink_chain(base_out, manifest_path)
+    except (ValueError, LeaseViolationError) as exc:
+        raise StructuredResultError("UNSAFE_ARTIFACT_REF", str(exc)) from exc
+    if not manifest_path.is_file():
+        raise StructuredResultError("UNSAFE_ARTIFACT_REF", f"{RESULT_MANIFEST_REL} must be a regular file")
 
     try:
-        doc = read_json(manifest_path)
+        doc = _read_strict_json(manifest_path)
+    except StructuredResultError:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise StructuredResultError("MANIFEST_INVALID", f"Invalid JSON in {RESULT_MANIFEST_REL}: {exc}") from exc
 
@@ -469,6 +502,12 @@ def verify_replay_numerical_equivalence(
         ref_path = _safe_result_path(ref_root, str(er["artifact"]))
         clean_path = _safe_result_path(clean_root, str(ec["artifact"]))
         fmt = str(er.get("format") or "").lower()
+        clean_fmt = str(ec.get("format") or "").lower()
+        if fmt != clean_fmt:
+            raise StructuredResultError(
+                "EQUIVALENCE_MISMATCH",
+                f"Result {rid!r} format differs between full ({fmt!r}) and clean_verify ({clean_fmt!r})",
+            )
 
         if fmt == "npz":
             with np.load(ref_path, allow_pickle=False) as fa, np.load(clean_path, allow_pickle=False) as fb:
@@ -494,8 +533,8 @@ def verify_replay_numerical_equivalence(
         elif fmt in {"csv", "tsv"}:
             metric_res = _compare_tabular_files(ref_path, clean_path, rule, rid)
         elif fmt == "json":
-            ja = read_json(ref_path)
-            jb = read_json(clean_path)
+            ja = _read_strict_json(ref_path)
+            jb = _read_strict_json(clean_path)
             if ja != jb:
                 raise StructuredResultError("EQUIVALENCE_MISMATCH", f"JSON result {rid!r} differs in clean_verify")
             metric_res = {"passed": True, "max_abs_diff": 0.0, "correlation": 1.0}

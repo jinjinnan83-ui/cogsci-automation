@@ -475,6 +475,24 @@ def validate_experiment_plan_v2(plan: Mapping[str, Any], *, legacy_identifiers: 
                 art = spec["artifact"]
                 if not isinstance(art, str) or not art.strip() or art.startswith("/") or ".." in art.split("/"):
                     raise ValueError(f"plan.result_specs[{idx}].artifact must be a safe relative path")
+                clean_art = art.strip().lstrip("/")
+                if Path(clean_art).name == "guards.json" or clean_art == "results/result_manifest.json":
+                    raise ValueError(
+                        f"plan.result_specs[{idx}].artifact cannot reference protected path {art!r}"
+                    )
+            if "required_in_modes" in spec and spec["required_in_modes"] is not None:
+                rm = _validate_nonempty_str_list(
+                    spec["required_in_modes"], f"plan.result_specs[{idx}].required_in_modes", allow_empty=False
+                )
+                valid_rm = {"check", "full", "clean_verify"}
+                if any(m not in valid_rm for m in rm):
+                    raise ValueError(
+                        f"plan.result_specs[{idx}].required_in_modes entries must be in {sorted(valid_rm)}"
+                    )
+                if not (set(rm) & {"full", "clean_verify"}):
+                    raise ValueError(
+                        f"plan.result_specs[{idx}].required_in_modes must include 'full' or 'clean_verify'"
+                    )
             if "kind" in spec and spec["kind"] is not None and spec["kind"] not in VALID_RESULT_KINDS:
                 raise ValueError(
                     f"plan.result_specs[{idx}].kind must be one of {list(VALID_RESULT_KINDS)}; got {spec['kind']!r}"
@@ -949,36 +967,31 @@ def evaluate_five_state_feasibility(
                 return res
 
         # 5) DERIVABLE via explicit plan.analyses / plan.preprocessing declaration whose inputs are AVAILABLE
+        #    (recursively propagates UNSUPPORTED across multi-hop derivations so UNSUPPORTED can never
+        #    downgrade into UNAVAILABLE / not_testable).
         declared_steps = derivers_by_cap.get(cap_id) or []
         if declared_steps:
             available_caps = {
                 ck for ck, cv in cat_caps.items()
                 if isinstance(cv, Mapping) and cv.get("status") == CAPABILITY_AVAILABLE
             }
+            saw_step_unsupported: list[dict[str, Any]] = []
+            saw_step_unknown: list[dict[str, Any]] = []
             for step in declared_steps:
                 step_inputs = step.get("inputs") or []
                 if not step_inputs:
                     continue
-                if any(
-                    inp in unsupported_by_id
-                    or (isinstance(cat_caps.get(inp), Mapping) and cat_caps[inp].get("status") == CAPABILITY_UNSUPPORTED)
-                    for inp in step_inputs
-                ):
-                    res = {
-                        "capability": cap_id,
-                        "state": CAPABILITY_UNSUPPORTED,
-                        "evidence": [f"step_input_unsupported:{step['source']}:{step['id']}:{step_inputs}"],
-                        "resources": [inp for inp in step_inputs if inp in unsupported_by_id],
-                        "reason": f"Declared derivation step {step['id']!r} depends on an UNSUPPORTED input.",
-                    }
-                    capability_matrix[cap_id] = res
-                    return res
-                if all(
-                    inp in bound_available_ids
-                    or inp in available_caps
-                    or (inp in declared_outputs and _classify_capability(inp, next_visiting)["state"] in {CAPABILITY_AVAILABLE, CAPABILITY_DERIVABLE})
-                    for inp in step_inputs
-                ):
+                input_states: list[tuple[str, dict[str, Any]]] = []
+                for inp in step_inputs:
+                    if inp in bound_available_ids or inp in available_caps:
+                        input_states.append((inp, {"state": CAPABILITY_AVAILABLE, "resources": [inp] if inp in bound_available_ids else []}))
+                    elif inp in unsupported_by_id or (
+                        isinstance(cat_caps.get(inp), Mapping) and cat_caps[inp].get("status") == CAPABILITY_UNSUPPORTED
+                    ):
+                        input_states.append((inp, {"state": CAPABILITY_UNSUPPORTED, "resources": [inp] if inp in unsupported_by_id else []}))
+                    else:
+                        input_states.append((inp, _classify_capability(inp, next_visiting)))
+                if all(st["state"] in {CAPABILITY_AVAILABLE, CAPABILITY_DERIVABLE} for _, st in input_states):
                     res = {
                         "capability": cap_id,
                         "state": CAPABILITY_DERIVABLE,
@@ -986,10 +999,41 @@ def evaluate_five_state_feasibility(
                         "derivation_declared": True,
                         "declared_steps": [step["id"]],
                         "evidence": [f"declared_by:{step['source']}:{step['id']} from {step_inputs}"],
-                        "resources": [inp for inp in step_inputs if inp in bound_available_ids],
+                        "resources": sorted({r_id for _, st in input_states for r_id in (st.get("resources") or [])}),
                     }
                     capability_matrix[cap_id] = res
                     return res
+                for inp, st in input_states:
+                    if st["state"] == CAPABILITY_UNSUPPORTED:
+                        saw_step_unsupported.append({"step": step["id"], "input": inp, "detail": st})
+                    elif st["state"] == CAPABILITY_UNKNOWN:
+                        saw_step_unknown.append({"step": step["id"], "input": inp, "detail": st})
+            if saw_step_unsupported:
+                res = {
+                    "capability": cap_id,
+                    "state": CAPABILITY_UNSUPPORTED,
+                    "evidence": [
+                        f"step_input_unsupported:{item['step']}:{item['input']}" for item in saw_step_unsupported
+                    ],
+                    "resources": sorted({
+                        r_id for item in saw_step_unsupported for r_id in (item["detail"].get("resources") or [])
+                    }),
+                    "reason": (
+                        f"Declared derivation step depends on UNSUPPORTED input(s): "
+                        f"{[item['input'] for item in saw_step_unsupported]}"
+                    ),
+                }
+                capability_matrix[cap_id] = res
+                return res
+            if saw_step_unknown:
+                res = {
+                    "capability": cap_id,
+                    "state": CAPABILITY_UNKNOWN,
+                    "evidence": [f"step_input_unknown:{item['step']}:{item['input']}" for item in saw_step_unknown],
+                    "resources": [],
+                }
+                capability_matrix[cap_id] = res
+                return res
 
         # 6) UNKNOWN if authorized files were skipped/truncated during discovery
         if has_uninspected:
