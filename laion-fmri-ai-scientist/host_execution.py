@@ -1398,6 +1398,8 @@ class HostExecutionEngine:
                 "rois": self.plan.get("rois", []),
                 **({"experimental_units": self.plan.get("experimental_units")} if plan_ver == 2 else {}),
                 **({"design": self.plan.get("design")} if plan_ver == 2 else {}),
+                **({"execution_policy": self.plan.get("execution_policy")} if self.plan.get("execution_policy") else {}),
+                **({"result_specs": self.plan.get("result_specs")} if self.plan.get("result_specs") else {}),
                 "claims": [
                     {
                         "id": c["id"],

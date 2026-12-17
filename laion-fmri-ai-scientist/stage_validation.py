@@ -3053,6 +3053,14 @@ def validate_and_test_staged_tree(
         except DeclarativeCheckError as exc:
             raise GuardValidationError(exc.error_code, str(exc)) from exc
 
+    if stage_info is None:
+        from structured_results import StructuredResultError, load_and_verify_result_manifest
+
+        try:
+            load_and_verify_result_manifest(out_dir, plan, mode="check")
+        except StructuredResultError as exc:
+            raise GuardValidationError(exc.error_code, str(exc)) from exc
+
     # 4) Evaluate `ReadyForFull` explicitly so `run_check(full=False)` is NEVER conflated with full readiness.
     ready_info = evaluate_ready_for_full(
         code_dir=staging_dir,
@@ -3231,6 +3239,12 @@ def run_staged_full_experiment(
         dag_evidence=result.get("dag_check_evidence"),
     )
     rows = ra.load_results(full_out_dir / "results.csv", plan, full=True)
+    from structured_results import StructuredResultError, load_and_verify_result_manifest
+
+    try:
+        structured_manifest = load_and_verify_result_manifest(full_out_dir, plan, mode="full")
+    except StructuredResultError as exc:
+        raise GuardValidationError(exc.error_code, str(exc)) from exc
     nt_full = verify_objective_not_testable_evidence(
         rows, out_dir=full_out_dir, plan=plan, assets=norm_assets, run_root=resolved_root
     )
@@ -3250,6 +3264,7 @@ def run_staged_full_experiment(
         "out_tree_hash": canonical_sha256(out_artifacts),
         "rows": rows,
         "guards": guards,
+        "structured_results": structured_manifest,
     }
 
 

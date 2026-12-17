@@ -842,12 +842,32 @@ def verify_guards(
     if missing_checks:
         raise ValueError(f"Missing planned analysis checks: {sorted(missing_checks)}")
     if full:
-        verify_statistical_events(guards_path, plan)
+        verify_statistical_events(guards_path, plan, mode="full")
     return guards
 
 
-def verify_statistical_events(guards_path: Path, plan: dict) -> None:
+def verify_statistical_events(guards_path: Path, plan: dict, *, mode: str = "full") -> None:
+    """Verify planned confirmatory statistical events.
+
+    In `full` and `clean_verify` modes, EVERY planned built-in test must execute at the exact
+    locked `n` and parameters, and any `deferred_statistic` event is strictly forbidden.
+    In `check` mode ONLY, if `plan.execution_policy.check_sampling.defer_confirmatory_stats` is
+    True, a planned test may be satisfied by an explicit `primitives.record_deferred_statistic(...)`
+    guard event matching the test name and `planned_n` (while static AST guards still require the
+    real statistical primitive call site in code).
+    """
+    from experiment_plan import plan_allows_deferred_check_stats
+
     events = read_json(guards_path).get("events", {}) if guards_path.is_file() else {}
+    deferred_events = [ev for ev in (events.get("deferred_statistic") or []) if isinstance(ev, dict)]
+    allow_deferred = (mode == "check") and plan_allows_deferred_check_stats(plan)
+
+    if mode != "check" and deferred_events:
+        raise ValueError(
+            f"Deferred confirmatory statistics are forbidden in mode={mode!r}; "
+            f"found deferred events {[e.get('test') for e in deferred_events]}"
+        )
+
     for spec in plan.get("statistics", []):
         test = spec["test"]
         if test in {"estimate", "custom"}:
@@ -859,12 +879,27 @@ def verify_statistical_events(guards_path: Path, plan: dict) -> None:
             expected["margin"] = float(spec["margin"])
         if test in {"paired_t", "paired_tost"}:
             expected["alpha"] = float(spec.get("alpha", .05))
-        if not any(all(event.get(k) == v for k, v in expected.items()) for event in events.get(test, [])):
+        ran_exact = any(all(event.get(k) == v for k, v in expected.items()) for event in events.get(test, []))
+        deferred_ok = allow_deferred and any(
+            ev.get("test") == test and ev.get("planned_n") == spec["n"]
+            for ev in deferred_events
+        )
+        if not ran_exact and not deferred_ok:
             raise ValueError(f"Full run did not execute {test} with {expected}")
         family_size = spec.get("family_size", 1)
-        if spec.get("correction") == "holm" and family_size > 1 and not any(event.get("family_size") == family_size
-                                       for event in events.get("holm_adjust", [])):
-            raise ValueError(f"Full run did not execute Holm adjustment for family_size={family_size}")
+        if spec.get("correction") == "holm" and family_size > 1:
+            holm_ran = any(event.get("family_size") == family_size for event in events.get("holm_adjust", []))
+            holm_deferred = allow_deferred and (
+                any(ev.get("test") == "holm_adjust" and ev.get("family_size") == family_size for ev in deferred_events)
+                or any(
+                    ev.get("test") == test
+                    and ev.get("planned_n") == spec["n"]
+                    and ev.get("family_size") == family_size
+                    for ev in deferred_events
+                )
+            )
+            if not holm_ran and not holm_deferred:
+                raise ValueError(f"Full run did not execute Holm adjustment for family_size={family_size}")
 
 
 
@@ -901,7 +936,7 @@ def resolve_runtime(backend: str, runtime_arg: str) -> tuple[str, Path | None, s
     return "docker", None, image_id
 
 
-_NON_INHERITABLE_GUARD_EVENTS = frozenset(SUPPORTED_TESTS) | {"holm_adjust", "analysis_check"}
+_NON_INHERITABLE_GUARD_EVENTS = frozenset(SUPPORTED_TESTS) | {"holm_adjust", "analysis_check", "deferred_statistic"}
 _INHERITABLE_GUARD_EVENTS = frozenset({"predict_roi"})
 
 
@@ -1071,9 +1106,9 @@ class Reproduction:
                if self.execution_mode == "staged" else {}),
             "stage_modules": {name: sha256_file(ROOT / name) for name in (
                 "capability_catalog.py", "declarative_checks.py", "experiment_plan.py", "host_execution.py",
-                "kimi_coordinator.py", "performance_profiler.py", "staged_execution.py", "stage_review.py",
-                "stage_validation.py", "task_memory.py", "task_staging.py", "beads_host.py",
-                "prompt_assembler.py", "repo_contract.py",
+                "kimi_coordinator.py", "performance_profiler.py", "prompt_composer.py", "staged_execution.py",
+                "stage_review.py", "stage_validation.py", "structured_results.py", "task_memory.py",
+                "task_staging.py", "beads_host.py", "prompt_assembler.py", "repo_contract.py",
             )},
             "runner": sha256_file(Path(__file__).resolve()),
             "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),
@@ -1263,7 +1298,10 @@ class Reproduction:
         else:
             available += "\nNo brain backend available. Choose measured or none."
         if generic_domain:
-            system = self.spec + (
+            from prompt_composer import compose_prompt
+
+            composed_planner = compose_prompt(role="planner", catalog=pre_catalog, domain="generic")
+            system = self.spec + "\n\n" + composed_planner["text"] + (
                 "\nReturn a valid ExperimentPlan v2 JSON object with `plan_version`: 2 (and optional `domain`: \"generic\" preset). "
                 "Required top-level fields: "
                 "`plan_version`: 2, "
@@ -1462,11 +1500,21 @@ class Reproduction:
                 work_dir.mkdir(parents=True, exist_ok=True)
                 atomic_json(work_dir / "capability_catalog.json", plan_catalog)
                 atomic_json(work_dir / "plan_binding.json", plan_binding)
+                from prompt_composer import write_experiment_context
+
+                exp_ctx = write_experiment_context(
+                    self.root,
+                    plan=plan,
+                    catalog=plan_catalog,
+                    binding=plan_binding,
+                    domain=getattr(self, "domain", "laion_fmri"),
+                )
                 atomic_json(self.root / "audit.json", {
                     **audit,
                     "plan_sha256": sha256_file(staged),
                     "catalog_sha256": plan_catalog.get("catalog_sha256"),
                     "contract_sha256": plan_binding.get("contract_sha256"),
+                    "experiment_context_sha256": exp_ctx.get("context_sha256"),
                 })
                 staged.replace(path)
                 state_path.unlink(missing_ok=True)
@@ -2307,15 +2355,24 @@ class Reproduction:
             if mode == "check":
                 load_results(directory / "smoke.csv", plan, full=False)
                 if (self.code / "fit").exists() or (self.code / "stages").exists():
-                    verify_statistical_events(directory / "guards.json", plan)
+                    verify_statistical_events(directory / "guards.json", plan, mode="check")
+                from structured_results import load_and_verify_result_manifest
+
+                load_and_verify_result_manifest(directory, plan, mode="check")
                 self.known_code = code
             else:
                 load_results(directory / "results.csv", plan)
+                from structured_results import load_and_verify_result_manifest
+
+                struct_manifest = load_and_verify_result_manifest(directory, plan, mode="full")
                 if plan.get("require_figures") and not list((directory / "figures").glob("*.png")):
                     raise ValueError("Full run must write at least one PNG under /out/figures/")
                 done_payload = {
                     "code": code, "code_sha256": code_digest, "path": str(directory),
                 }
+                if struct_manifest is not None:
+                    done_payload["structured_results_manifest_sha256"] = struct_manifest.get("manifest_sha256")
+                    done_payload["structured_results_count"] = struct_manifest.get("result_count")
                 if result.get("dag_check_evidence_path"):
                     done_payload["dag_check_evidence_path"] = result["dag_check_evidence_path"]
                     done_payload["dag_check_evidence_sha256"] = result.get("dag_check_evidence_sha256")
@@ -2526,6 +2583,34 @@ class Reproduction:
                 dag_evidence=result.get("dag_check_evidence"),
             )
             load_results(out / "results.csv", plan)
+            from structured_results import (
+                REPLAY_EQUIVALENCE_FILENAME,
+                load_and_verify_result_manifest,
+                verify_replay_numerical_equivalence,
+            )
+
+            clean_struct_manifest = load_and_verify_result_manifest(out, plan, mode="clean_verify")
+            replay_equiv: dict | None = None
+            replay_equiv_rel: str | None = None
+            replay_equiv_sha: str | None = None
+            done_marker = self.root / "execution.done.json"
+            if done_marker.is_file():
+                try:
+                    done_doc = read_json(done_marker) or {}
+                    ref_path_str = done_doc.get("path")
+                except (OSError, ValueError):
+                    ref_path_str = None
+                if isinstance(ref_path_str, str) and ref_path_str:
+                    ref_dir = Path(ref_path_str)
+                    if ref_dir.is_dir():
+                        replay_equiv = verify_replay_numerical_equivalence(
+                            ref_dir, out, plan, clean_manifest=clean_struct_manifest
+                        )
+                        if replay_equiv is not None:
+                            eq_path = self.work / REPLAY_EQUIVALENCE_FILENAME
+                            atomic_json(eq_path, replay_equiv)
+                            replay_equiv_rel = eq_path.resolve().relative_to(self.root.resolve()).as_posix()
+                            replay_equiv_sha = sha256_file(eq_path)
             if plan.get("require_figures") and not list((out / "figures").glob("*.png")):
                 raise ValueError("Independent replay did not produce figures under figures/")
             verification = {
@@ -2540,11 +2625,29 @@ class Reproduction:
                     "declarative_checks_evidence_path": result["declarative_checks_evidence_path"],
                     "declarative_checks_evidence_sha256": result.get("declarative_checks_evidence_sha256"),
                 } if result.get("declarative_checks_evidence_path") else {}),
+                **({
+                    "structured_results_manifest_sha256": clean_struct_manifest.get("manifest_sha256"),
+                    "structured_results_count": clean_struct_manifest.get("result_count"),
+                } if clean_struct_manifest is not None else {}),
+                **({
+                    "replay_equivalence_path": replay_equiv_rel,
+                    "replay_equivalence_sha256": replay_equiv_sha,
+                } if replay_equiv_rel else {}),
             }
             atomic_json(record, verification)
         out = relative_file(self.root, verification["directory"])
         figures = sorted((out / "figures").glob("*.png"))
         rows = load_results(out / "results.csv", plan)
+        from structured_results import load_and_verify_result_manifest
+
+        verified_struct_manifest = load_and_verify_result_manifest(out, plan, mode="clean_verify")
+        verified_replay_equiv = None
+        eq_rel = verification.get("replay_equivalence_path")
+        if isinstance(eq_rel, str) and eq_rel:
+            eq_path = relative_file(self.root, eq_rel)
+            if sha256_file(eq_path) != verification.get("replay_equivalence_sha256"):
+                raise ValueError("Saved clean_verify replay_equivalence hash mismatch")
+            verified_replay_equiv = read_json(eq_path)
         evidence = json.dumps({
             "plan": plan, "design_resolution": preflight["tests"], "rows": rows,
         }, ensure_ascii=False)
@@ -2629,6 +2732,10 @@ class Reproduction:
             if sha256_file(decl_path) != verification.get("declarative_checks_evidence_sha256"):
                 raise ValueError("Saved clean_verify declarative_checks_evidence hash mismatch")
             evidence_payload["declarative_checks"] = read_json(decl_path)
+        if verified_struct_manifest is not None:
+            evidence_payload["structured_results"] = verified_struct_manifest
+        if verified_replay_equiv is not None:
+            evidence_payload["replay_equivalence"] = verified_replay_equiv
         if omitted_frozen_sources:
             evidence_payload["omitted_frozen_sources"] = omitted_frozen_sources
         review_evidence = json.dumps(evidence_payload, ensure_ascii=False)
@@ -2679,6 +2786,8 @@ class Reproduction:
             audit_scope=FINAL_AUDIT_SCOPE,
             figure_audit=visual,
             verdicts=VERDICTS,
+            structured_results=verified_struct_manifest,
+            replay_equivalence=verified_replay_equiv,
         )
         atomic_json(self.root / "completion.done.json", self.completion_hashes())
         lesson_tag = (
@@ -2738,12 +2847,22 @@ class Reproduction:
             raise ValueError("candidate/reproduce.sh is required before lock-and-check")
         staged = self.root / "plan.pending.json"
         atomic_json(staged, plan)
+        from prompt_composer import write_experiment_context
+
+        exp_ctx = write_experiment_context(
+            self.root,
+            plan=plan,
+            catalog=catalog,
+            binding=plan_binding,
+            domain=self.domain,
+        )
         atomic_json(self.root / "audit.json", {
             "verdict": "PASS",
             "blocking_issues": [],
             "plan_sha256": sha256_file(staged),
             "catalog_sha256": catalog.get("catalog_sha256"),
             "contract_sha256": plan_binding.get("contract_sha256"),
+            "experiment_context_sha256": exp_ctx.get("context_sha256"),
             "reviewer": "host-structural-lock",
             "independent_model_review": False,
         })

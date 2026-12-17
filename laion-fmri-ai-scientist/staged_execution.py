@@ -283,7 +283,7 @@ def _make_stage_runner(run, plan: dict, task: dict):
         else:
             result = run.run_container(code, output, shards, mode, read_only=True)
         if not result["exit_code"]:
-            verify_statistical_events(output / "guards.json", plan)
+            verify_statistical_events(output / "guards.json", plan, mode=mode)
         return result
 
     return runner

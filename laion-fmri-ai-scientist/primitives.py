@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy.integrate import quad
@@ -101,7 +101,9 @@ def record_guard(name: str, **detail) -> None:
         used = state.setdefault("protocols_used", [])
         if detail["protocol"] not in used:
             used.append(detail["protocol"])
-    if name in SUPPORTED_TESTS or name in {"predict_roi", "holm_adjust", "analysis_check"}:
+    if name in SUPPORTED_TESTS or name in {
+        "predict_roi", "holm_adjust", "analysis_check", "deferred_statistic", "save_structured_result",
+    }:
         events = state.setdefault("events", {}).setdefault(name, [])
         if detail not in events:
             events.append(detail)
@@ -788,6 +790,216 @@ def record_analysis_check(check: str, passed: bool) -> None:
     if not isinstance(check, str) or not check.strip() or passed is not True:
         raise ValueError(f"Analysis check failed or was invalid: {check!r}")
     record_guard("analysis_check", check=check)
+
+
+def record_deferred_statistic(
+    test: str,
+    *,
+    planned_n: int,
+    smoke_n: int | None = None,
+    strategy: str | None = None,
+    reason: str = "check_mode_subsampled",
+    family_size: int | None = None,
+    alternative: str | None = None,
+    alpha: float | None = None,
+    margin: float | None = None,
+    n_roi: int | None = None,
+) -> dict[str, Any]:
+    """Record a confirmatory statistical test explicitly deferred during `check` mode.
+
+    Host verification allows deferred statistics ONLY in `check` mode when locked
+    `plan.execution_policy.check_sampling.defer_confirmatory_stats` is True; `full`
+    and `clean_verify` strictly reject deferred statistics and require exact execution.
+    """
+    valid_names = set(SUPPORTED_TESTS) | {"holm_adjust"}
+    if not isinstance(test, str) or test not in valid_names:
+        raise ValueError(f"Unsupported deferred statistic test {test!r}; expected one of {sorted(valid_names)}")
+    if type(planned_n) is not int or planned_n <= 0:
+        raise ValueError(f"planned_n must be a positive int; got {planned_n!r}")
+    if smoke_n is not None and (type(smoke_n) is not int or smoke_n <= 0):
+        raise ValueError(f"smoke_n must be a positive int or None; got {smoke_n!r}")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Deferred statistic requires a nonempty reason")
+    detail: dict[str, Any] = {
+        "test": test,
+        "planned_n": planned_n,
+        "reason": reason.strip()[:240],
+    }
+    if smoke_n is not None:
+        detail["smoke_n"] = smoke_n
+    if isinstance(strategy, str) and strategy.strip():
+        detail["strategy"] = strategy.strip()
+    if family_size is not None:
+        detail["family_size"] = int(family_size)
+    if alternative is not None:
+        detail["alternative"] = str(alternative)
+    if alpha is not None:
+        detail["alpha"] = float(alpha)
+    if margin is not None:
+        detail["margin"] = float(margin)
+    if n_roi is not None:
+        detail["n_roi"] = int(n_roi)
+    record_guard("deferred_statistic", **detail)
+    return detail
+
+
+def save_structured_result(
+    result_id: str,
+    data: Any,
+    *,
+    claim_id: str,
+    kind: str,
+    axes: Sequence[str],
+    unit: str,
+    artifact_rel: str | None = None,
+    uncertainty: Mapping[str, Any] | None = None,
+    equivalence_rule: Mapping[str, Any] | None = None,
+    source_task: str = "final_pipeline",
+    out_dir: Path | str | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write a structured high-dimensional result under `/out/results/` and update `results/result_manifest.json`.
+
+    Supports `.npz` (dict of arrays), `.npy` (single array), `.csv`/`.tsv` (list of row dicts), and `.json`.
+    """
+    if not isinstance(result_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", result_id.strip()):
+        raise ValueError(f"Invalid structured result_id: {result_id!r}")
+    rid = result_id.strip()
+    if not isinstance(claim_id, str) or not claim_id.strip():
+        raise ValueError("claim_id must be a nonempty string")
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("kind must be a nonempty string")
+    if not isinstance(unit, str) or not unit.strip():
+        raise ValueError("unit must be a nonempty string")
+    axes_list = [str(a).strip() for a in axes if isinstance(a, str) and a.strip()]
+    if not axes_list:
+        raise ValueError("axes must be a nonempty sequence of axis/column labels")
+
+    base_out = Path(out_dir).resolve() if out_dir is not None else Path(os.environ.get("LAION_OUT_DIR", "/out")).resolve()
+    results_dir = base_out / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    # Infer format & target path safely under results/
+    if artifact_rel is None:
+        if isinstance(data, Mapping) and all(isinstance(v, np.ndarray) for v in data.values()) and data:
+            rel = f"results/{rid}.npz"
+        elif isinstance(data, np.ndarray):
+            rel = f"results/{rid}.npy"
+        elif isinstance(data, list) and (not data or isinstance(data[0], Mapping)):
+            rel = f"results/{rid}.csv"
+        else:
+            rel = f"results/{rid}.json"
+    else:
+        clean = str(artifact_rel).strip().lstrip("/")
+        if not clean.startswith("results/"):
+            clean = f"results/{clean}"
+        if ".." in clean.split("/"):
+            raise ValueError(f"Illegal artifact_rel path: {artifact_rel!r}")
+        rel = clean
+
+    target = (base_out / rel).resolve()
+    if not target.is_relative_to(results_dir):
+        raise ValueError(f"Structured result artifact must stay inside results/: {rel!r}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    suffix = target.suffix.lower()
+    fmt = suffix.lstrip(".")
+    shape: list[int] = []
+    dtype_str = "structured"
+    array_keys: list[str] = []
+    columns: list[str] = []
+
+    if suffix == ".npz":
+        if isinstance(data, np.ndarray):
+            payload = {"values": np.asarray(data)}
+        elif isinstance(data, Mapping) and data:
+            payload = {str(k): np.asarray(v) for k, v in data.items()}
+        else:
+            raise ValueError("NPZ structured result requires a numpy array or nonempty dict of arrays")
+        primary_key = next(iter(payload.keys()))
+        primary_arr = payload[primary_key]
+        for k_arr, v_arr in payload.items():
+            if v_arr.dtype.kind in {"f", "c"} and not np.all(np.isfinite(v_arr)):
+                raise ValueError(f"Structured result {rid!r} array {k_arr!r} contains non-finite values")
+        shape = [int(x) for x in primary_arr.shape]
+        dtype_str = str(primary_arr.dtype)
+        array_keys = sorted(payload.keys())
+        np.savez(target, **payload)
+    elif suffix == ".npy":
+        arr = np.asarray(data)
+        if arr.dtype.kind in {"f", "c"} and not np.all(np.isfinite(arr)):
+            raise ValueError(f"Structured result {rid!r} contains non-finite values")
+        shape = [int(x) for x in arr.shape]
+        dtype_str = str(arr.dtype)
+        np.save(target, arr, allow_pickle=False)
+    elif suffix in {".csv", ".tsv"}:
+        if not isinstance(data, list) or not data or not all(isinstance(r, Mapping) for r in data):
+            raise ValueError("CSV/TSV structured result requires a nonempty list of row dicts")
+        delim = "\t" if suffix == ".tsv" else ","
+        columns = list(data[0].keys())
+        shape = [len(data), len(columns)]
+        dtype_str = "tabular"
+        with target.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=columns, delimiter=delim)
+            writer.writeheader()
+            writer.writerows(data)
+    elif suffix == ".json":
+        atomic_json(target, data)
+        shape = [len(data)] if isinstance(data, (list, dict)) else [1]
+        dtype_str = type(data).__name__
+    else:
+        raise ValueError(f"Unsupported structured result suffix: {suffix!r}")
+
+    eq_rule = dict(equivalence_rule or {"method": "allclose", "atol": 1e-6, "rtol": 1e-5})
+    entry: dict[str, Any] = {
+        "id": rid,
+        "claim_id": claim_id.strip(),
+        "artifact": rel,
+        "kind": kind.strip(),
+        "format": fmt,
+        "shape": shape,
+        "dtype": dtype_str,
+        "axes": axes_list,
+        "unit": unit.strip(),
+        "uncertainty": dict(uncertainty) if isinstance(uncertainty, Mapping) else {"kind": "none"},
+        "source_task": str(source_task or "final_pipeline").strip(),
+        "file_sha256": sha256_file(target),
+        "equivalence_rule": eq_rule,
+    }
+    if array_keys:
+        entry["array_keys"] = array_keys
+    if columns:
+        entry["columns"] = columns
+    if isinstance(extra, Mapping) and extra:
+        entry["extra"] = dict(extra)
+
+    manifest_path = results_dir / "result_manifest.json"
+    manifest: dict[str, Any] = {"version": 1, "results": []}
+    if manifest_path.is_file() and not manifest_path.is_symlink():
+        try:
+            loaded = read_json(manifest_path)
+            if isinstance(loaded, dict) and isinstance(loaded.get("results"), list):
+                manifest = loaded
+        except (OSError, ValueError):
+            manifest = {"version": 1, "results": []}
+    existing = [r for r in manifest["results"] if isinstance(r, dict) and r.get("id") != rid]
+    existing.append(entry)
+    existing.sort(key=lambda r: str(r.get("id") or ""))
+    manifest["results"] = existing
+    manifest["manifest_sha256"] = canonical_sha256(existing)
+    atomic_json(manifest_path, manifest)
+
+    record_guard(
+        "save_structured_result",
+        result_id=rid,
+        claim_id=claim_id.strip(),
+        artifact=rel,
+        kind=kind.strip(),
+        shape=shape,
+        unit=unit.strip(),
+        file_sha256=entry["file_sha256"],
+    )
+    return entry
 
 
 # ==================== LAION 数据层 ====================

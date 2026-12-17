@@ -1800,26 +1800,37 @@ def verify(
             issues.append({"code": exc.error_code, "message": str(exc)})
             coverage = {"closed": False, "mode": mode, "error_code": exc.error_code}
 
-    # Verify required output artifacts declared in contract result_specs (if out_dir is given).
+    # Verify required output artifacts & structured result_manifest.json (T06-E) if out_dir is given.
     checked_outputs: dict[str, str] = {}
-    if out_dir is not None and isinstance(contract.get("result_specs"), list):
-        for spec in contract["result_specs"]:
-            if not isinstance(spec, Mapping):
-                continue
-            artifact_rel = spec.get("artifact")
-            if isinstance(artifact_rel, str) and artifact_rel.strip():
-                clean_rel = artifact_rel.strip().lstrip("/")
-                if ".." in clean_rel.split("/"):
-                    issues.append({"code": "UNSAFE_ARTIFACT_REF", "message": f"Illegal result artifact ref: {artifact_rel!r}"})
+    structured_manifest: dict[str, Any] | None = None
+    if out_dir is not None:
+        from structured_results import StructuredResultError, load_and_verify_result_manifest
+
+        spec_plan = dict(eff_plan)
+        if not spec_plan.get("result_specs") and isinstance(contract.get("result_specs"), list):
+            spec_plan["result_specs"] = list(contract["result_specs"])
+        try:
+            structured_manifest = load_and_verify_result_manifest(out_dir, spec_plan, mode=mode)
+        except StructuredResultError as exc:
+            issues.append({"code": exc.error_code, "message": str(exc)})
+        if isinstance(contract.get("result_specs"), list):
+            for spec in contract["result_specs"]:
+                if not isinstance(spec, Mapping):
                     continue
-                target = out_dir / clean_rel
-                if not target.is_file() or target.is_symlink():
-                    issues.append({
-                        "code": "MISSING_RESULT_ARTIFACT",
-                        "message": f"Declared result_spec artifact {clean_rel!r} not found in {out_dir}",
-                    })
-                else:
-                    checked_outputs[clean_rel] = sha256_file(target)
+                artifact_rel = spec.get("artifact")
+                if isinstance(artifact_rel, str) and artifact_rel.strip():
+                    clean_rel = artifact_rel.strip().lstrip("/")
+                    if ".." in clean_rel.split("/"):
+                        issues.append({"code": "UNSAFE_ARTIFACT_REF", "message": f"Illegal result artifact ref: {artifact_rel!r}"})
+                        continue
+                    target = out_dir / clean_rel
+                    if not target.is_file() or target.is_symlink():
+                        issues.append({
+                            "code": "MISSING_RESULT_ARTIFACT",
+                            "message": f"Declared result_spec artifact {clean_rel!r} not found in {out_dir}",
+                        })
+                    else:
+                        checked_outputs[clean_rel] = sha256_file(target)
 
     return {
         "verified": len(issues) == 0,
@@ -1828,6 +1839,7 @@ def verify(
         "coverage": coverage,
         "reports": used_reports,
         "checked_outputs": checked_outputs,
+        "structured_results": structured_manifest,
         "issues": issues,
     }
 

@@ -34,6 +34,42 @@ _HARMLESS_STAT_TERMS_RE = re.compile(
 )
 
 
+def _format_structured_results_table(
+    structured_results: Mapping[str, Any],
+    replay_equivalence: Mapping[str, Any] | None = None,
+) -> str:
+    entries = list(structured_results.get("results") or [])
+    if not entries:
+        return ""
+    eq_by_id = {
+        str(c["id"]): c
+        for c in ((replay_equivalence or {}).get("comparisons") or [])
+        if isinstance(c, Mapping) and c.get("id")
+    }
+    lines = [
+        "| 结果 ID (id) | 主张 (claim_id) | 类型 (kind) | 维度与坐标轴 | 单位 (unit) | 独立复跑等价性 | 产物路径 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for item in entries:
+        rid = str(item.get("id", ""))
+        cid = str(item.get("claim_id", ""))
+        kind = str(item.get("kind", ""))
+        shape = item.get("shape") or []
+        axes = item.get("axes") or []
+        unit = str(item.get("unit", ""))
+        art = str(item.get("artifact", ""))
+        eq = eq_by_id.get(rid)
+        if eq is not None:
+            eq_str = f"PASS ({eq.get('method')}, max_diff={eq.get('max_abs_diff', 0.0):.2e})"
+        else:
+            rule = item.get("equivalence_rule") or {}
+            eq_str = f"verified ({rule.get('method', 'allclose')})"
+        lines.append(
+            f"| `{rid}` | `{cid}` | `{kind}` | `{shape}` ({', '.join(axes)}) | `{unit}` | {eq_str} | `{art}` |"
+        )
+    return "\n".join(lines)
+
+
 def render_deterministic_report(
     *,
     plan: Mapping[str, Any],
@@ -44,6 +80,8 @@ def render_deterministic_report(
     grade: str,
     summary: str,
     audit_scope: str,
+    structured_results: Mapping[str, Any] | None = None,
+    replay_equivalence: Mapping[str, Any] | None = None,
 ) -> str:
     """Render the exact host-deterministic fallback Markdown report."""
     tests = list(preflight.get("tests") or [])
@@ -54,6 +92,14 @@ def render_deterministic_report(
         if exp_units
         else []
     )
+    struct_section: list[str] = []
+    if structured_results and (structured_results.get("results") or []):
+        struct_section = [
+            "",
+            "## 结构化高维结果与独立复跑数值等价性",
+            "",
+            _format_structured_results_table(structured_results, replay_equivalence),
+        ]
     lines = [
         "# LAION 复现实验报告" if is_laion else "# 科研复现实验报告",
         "",
@@ -77,6 +123,7 @@ def render_deterministic_report(
         "## 干净沙箱独立复跑结果",
         "",
         *[f"- `{row['claim_id']}` / `{row['metric']}` = {row['value']}" for row in rows],
+        *struct_section,
         "",
         f"正式数据文件：`{out_name}/results.csv`。",
         *([f"图表目录：`{out_name}/figures/`。"] if figures else []),
@@ -119,6 +166,7 @@ def _collect_allowed_identifiers(
     rows: Sequence[Mapping[str, Any]],
     figures: Sequence[Path],
     out_name: str,
+    structured_results: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Collect locked identifiers from verified artifacts (never free prose numbers)."""
     raw: set[str] = {out_name, "results.csv", "figures/", f"{out_name}/results.csv", f"{out_name}/figures/"}
@@ -171,6 +219,12 @@ def _collect_allowed_identifiers(
     for fig in figures:
         raw.add(fig.name)
         raw.add(fig.stem)
+    for item in ((structured_results or {}).get("results") or []):
+        if isinstance(item, Mapping):
+            for fld in ("id", "claim_id", "kind", "unit", "artifact"):
+                val = item.get(fld)
+                if isinstance(val, str) and val.strip():
+                    raw.add(val.strip())
     return sorted(raw, key=lambda s: (-len(s), s))
 
 
@@ -184,6 +238,8 @@ def build_report_slot_catalog(
     grade: str,
     summary: str,
     audit_scope: str,
+    structured_results: Mapping[str, Any] | None = None,
+    replay_equivalence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build deterministic placeholder slots and per-slot provenance from locked artifacts."""
     slots: dict[str, str] = {}
@@ -192,11 +248,18 @@ def build_report_slot_catalog(
     claim_boundary_slots: dict[str, list[str]] = {}
     boundary_slots: list[str] = []
     figure_slots: list[str] = []
+    structured_slots: list[str] = []
 
     def register(key: str, value: str, meta: dict[str, Any]) -> None:
         slots[key] = value
         provenance[key] = meta
 
+    is_laion = plan.get("domain") != "generic" and plan.get("plan_version", 1) == 1
+    register(
+        "{{report:title}}",
+        "# LAION 复现实验报告" if is_laion else "# 科研复现实验报告",
+        {"source": "plan.locked.json", "field": "title"},
+    )
     register("{{audit:grade}}", str(grade), {"source": "final_audit.json", "field": "grade"})
     register("{{audit:summary}}", summary.strip(), {"source": "final_audit.json", "field": "summary"})
     register("{{audit:scope}}", audit_scope, {"source": "final_audit.json", "field": "audit_scope"})
@@ -212,6 +275,21 @@ def build_report_slot_catalog(
             f"inference={eu.get('inference')}, observation={eu.get('observation')}",
             {"source": "plan.locked.json", "field": "experimental_units"},
         )
+    method_names: list[str] = []
+    for a in plan.get("analyses") or []:
+        if isinstance(a, Mapping) and isinstance(a.get("method"), str) and a["method"].strip():
+            m = a["method"].strip()
+            if m not in method_names:
+                method_names.append(m)
+    for st in plan.get("statistics") or []:
+        if isinstance(st, Mapping) and isinstance(st.get("test"), str) and st["test"].strip():
+            m = st["test"].strip()
+            if m not in method_names:
+                method_names.append(m)
+    if method_names:
+        register("{{plan:methods}}", ", ".join(method_names), {"source": "plan.locked.json", "field": "methods"})
+        for m_idx, m_name in enumerate(method_names, 1):
+            register(f"{{{{method:m{m_idx}}}}}", m_name, {"source": "plan.locked.json", "field": "method", "index": m_idx - 1})
     register("{{results:file}}", f"{out_name}/results.csv", {"source": f"{out_name}/results.csv", "field": "path"})
     if figures:
         register("{{figures:dir}}", f"{out_name}/figures/", {"source": f"{out_name}/figures/", "field": "path"})
@@ -284,8 +362,36 @@ def build_report_slot_catalog(
         })
         figure_slots.append(f_key)
 
+    if structured_results and (structured_results.get("results") or []):
+        register(
+            "{{table:structured_results}}",
+            _format_structured_results_table(structured_results, replay_equivalence),
+            {"source": f"{out_name}/results/result_manifest.json", "kind": "table"},
+        )
+        for idx, item in enumerate(structured_results.get("results") or [], 1):
+            s_key = f"{{{{structured:s{idx}}}}}"
+            register(
+                s_key,
+                f"`{item.get('id')}` ({item.get('kind')}, shape={item.get('shape')}, unit={item.get('unit')}, file=`{out_name}/{item.get('artifact')}`)",
+                {
+                    "source": f"{out_name}/results/result_manifest.json",
+                    "result_id": item.get("id"),
+                    "claim_id": item.get("claim_id"),
+                    "artifact": item.get("artifact"),
+                    "file_sha256": item.get("file_sha256"),
+                },
+            )
+            structured_slots.append(s_key)
+    if replay_equivalence and replay_equivalence.get("passed"):
+        register(
+            "{{equivalence:summary}}",
+            f"独立干净复跑数值等价性通过（共核验 {replay_equivalence.get('checked_count', 0)} 项结构化高维产物）",
+            {"source": "execution/replay_equivalence.json", "report_sha256": replay_equivalence.get("report_sha256")},
+        )
+
     allowed_identifiers = _collect_allowed_identifiers(
         plan=plan, preflight=preflight, rows=rows, figures=figures, out_name=out_name,
+        structured_results=structured_results,
     )
     return {
         "slots": slots,
@@ -294,6 +400,7 @@ def build_report_slot_catalog(
         "claim_boundary_slots": claim_boundary_slots,
         "boundary_slots": boundary_slots,
         "figure_slots": figure_slots,
+        "structured_slots": structured_slots,
         "allowed_identifiers": allowed_identifiers,
     }
 
@@ -467,6 +574,8 @@ def write_verified_report(
     audit_scope: str,
     figure_audit: Mapping[str, Any],
     verdicts: set[str] | frozenset[str],
+    structured_results: Mapping[str, Any] | None = None,
+    replay_equivalence: Mapping[str, Any] | None = None,
     max_attempts: int = 3,
 ) -> dict[str, Any]:
     """Generate, validate, render (or deterministically fall back) `report.md` and persist `report_audit.json`."""
@@ -479,6 +588,8 @@ def write_verified_report(
         grade=grade,
         summary=summary,
         audit_scope=audit_scope,
+        structured_results=structured_results,
+        replay_equivalence=replay_equivalence,
     )
     payload_text = json.dumps(
         _catalog_prompt_payload(
@@ -562,6 +673,8 @@ def write_verified_report(
             grade=grade,
             summary=summary,
             audit_scope=audit_scope,
+            structured_results=structured_results,
+            replay_equivalence=replay_equivalence,
         )
         used_fallback = True
         slots_used = []

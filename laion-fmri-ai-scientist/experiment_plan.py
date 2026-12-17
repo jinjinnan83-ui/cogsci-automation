@@ -30,6 +30,20 @@ VALID_DESIGN_TYPES = (
     "observational",
     "simulation",
 )
+VALID_CHECK_SAMPLING_STRATEGIES = (
+    "full_sample",
+    "stratified_subjects",
+    "subsample_subjects",
+    "subsample_trials",
+    "subsample_stimuli",
+    "subsample_channels",
+    "subsample_nodes",
+    "subsample_iterations",
+    "subsample_grid",
+)
+VALID_EQUIVALENCE_METHODS = ("allclose", "exact", "max_abs_diff", "correlation_min")
+VALID_RESULT_KINDS = ("matrix", "waveform", "time_series", "table", "parameters", "scalar_table", "array")
+VALID_RESULT_FORMATS = ("npz", "npy", "csv", "tsv", "json")
 VALID_RESPONSE_SOURCES = ("measured", "model", "both", "none")
 VALID_EXPECTED_TESTABILITY = ("testable", "not_testable")
 
@@ -131,6 +145,17 @@ def effective_response_source(plan: Mapping[str, Any]) -> str:
         if isinstance(design, Mapping) and design.get("type") == "simulation":
             return "none"
     return "measured"
+
+
+def plan_allows_deferred_check_stats(plan: Mapping[str, Any]) -> bool:
+    """Return True only when plan.execution_policy.check_sampling explicitly enables deferred check stats."""
+    ep = plan.get("execution_policy")
+    if not isinstance(ep, Mapping):
+        return False
+    cs = ep.get("check_sampling")
+    if not isinstance(cs, Mapping):
+        return False
+    return bool(cs.get("defer_confirmatory_stats") is True)
 
 
 def _validate_statistics_list(stats: Any) -> None:
@@ -450,11 +475,58 @@ def validate_experiment_plan_v2(plan: Mapping[str, Any], *, legacy_identifiers: 
                 art = spec["artifact"]
                 if not isinstance(art, str) or not art.strip() or art.startswith("/") or ".." in art.split("/"):
                     raise ValueError(f"plan.result_specs[{idx}].artifact must be a safe relative path")
+            if "kind" in spec and spec["kind"] is not None and spec["kind"] not in VALID_RESULT_KINDS:
+                raise ValueError(
+                    f"plan.result_specs[{idx}].kind must be one of {list(VALID_RESULT_KINDS)}; got {spec['kind']!r}"
+                )
+            if "format" in spec and spec["format"] is not None and spec["format"] not in VALID_RESULT_FORMATS:
+                raise ValueError(
+                    f"plan.result_specs[{idx}].format must be one of {list(VALID_RESULT_FORMATS)}; got {spec['format']!r}"
+                )
+            if "axes" in spec and spec["axes"] is not None:
+                _validate_nonempty_str_list(spec["axes"], f"plan.result_specs[{idx}].axes", allow_empty=False)
+            if "unit" in spec and spec["unit"] is not None:
+                if not isinstance(spec["unit"], str) or not spec["unit"].strip():
+                    raise ValueError(f"plan.result_specs[{idx}].unit must be a nonempty string")
+            if "equivalence_rule" in spec and spec["equivalence_rule"] is not None:
+                eq = spec["equivalence_rule"]
+                if not isinstance(eq, dict) or eq.get("method") not in VALID_EQUIVALENCE_METHODS:
+                    raise ValueError(
+                        f"plan.result_specs[{idx}].equivalence_rule.method must be in {list(VALID_EQUIVALENCE_METHODS)}"
+                    )
+                for tol_key in ("atol", "rtol"):
+                    if tol_key in eq and eq[tol_key] is not None:
+                        if not isinstance(eq[tol_key], (int, float)) or isinstance(eq[tol_key], bool) or float(eq[tol_key]) < 0:
+                            raise ValueError(f"plan.result_specs[{idx}].equivalence_rule.{tol_key} must be >= 0")
+                if "min_corr" in eq and eq["min_corr"] is not None:
+                    mc = eq["min_corr"]
+                    if not isinstance(mc, (int, float)) or isinstance(mc, bool) or not (0.0 < float(mc) <= 1.0):
+                        raise ValueError(f"plan.result_specs[{idx}].equivalence_rule.min_corr must be in (0, 1]")
 
     if "execution_policy" in plan and plan["execution_policy"] is not None:
         ep = plan["execution_policy"]
         if not isinstance(ep, dict):
             raise ValueError(f"plan.execution_policy must be an object; got {type(ep).__name__}")
+        cs = ep.get("check_sampling")
+        if cs is not None:
+            if isinstance(cs, str):
+                if not cs.strip():
+                    raise ValueError("plan.execution_policy.check_sampling string must be nonempty")
+            elif isinstance(cs, dict):
+                strat = cs.get("strategy")
+                if strat not in VALID_CHECK_SAMPLING_STRATEGIES:
+                    raise ValueError(
+                        f"plan.execution_policy.check_sampling.strategy must be in {list(VALID_CHECK_SAMPLING_STRATEGIES)}; got {strat!r}"
+                    )
+                if "preserve" in cs and cs["preserve"] is not None:
+                    _validate_nonempty_str_list(cs["preserve"], "plan.execution_policy.check_sampling.preserve", allow_empty=True)
+                if "defer_confirmatory_stats" in cs and type(cs["defer_confirmatory_stats"]) is not bool:
+                    raise ValueError("plan.execution_policy.check_sampling.defer_confirmatory_stats must be a boolean")
+                if "smoke_n" in cs and cs["smoke_n"] is not None:
+                    if type(cs["smoke_n"]) is not int or cs["smoke_n"] <= 0:
+                        raise ValueError("plan.execution_policy.check_sampling.smoke_n must be a positive integer")
+            else:
+                raise ValueError("plan.execution_policy.check_sampling must be a string or object")
 
     for list_opt in ("paper_code_conflicts", "undisclosed_assumptions"):
         if list_opt in plan and plan[list_opt] is not None and not isinstance(plan[list_opt], list):
