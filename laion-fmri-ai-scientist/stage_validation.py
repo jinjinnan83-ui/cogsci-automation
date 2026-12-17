@@ -1451,8 +1451,22 @@ def verify_objective_not_testable_evidence(
         }
 
     contract_doc = None
-    if run_root is not None and (Path(run_root) / REPO_CONTRACT_FILENAME).is_file():
-        contract_doc = read_json(Path(run_root) / REPO_CONTRACT_FILENAME)
+    binding_doc = None
+    if run_root is not None:
+        if (Path(run_root) / REPO_CONTRACT_FILENAME).is_file():
+            contract_doc = read_json(Path(run_root) / REPO_CONTRACT_FILENAME)
+        bind_path = Path(run_root) / "execution" / "plan_binding.json"
+        if bind_path.is_file() and not bind_path.is_symlink():
+            try:
+                binding_doc = read_json(bind_path)
+            except (OSError, ValueError):
+                binding_doc = None
+
+    unsupported_claim_ids: set[str] = set()
+    if isinstance(binding_doc, dict):
+        for cf in binding_doc.get("claim_feasibility") or []:
+            if isinstance(cf, dict) and cf.get("overall_state") == "UNSUPPORTED" and cf.get("claim_id"):
+                unsupported_claim_ids.add(str(cf["claim_id"]))
 
     mounted = {k: Path(v).resolve() for k, v in (assets or {}).items()}
     issues: list[str] = []
@@ -1460,6 +1474,12 @@ def verify_objective_not_testable_evidence(
 
     for row in nt_rows:
         cid = row["claim_id"]
+        if cid in unsupported_claim_ids:
+            issues.append(
+                f"Claim {cid!r} is blocked by an engineering capability gap (UNSUPPORTED) in plan_binding.json; "
+                "UNSUPPORTED gaps MUST NOT be reported as scientific not_testable."
+            )
+            continue
         spec = ev_map.get(cid)
         if not isinstance(spec, dict):
             issues.append(f"Claim {cid!r} lacks objective entry in not_testable_evidence.json")
@@ -1467,6 +1487,12 @@ def verify_objective_not_testable_evidence(
         kind = spec.get("kind")
         asset_name = spec.get("asset")
         target = spec.get("target")
+        if kind in {"unsupported_format", "unsupported_reader", "engineering_gap"}:
+            issues.append(
+                f"Claim {cid!r} cites {kind!r} as not_testable; missing readers/runtimes are "
+                "engineering gaps (UNSUPPORTED), strictly forbidden to conflate with scientific not_testable."
+            )
+            continue
         if kind == "missing_asset_path":
             if not isinstance(asset_name, str) or not isinstance(target, str) or not target.strip():
                 issues.append(f"Claim {cid!r}: missing_asset_path requires string 'asset' and 'target'")
@@ -1501,10 +1527,48 @@ def verify_objective_not_testable_evidence(
                     issues.append(f"Claim {cid!r}: feature/table {target!r} is present in repo_contract")
                     continue
             verified_claims.append(cid)
+        elif kind == "missing_catalog_capability":
+            cap_name = spec.get("capability") or target
+            if not isinstance(cap_name, str) or not cap_name.strip():
+                issues.append(f"Claim {cid!r}: missing_catalog_capability requires string 'capability'")
+                continue
+            from capability_catalog import discover
+            from experiment_plan import (
+                CAPABILITY_AVAILABLE,
+                CAPABILITY_UNAVAILABLE,
+                CAPABILITY_UNSUPPORTED,
+                evaluate_five_state_feasibility,
+            )
+
+            eff_catalog = discover(mounted, run_root=run_root, plan=plan)
+            probe_plan = {
+                "claims": [{"id": cid, "requires": [cap_name.strip()], "expected_testability": "not_testable"}],
+                "data_access": plan.get("data_access") or {},
+            }
+            feas = evaluate_five_state_feasibility(probe_plan, eff_catalog)
+            cap_state = (feas.get("capability_matrix") or {}).get(cap_name.strip(), {}).get("state")
+            if cap_state == CAPABILITY_UNSUPPORTED:
+                issues.append(
+                    f"Claim {cid!r}: capability {cap_name!r} is UNSUPPORTED (engineering gap), "
+                    "not scientifically UNAVAILABLE; cannot use not_testable."
+                )
+                continue
+            if cap_state == CAPABILITY_AVAILABLE:
+                issues.append(
+                    f"Claim {cid!r} falsely claims capability {cap_name!r} is absent, "
+                    "but host catalog verified it is AVAILABLE"
+                )
+                continue
+            if cap_state != CAPABILITY_UNAVAILABLE:
+                issues.append(
+                    f"Claim {cid!r}: capability {cap_name!r} evaluated to {cap_state!r}, not UNAVAILABLE"
+                )
+                continue
+            verified_claims.append(cid)
         else:
             issues.append(
                 f"Claim {cid!r}: unsupported objective evidence kind {kind!r} "
-                "(expected missing_asset_path, unmounted_asset, or missing_contract_feature)"
+                "(expected missing_asset_path, unmounted_asset, missing_contract_feature, or missing_catalog_capability)"
             )
 
     return {

@@ -402,9 +402,11 @@ def _plan_type_error(name: str, expected: type, value) -> ValueError:
 
 PLAN_REPAIR_PATH = re.compile(r"(?:plan\.)?([a-z_]+)(?:\[(\d+)\])?(?:\.([a-z_]+))?")
 PLAN_REPAIR_ROOTS = {
-    "claims", "rois", "conditions", "preprocessing_chain", "paper_code_conflicts",
-    "undisclosed_assumptions", "response_source", "protocol", "statistics", "seeds",
-    "checks", "require_figures", "data_access", "untestable_claims",
+    "plan_version", "domain", "claims", "rois", "conditions", "preprocessing_chain",
+    "preprocessing", "experimental_units", "design", "resources", "observations",
+    "analyses", "declarative_checks", "result_specs", "execution_policy",
+    "paper_code_conflicts", "undisclosed_assumptions", "response_source", "protocol",
+    "statistics", "seeds", "checks", "require_figures", "data_access", "untestable_claims",
 }
 
 
@@ -546,6 +548,11 @@ def _validate_laion_protocol_rois(response_source: str, protocol, rois: list) ->
 
 
 def validate_plan(plan: dict, *, legacy_identifiers=False, domain=None) -> None:
+    from experiment_plan import get_plan_version, validate_experiment_plan_v2
+
+    if get_plan_version(plan) == 2:
+        validate_experiment_plan_v2(plan, legacy_identifiers=legacy_identifiers)
+        return
     if isinstance(plan.get("roi"), str) and "rois" not in plan:
         plan["rois"] = [plan["roi"]]
     expected = {
@@ -657,10 +664,13 @@ def validate_plan_evidence_feasibility(
     *,
     assets: dict[str, Path] | None = None,
     repo_contract: dict | None = None,
+    catalog: dict | None = None,
 ) -> list[dict]:
-    """Verify planned resource and declarative check requirements are feasible for the mounted bundle."""
+    """Verify planned resource, capability (5-state), and declarative check feasibility for the mounted bundle."""
     del repo_contract
-    response_source = plan.get("response_source", "measured")
+    from experiment_plan import effective_response_source, is_plan_v2
+
+    response_source = effective_response_source(plan)
     issues: list[dict] = []
     if assets is not None:
         if response_source in {"model", "both"} and "brain" not in assets:
@@ -683,6 +693,20 @@ def validate_plan_evidence_feasibility(
                 "problem": "response_source needs data, but plan.data_access declares no readable subpaths for any mounted asset.",
                 "fix": "Declare the asset subpaths the analysis reads in plan.data_access, or set response_source to 'none'.",
             })
+    has_claim_requires = any(
+        isinstance(c, dict) and bool(c.get("requires"))
+        for c in (plan.get("claims") or [])
+    )
+    if is_plan_v2(plan) or has_claim_requires:
+        from capability_catalog import bind, discover
+
+        eff_catalog = catalog
+        if eff_catalog is None and assets is not None:
+            eff_catalog = discover(assets, plan=plan)
+        if eff_catalog is not None:
+            contract = bind(plan, eff_catalog)
+            issues.extend(contract.get("blocking_issues") or [])
+            return issues
     if plan.get("declarative_checks") is not None:
         from declarative_checks import DeclarativeCheckError, validate_declarative_checks_spec
         try:
@@ -781,28 +805,36 @@ def verify_guards(
     code_dir: Path | None = None,
     intermediate_stage: bool = False,
 ) -> dict:
+    from experiment_plan import effective_response_source, is_plan_v2
+
     if code_dir is not None:
         check_no_raw_data_io(code_dir)
-    source = plan.get("response_source", "measured")
+    source = effective_response_source(plan)
     guards = read_json(guards_path) if guards_path.is_file() else {}
     uses_measured = source in {"measured", "both"}
     protocols = guards.get("protocols_used") or []
-    is_laion_protocol = plan.get("domain") != "generic" and plan.get("protocol") in {"main", "face", "legacy_session"}
-    if uses_measured and not is_laion_protocol and plan.get("domain") == "generic":
+    plan_v2 = is_plan_v2(plan)
+    is_laion_protocol = (
+        not plan_v2
+        and plan.get("domain") != "generic"
+        and plan.get("protocol") in {"main", "face", "legacy_session"}
+    )
+    if uses_measured and not is_laion_protocol and (plan_v2 or plan.get("domain") == "generic"):
         expected_protocols = list(protocols)
     else:
-        expected_protocols = [plan["protocol"]] if uses_measured else []
+        expected_protocols = [plan.get("protocol")] if uses_measured else []
     if intermediate_stage:
         if protocols and protocols != expected_protocols:
             raise ValueError(f"Loaded response protocols {protocols} disagree with locked protocol or response_source")
     elif protocols != expected_protocols:
         raise ValueError(f"Loaded response protocols {protocols} disagree with locked protocol or response_source")
     events = guards.get("events", {})
+    plan_rois = list(plan.get("rois") or [])
     predicted_rois = {event.get("roi") for event in events.get("predict_roi", [])}
-    if predicted_rois - set(plan["rois"]) or (predicted_rois and source in {"measured", "none"}):
+    if predicted_rois - set(plan_rois) or (predicted_rois and source in {"measured", "none"}):
         raise ValueError("Brain predictions disagree with locked ROIs or response_source")
     if not intermediate_stage and source in {"model", "both"} and (
-        not predicted_rois or full and predicted_rois != set(plan["rois"])
+        not predicted_rois or full and predicted_rois != set(plan_rois)
     ):
         raise ValueError("Run must call predict_roi for the locked ROI(s)")
     passed_checks = {event.get("check") for event in events.get("analysis_check", [])}
@@ -1038,9 +1070,10 @@ class Reproduction:
             **({"staged_coder": self.staged_coder, "staged_scheduler": self.staged_scheduler}
                if self.execution_mode == "staged" else {}),
             "stage_modules": {name: sha256_file(ROOT / name) for name in (
-                "capability_catalog.py", "declarative_checks.py", "host_execution.py", "kimi_coordinator.py",
-                "performance_profiler.py", "staged_execution.py", "stage_review.py", "stage_validation.py",
-                "task_memory.py", "task_staging.py", "beads_host.py", "prompt_assembler.py", "repo_contract.py",
+                "capability_catalog.py", "declarative_checks.py", "experiment_plan.py", "host_execution.py",
+                "kimi_coordinator.py", "performance_profiler.py", "staged_execution.py", "stage_review.py",
+                "stage_validation.py", "task_memory.py", "task_staging.py", "beads_host.py",
+                "prompt_assembler.py", "repo_contract.py",
             )},
             "runner": sha256_file(Path(__file__).resolve()),
             "laion_spec": hashlib.sha256(self.spec.encode()).hexdigest(),
@@ -1093,7 +1126,9 @@ class Reproduction:
         )
 
     def _validate_data_access(self, plan: dict) -> None:
-        source = plan.get("response_source", "measured")
+        from experiment_plan import effective_response_source
+
+        source = effective_response_source(plan)
         uses_brain = source in {"model", "both"}
         brain_available = "brain" in self.assets
         access = plan["data_access"]
@@ -1195,45 +1230,85 @@ class Reproduction:
             tree = asset_listing(path)
             return head + "\n" + "\n".join("    " + line for line in tree.splitlines()) if tree else head
         available = "\n".join(_asset_block(name, path) for name, path in self.assets.items())
+        from capability_catalog import bind, discover
+
+        pre_catalog = discover(self.assets, run_root=self.root) if self.assets else discover({}, run_root=self.root)
+        if pre_catalog.get("resources"):
+            compact_res = [
+                {
+                    k: r[k]
+                    for k in (
+                        "id", "asset", "path", "kind", "format", "modality",
+                        "columns", "rows_scanned", "shape", "axes", "unit",
+                        "sampling_rate_hz", "has_time_axis", "reader_status", "unsupported_reason",
+                    )
+                    if k in r
+                }
+                for r in pre_catalog["resources"][:24]
+            ]
+            available += "\nVerified discovered catalog resources:\n" + json.dumps(compact_res, ensure_ascii=False)
+        if pre_catalog.get("relations"):
+            available += "\nVerified resource relations:\n" + json.dumps(pre_catalog["relations"][:12], ensure_ascii=False)
+        if pre_catalog.get("capabilities"):
+            cap_summary = {k: v.get("status") for k, v in sorted(pre_catalog["capabilities"].items())[:40]}
+            available += "\nVerified catalog capabilities:\n" + json.dumps(cap_summary, ensure_ascii=False)
         if self.laion_vision:
             available += "\nVerified LAION image inputs: " + json.dumps(self.laion_vision, ensure_ascii=False)
         brain_available = "brain" in self.assets
         generic_domain = getattr(self, "domain", "laion_fmri") == "generic"
         if generic_domain:
-            available += "\nGeneric domain: no LAION brain backend; choose measured or none."
+            available += "\nGeneric domain preset: executability is governed strictly by verified catalog resources & capabilities."
         elif brain_available:
             available += ("\nOptional brain backend: LAION Individual five-model mean. ROI: " + ", ".join(MAIN_ROIS))
         else:
             available += "\nNo brain backend available. Choose measured or none."
-        response_instruction = (
-            "Set \"domain\": \"generic\" only as the prompt preset. Scientific behavior comes from the locked "
-            "plan's data_access, claims, and checks, not from a modality flag. "
-            "response_source (measured|none) and optionally a free-text protocol name; "
-            "rois may be [] or dataset-appropriate region/channel names. "
-            "Bind each declarative check to artifact_id, a stable logical product id, not to a task name. "
-            if generic_domain
-            else "Set response_source (measured|model|both|none) and protocol (main|face|legacy_session) for brain "
-            "responses. Use none and omit protocol when analyzing no brain responses. "
-        )
-        system = self.spec + (
-            "\nReturn JSON with claims [{id,source,prediction,primary_metric,control_metrics?:[str]}], "
-            "primary_metric, each control_metrics entry and each check must be short literal "
-            "identifiers (1–80 characters from a-z, 0-9, underscore or pipe). Put descriptions in prediction. "
-            "rois [str], conditions [str|object], preprocessing_chain [str], paper_code_conflicts [str], "
-            "undisclosed_assumptions [str] (all five must be JSON arrays/lists, never dicts). "
-            + response_instruction +
-            f"Optional statistics [{{\"test\": ...}}] must be a JSON list of objects with test in {SUPPORTED_TESTS} "
-            "(never a dict); for custom, describe method, analysis unit and "
-            "decision rule in method; for built-ins declare n, alternative, alpha and applicable parameters. "
-            "A built-in test is read as confirmatory (decision=significance) unless you set "
-            "decision=estimate for a purely descriptive number; only confirmatory tests must clear alpha. "
-            "Only use seeds (object mapping step names to nonnegative ints), checks (list of names) "
-            "and require_figures (bool) as the paper needs. "
-            "Also return data_access: an object mapping EVERY mounted asset name to the list of relative "
-            "subpaths your implementation needs ([] if the asset is not needed at all, \"\" for the whole "
-            "asset). The executor can only read the subpaths you declare here, so declare exactly what the "
-            "analysis touches and nothing broader."
-        )
+        if generic_domain:
+            system = self.spec + (
+                "\nReturn a valid ExperimentPlan v2 JSON object with `plan_version`: 2 (and optional `domain`: \"generic\" preset). "
+                "Required top-level fields: "
+                "`plan_version`: 2, "
+                "`experimental_units`: {\"inference\": str, \"observation\": str, \"grouping\"?: [str]}, "
+                "`design`: {\"type\": \"within_subject\"|\"between_subject\"|\"mixed\"|\"longitudinal\"|\"repeated_measures\"|\"observational\"|\"simulation\", \"factors\"?: [...], \"conditions\"?: [...], \"split_unit\"?: str}, "
+                "`conditions`: [...], "
+                "`resources`: [{\"id\": str, \"asset\"?: str, \"path\"?: str, \"modality\"?: str}], "
+                "`observations`: [{\"id\": str, \"resource\"?: str, \"measure\"?: str, \"extensions\"?: {...}}], "
+                "`preprocessing`: [str|{\"id\": str, \"description\": str, \"inputs\"?: [str], \"outputs\"?: [str], \"derives\"?: [str]}], "
+                "`analyses`: [{\"id\": str, \"method\": str, \"inputs\": [str], \"outputs\": [str], \"derives\"?: [str], \"extensions\"?: {...}}], "
+                "`claims`: [{\"id\": str, \"source\": str, \"prediction\": str, \"primary_metric\": str, \"control_metrics\"?: [str], "
+                "\"requires\": [str], \"evidence\": [str], \"expected_testability\"?: \"testable\"|\"not_testable\"}], "
+                "`data_access`: {asset_name: [relative_subpaths]}. "
+                "Each claim MUST explicitly list every required capability in `requires` (never omit required capabilities to bypass the host 5-state gate) "
+                "and expected evidence in `evidence`. Never conflate UNSUPPORTED (engineering reader/runtime gap) with scientific not_testable. "
+                "Optional fields: `statistics` (list of objects with `test` in "
+                f"{SUPPORTED_TESTS}), `checks` (list of 1–80 char [a-z0-9_|] identifiers), "
+                "`declarative_checks` (bound to stable logical `artifact_id`), `result_specs`, `execution_policy`, "
+                "`paper_code_conflicts`, `undisclosed_assumptions`, `seeds`, `require_figures` (bool). "
+                "primary_metric and control_metrics must be 1–80 char [a-z0-9_|] identifiers (never 'not_testable')."
+            )
+        else:
+            response_instruction = (
+                "Set response_source (measured|model|both|none) and protocol (main|face|legacy_session) for brain "
+                "responses. Use none and omit protocol when analyzing no brain responses. "
+            )
+            system = self.spec + (
+                "\nReturn JSON with claims [{id,source,prediction,primary_metric,control_metrics?:[str]}], "
+                "primary_metric, each control_metrics entry and each check must be short literal "
+                "identifiers (1–80 characters from a-z, 0-9, underscore or pipe). Put descriptions in prediction. "
+                "rois [str], conditions [str|object], preprocessing_chain [str], paper_code_conflicts [str], "
+                "undisclosed_assumptions [str] (all five must be JSON arrays/lists, never dicts). "
+                + response_instruction +
+                f"Optional statistics [{{\"test\": ...}}] must be a JSON list of objects with test in {SUPPORTED_TESTS} "
+                "(never a dict); for custom, describe method, analysis unit and "
+                "decision rule in method; for built-ins declare n, alternative, alpha and applicable parameters. "
+                "A built-in test is read as confirmatory (decision=significance) unless you set "
+                "decision=estimate for a purely descriptive number; only confirmatory tests must clear alpha. "
+                "Only use seeds (object mapping step names to nonnegative ints), checks (list of names) "
+                "and require_figures (bool) as the paper needs. "
+                "Also return data_access: an object mapping EVERY mounted asset name to the list of relative "
+                "subpaths your implementation needs ([] if the asset is not needed at all, \"\" for the whole "
+                "asset). The executor can only read the subpaths you declare here, so declare exactly what the "
+                "analysis touches and nothing broader."
+            )
         content = [{"type": "text", "text": f"Available assets:\n{available}\nPaper:\n{paper}"}]
         content += [image_part(p) for p in self.figure_paths]
         if state_path.exists():
@@ -1308,14 +1383,23 @@ class Reproduction:
                     checkpoint()
                     continue
             try:
-                if getattr(self, "domain", "laion_fmri") == "generic":
+                from experiment_plan import effective_response_source
+
+                if getattr(self, "domain", "laion_fmri") == "generic" and plan.get("plan_version") != 2:
                     plan["domain"] = "generic"
                 validate_plan(plan)
-                uses_brain = plan.get("response_source", "measured") in {"model", "both"}
+                uses_brain = effective_response_source(plan) in {"model", "both"}
                 self._validate_data_access(plan)
-                feasibility_issues = validate_plan_evidence_feasibility(plan, assets=self.assets)
+                plan_catalog = discover(self.assets, run_root=self.root, plan=plan)
+                plan_binding = bind(plan, plan_catalog, run_root=self.root)
+                feasibility_issues = validate_plan_evidence_feasibility(
+                    plan, assets=self.assets, catalog=plan_catalog
+                )
                 if feasibility_issues:
-                    detail = "; ".join(f"{it['code']}: {it['problem']} Fix: {it['fix']}" for it in feasibility_issues)
+                    detail = "; ".join(
+                        f"{it['code']} ({', '.join(it.get('paths') or [])}): {it['problem']} Fix: {it['fix']}"
+                        for it in feasibility_issues
+                    )
                     raise ValueError(detail)
                 preflight = check_stat_reachability(plan)
                 if preflight["blocking_issues"]:
@@ -1327,6 +1411,35 @@ class Reproduction:
                 checkpoint()
                 continue
             atomic_json(self.root / f"plan.attempt-{attempt}.json", plan)
+            reviewer_catalog_view = {
+                "modalities": plan_catalog.get("modalities") or [],
+                "resources": [
+                    {
+                        k: r[k]
+                        for k in (
+                            "id", "asset", "path", "kind", "format", "modality",
+                            "columns", "rows_scanned", "shape", "axes", "unit",
+                            "sampling_rate_hz", "has_time_axis", "reader_status", "unsupported_reason",
+                        )
+                        if k in r
+                    }
+                    for r in (plan_catalog.get("resources") or [])[:24]
+                ],
+                "relations": (plan_catalog.get("relations") or [])[:12],
+                "unsupported_resources": plan_catalog.get("unsupported_resources") or [],
+                "uninspected_files": plan_catalog.get("uninspected_files") or [],
+                "catalog_sha256": plan_catalog.get("catalog_sha256"),
+            }
+            reviewer_binding_view = {
+                "plan_version": plan_binding.get("plan_version"),
+                "state_counts": plan_binding.get("state_counts"),
+                "bound_resources": plan_binding.get("bound_resources"),
+                "claim_feasibility": plan_binding.get("claim_feasibility"),
+                "capability_matrix": plan_binding.get("capability_matrix"),
+                "engineering_gaps": plan_binding.get("engineering_gaps"),
+                "testability_review_required": plan_binding.get("testability_review_required"),
+                "contract_sha256": plan_binding.get("contract_sha256"),
+            }
             audit = json_object(self.model(self.reviewer, [
                 {"role": "system", "content": self.plan_checklist},
                 {"role": "user", "content": json.dumps({
@@ -1334,6 +1447,8 @@ class Reproduction:
                     "paper": paper, "paper_excerpt_meta": excerpt_meta,
                     "laion_vision": self.laion_vision,
                     "brain_available": brain_available, "plan": plan, "preflight": preflight,
+                    "capability_catalog": reviewer_catalog_view,
+                    "feasibility_binding": reviewer_binding_view,
                     "assets": {name: asset_listing(path) for name, path in self.assets.items()},
                 }, ensure_ascii=False)},
             ], json_output=True))
@@ -1343,7 +1458,16 @@ class Reproduction:
                     brain_bundle_digest(self.assets["brain"])
                 staged = self.root / "plan.pending.json"
                 atomic_json(staged, plan)
-                atomic_json(self.root / "audit.json", {**audit, "plan_sha256": sha256_file(staged)})
+                work_dir = getattr(self, "work", self.root / "execution")
+                work_dir.mkdir(parents=True, exist_ok=True)
+                atomic_json(work_dir / "capability_catalog.json", plan_catalog)
+                atomic_json(work_dir / "plan_binding.json", plan_binding)
+                atomic_json(self.root / "audit.json", {
+                    **audit,
+                    "plan_sha256": sha256_file(staged),
+                    "catalog_sha256": plan_catalog.get("catalog_sha256"),
+                    "contract_sha256": plan_binding.get("contract_sha256"),
+                })
                 staged.replace(path)
                 state_path.unlink(missing_ok=True)
                 return plan, preflight
@@ -2557,7 +2681,12 @@ class Reproduction:
             verdicts=VERDICTS,
         )
         atomic_json(self.root / "completion.done.json", self.completion_hashes())
-        append_lesson(self.root, f"completed:{grade}", f"rois={plan['rois']}", retries=self.retry_count)
+        lesson_tag = (
+            f"units={plan['experimental_units']}"
+            if isinstance(plan.get("experimental_units"), dict)
+            else f"rois={plan.get('rois', [])}"
+        )
+        append_lesson(self.root, f"completed:{grade}", lesson_tag, retries=self.retry_count)
 
     def render_failure_report(self, reason: str) -> None:
         completed = [name for name in ("plan.locked.json", "execution.done.json", "verification.done.json")
@@ -2575,12 +2704,12 @@ class Reproduction:
         atomic_text(self.root / "report.md", "\n".join(lines) + "\n")
 
     def lock_and_check(self, plan_file: Path) -> int:
-        """Discover assets, validate a plan, lock it, and run ``check`` in the real sandbox.
+        """Discover assets, validate a plan, bind catalog contract, lock it, and run ``check`` in the real sandbox.
 
         This does not call a planner or reviewer model. ``audit.json`` records a
         host structural lock, not an independent scientific review.
         """
-        from capability_catalog import describe_dataset
+        from capability_catalog import bind, describe_dataset, discover
 
         plan_path = Path(plan_file)
         if plan_path.is_symlink() or not plan_path.is_file():
@@ -2588,13 +2717,17 @@ class Reproduction:
         plan = read_json(plan_path)
         if not isinstance(plan, dict):
             raise ValueError("lock-and-check plan must be a JSON object")
+        catalog = discover(self.assets, run_root=self.root, plan=plan)
         discovery = describe_dataset(self.root, assets=self.assets, plan=plan)
         atomic_json(self.work / "dataset_discovery.json", discovery)
-        if self.domain == "generic":
+        atomic_json(self.work / "capability_catalog.json", catalog)
+        if self.domain == "generic" and plan.get("plan_version") != 2:
             plan["domain"] = "generic"
         validate_plan(plan)
         self._validate_data_access(plan)
-        feasibility_issues = validate_plan_evidence_feasibility(plan, assets=self.assets)
+        plan_binding = bind(plan, catalog, run_root=self.root)
+        atomic_json(self.work / "plan_binding.json", plan_binding)
+        feasibility_issues = validate_plan_evidence_feasibility(plan, assets=self.assets, catalog=catalog)
         if feasibility_issues:
             detail = "; ".join(f"{item['code']}: {item['problem']}" for item in feasibility_issues)
             raise ValueError(detail)
@@ -2609,6 +2742,8 @@ class Reproduction:
             "verdict": "PASS",
             "blocking_issues": [],
             "plan_sha256": sha256_file(staged),
+            "catalog_sha256": catalog.get("catalog_sha256"),
+            "contract_sha256": plan_binding.get("contract_sha256"),
             "reviewer": "host-structural-lock",
             "independent_model_review": False,
         })
@@ -2624,7 +2759,10 @@ class Reproduction:
             "status": "checked",
             "sandbox_backend": self.backend,
             "discovery_modalities": discovery.get("modalities"),
+            "plan_version": plan.get("plan_version", 1),
             "plan_sha256": sha256_file(self.root / "plan.locked.json"),
+            "catalog_sha256": catalog.get("catalog_sha256"),
+            "contract_sha256": plan_binding.get("contract_sha256"),
             "out_dir": str(self.last_out_dir) if self.last_out_dir else "",
             "check_log": result.get("log"),
             "declarative_checks_evidence_path": result.get("declarative_checks_evidence_path"),

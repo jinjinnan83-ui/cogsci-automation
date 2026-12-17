@@ -1342,6 +1342,8 @@ class HostExecutionEngine:
                 allowed_actions.append("inspect_stage_artifact")
             allowed_actions.append("compact_history")
 
+        from experiment_plan import effective_response_source, get_plan_version
+
         ds_cap = describe_dataset(self.run.root, assets=getattr(self.run, "assets", None), plan=self.plan)
         decl_specs = validate_declarative_checks_spec(self.plan) if self.plan.get("declarative_checks") else []
         dataset_capabilities = {
@@ -1349,13 +1351,25 @@ class HostExecutionEngine:
             "datasets": {
                 k: {
                     "adapter": v.get("adapter"),
+                    "adapters": v.get("adapters") or ([v.get("adapter")] if v.get("adapter") else []),
                     "modality": v.get("modality"),
+                    "modalities": v.get("modalities") or ([v.get("modality")] if v.get("modality") else []),
                     "tables": sorted((v.get("tables") or {}).keys())[:12],
                     "arrays": sorted((v.get("arrays") or {}).keys())[:12],
                     "units": v.get("units"),
                 }
                 for k, v in (ds_cap.get("datasets") or {}).items()
             },
+            "resources": [
+                {
+                    rk: r[rk]
+                    for rk in ("id", "asset", "path", "kind", "format", "modality", "columns", "shape", "axes", "unit", "reader_status")
+                    if rk in r
+                }
+                for r in (ds_cap.get("resources") or [])[:20]
+            ],
+            "relations": (ds_cap.get("relations") or [])[:12],
+            "unsupported_resources": ds_cap.get("unsupported_resources") or [],
             "declarative_checks": [
                 {"id": s["id"], "rule": s["rule"], "stage": s["stage"], "artifact_id": s.get("artifact_id")}
                 for s in decl_specs
@@ -1375,16 +1389,21 @@ class HostExecutionEngine:
             }
         )
 
+        plan_ver = get_plan_version(self.plan)
         snap = {
             "locked_plan_summary": {
-                "response_source": self.plan.get("response_source", "measured"),
+                "plan_version": plan_ver,
+                "response_source": effective_response_source(self.plan),
                 "protocol": self.plan.get("protocol"),
                 "rois": self.plan.get("rois", []),
+                **({"experimental_units": self.plan.get("experimental_units")} if plan_ver == 2 else {}),
+                **({"design": self.plan.get("design")} if plan_ver == 2 else {}),
                 "claims": [
                     {
                         "id": c["id"],
                         "primary_metric": c.get("primary_metric"),
                         "control_metrics": c.get("control_metrics", []),
+                        **({"requires": c.get("requires", [])} if c.get("requires") else {}),
                         "prediction": str(c.get("prediction") or "")[:240],
                     }
                     for c in self.plan["claims"]

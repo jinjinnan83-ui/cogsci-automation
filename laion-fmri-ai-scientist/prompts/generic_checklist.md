@@ -16,7 +16,8 @@ REVISE 时只输出必须修改的项目，不复述计划或论文。每项必�
 2. **严格无泄露与基线对照**：如涉及留出评估，训练、特征或超参选择与测试是否按设计对应的刺激、试次、被试或会话隔离？若目标主张需要对照，是否选择了与设计匹配的基线？
 3. **预处理与比较公平性**：`preprocessing_chain` 是否明确锁定？各待比较模型/条件是否在一致的数据口径与公平预算下评估？
 4. **统计方法匹配实验结构**：描述性估计或统计推断是否匹配主张与分析单位？如涉及抽样、检验或多重比较，核对其假设、样本分辨率和不确定性。
-5. **检查项与资产证据可履约性**：逐条核对 `checks`、`declarative_checks` 与 `preprocessing_chain` 是否具备已挂载资产与 `/support/primitives.py` 提供的真实证据来源；若数据未提供某项原始中间状态，必须将无法重现的部分如实声明为不可独立验证边界，不得虚构证据要求。
+5. **检查项与资产证据可履约性**：逐条核对 `checks`、`declarative_checks` 与 `preprocessing`/`preprocessing_chain` 是否具备 `capability_catalog` 与 `/support/primitives.py` 提供的真实证据来源；若数据未提供某项原始中间状态，必须将无法重现的部分如实声明为不可独立验证边界，不得虚构证据要求。
+6. **五态证据门禁与防遗漏 `requires` 审计**：核对 `capability_catalog` 与宿主 `feasibility_binding`（`AVAILABLE` / `DERIVABLE` / `UNKNOWN` / `UNAVAILABLE` / `UNSUPPORTED`）以及 `experimental_units` 层级一致性。重点检查规划器是否通过**少写、漏写或弱化 `claims[i].requires`** 来绕过宿主可行性门禁（例如要做条件对照却未声明 `event_condition_mapping`、要做 ERP 波形却未声明 `time_axis`、要做跨模态联结却未声明 `cross_modal_alignment`）；如发现遗漏，必须返回 `REVISE` 并精确定位到 `claims[i]`（要求补全 `requires`）。同时确认 `UNSUPPORTED`（工程读取器/运行能力缺口）绝对没有被混同为科学 `not_testable`（仅 `UNAVAILABLE` 才可进入可检验性审查）。
 
 <!-- FINAL_REVIEW -->
 # 角色设定

@@ -47,7 +47,13 @@ def render_deterministic_report(
 ) -> str:
     """Render the exact host-deterministic fallback Markdown report."""
     tests = list(preflight.get("tests") or [])
-    is_laion = plan.get("domain") != "generic"
+    is_laion = plan.get("domain") != "generic" and plan.get("plan_version", 1) == 1
+    exp_units = plan.get("experimental_units") if isinstance(plan.get("experimental_units"), Mapping) else None
+    units_line = (
+        [f"实验单位：推断单位=`{exp_units.get('inference')}`，观测单位=`{exp_units.get('observation')}`。", ""]
+        if exp_units
+        else []
+    )
     lines = [
         "# LAION 复现实验报告" if is_laion else "# 科研复现实验报告",
         "",
@@ -57,6 +63,7 @@ def render_deterministic_report(
         "",
         f"响应来源：`{plan.get('response_source', 'measured')}`。",
         "",
+        *units_line,
         f"终审范围：{audit_scope}",
         "",
         *(["## 统计分辨率预检", ""] if tests else []),
@@ -121,6 +128,21 @@ def _collect_allowed_identifiers(
         for item in plan.get(key) or []:
             if isinstance(item, str) and item.strip():
                 raw.add(item.strip())
+    exp_units = plan.get("experimental_units")
+    if isinstance(exp_units, Mapping):
+        for field in ("inference", "observation"):
+            val = exp_units.get(field)
+            if isinstance(val, str) and val.strip():
+                raw.add(val.strip())
+    for seq_key in ("resources", "analyses", "observations", "result_specs"):
+        for item in plan.get(seq_key) or []:
+            if isinstance(item, str) and item.strip():
+                raw.add(item.strip())
+            elif isinstance(item, Mapping):
+                for fld in ("id", "method", "artifact"):
+                    val = item.get(fld)
+                    if isinstance(val, str) and val.strip():
+                        raw.add(val.strip())
     for claim in plan.get("claims") or []:
         if not isinstance(claim, dict):
             continue
@@ -183,6 +205,13 @@ def build_report_slot_catalog(
         str(plan.get("response_source", "measured")),
         {"source": "plan.locked.json", "field": "response_source"},
     )
+    if isinstance(plan.get("experimental_units"), Mapping):
+        eu = plan["experimental_units"]
+        register(
+            "{{plan:experimental_units}}",
+            f"inference={eu.get('inference')}, observation={eu.get('observation')}",
+            {"source": "plan.locked.json", "field": "experimental_units"},
+        )
     register("{{results:file}}", f"{out_name}/results.csv", {"source": f"{out_name}/results.csv", "field": "path"})
     if figures:
         register("{{figures:dir}}", f"{out_name}/figures/", {"source": f"{out_name}/figures/", "field": "path"})

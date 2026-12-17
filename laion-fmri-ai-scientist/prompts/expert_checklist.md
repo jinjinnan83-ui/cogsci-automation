@@ -17,6 +17,7 @@ REVISE 时只输出必须修改的项目，不复述计划或论文。每项必�
 3. **预处理与比较公平性**：`preprocessing_chain` 是否明确锁定？各待比较模型/条件是否在一致的数据口径与公平预算下评估？
 4. **统计方法匹配实验结构**：描述性估计或统计推断是否匹配主张与分析单位？如涉及抽样、检验或多重比较，核对其假设、样本分辨率和不确定性。
 5. **检查项与资产证据可履约性**：逐条核对 `checks` 与 `preprocessing_chain` 是否具备已挂载数据束与 `/support/primitives.py` 提供的真实证据来源；若数据束只提供预提取的 ROI 均值与协议级元数据（缺少原始逐试次或体素级中间状态），应将无法直接核验的上游步骤如实声明为不可独立验证边界，不得虚构无法获取的证据要求。
+6. **五态证据门禁与防遗漏 `requires` 审计（若计划采用 `plan_version: 2` 或声明 `requires`）**：对照宿主提供的 `capability_catalog` 与 `feasibility_binding`，核查规划器没有通过少写或省略 `claims[i].requires` 绕过门禁；如发现遗漏，必须返回 `REVISE` 指向 `claims[i]`。严禁将 `UNSUPPORTED`（工程读取器或运行能力缺口）混同为科学 `not_testable`（仅 `UNAVAILABLE` 可进入可检验性审查）。
 
 <!-- FINAL_REVIEW -->
 # 角色设定
